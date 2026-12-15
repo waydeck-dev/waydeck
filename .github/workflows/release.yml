@@ -1,0 +1,279 @@
+name: Release & Pacman Repo
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override (e.g. 0.1.0); defaults to Cargo.toml workspace version"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      is_tag: ${{ steps.ver.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+          else
+            VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VER}"
+
+  build-linux-packages:
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang pkg-config glslc \
+            libavcodec-dev libavutil-dev libva-dev libdrm-dev \
+            libpipewire-0.3-dev libopus-dev \
+            libwayland-dev libxkbcommon-dev libgbm-dev libinput-dev \
+            libudev-dev libseat-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build embedded Web UI
+        working-directory: webui
+        run: |
+          if [[ -f package-lock.json ]]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm run build
+
+      - name: Build release binaries
+        run: cargo build --locked --release --bin waydeck-server --bin waydeck-probe
+
+      - name: Create portable tarball
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          STAGE="dist/waydeck-${VERSION}-x86_64-linux"
+          mkdir -p "$STAGE/systemd" "$STAGE/deploy"
+          install -m755 target/release/waydeck-server "$STAGE/"
+          install -m755 target/release/waydeck-probe "$STAGE/"
+          install -m644 packaging/systemd/waydeck.service "$STAGE/systemd/"
+          install -m644 deploy/apps.example.toml deploy/99-waydeck-uinput.rules "$STAGE/deploy/"
+          install -m755 deploy/start-kde-desktop.sh deploy/start-steam-bigpicture.sh "$STAGE/deploy/"
+          install -m644 README.md README.zh.md "$STAGE/"
+          tar -C dist -czf "dist/waydeck-${VERSION}-x86_64-linux.tar.gz" "waydeck-${VERSION}-x86_64-linux"
+          rm -rf "$STAGE"
+
+      - name: Build .deb and .rpm via nFPM
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          NFPM_VER="2.41.3"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" \
+            | tar -xz -C /tmp nfpm
+          chmod +x packaging/scripts/postinstall.sh
+          /tmp/nfpm package -f packaging/nfpm.yaml -p deb -t "dist/waydeck_${VERSION}_amd64.deb"
+          /tmp/nfpm package -f packaging/nfpm.yaml -p rpm -t "dist/waydeck-${VERSION}-1.x86_64.rpm"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/*
+
+  build-arch:
+    needs: meta
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      PACMAN_GPG_PRIVATE_KEY: ${{ secrets.PACMAN_GPG_PRIVATE_KEY }}
+      PACMAN_GPG_PASSPHRASE: ${{ secrets.PACMAN_GPG_PASSPHRASE }}
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git rust clang pkgconf shaderc \
+            bubblewrap dbus ffmpeg libdrm libpipewire libva libxkbcommon mesa opus systemd-libs vulkan-icd-loader wayland
+
+      - uses: actions/checkout@v4
+        with:
+          path: src
+
+      - uses: actions/checkout@v4
+        with:
+          repository: waydeck-dev/waydeck-aur
+          path: aur
+
+      - name: Build Arch package (.pkg.tar.zst)
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd -m -s /bin/bash builder
+          BUILD_DIR=/home/builder/build
+          mkdir -p "$BUILD_DIR"
+
+          # Tar the checked-out workspace as the PKGBUILD source so both tag pushes
+          # and manual workflow_dispatch runs build the exact commit under test.
+          SRC_TAR="${BUILD_DIR}/waydeck-${VERSION}.tar.gz"
+          git -C src archive --format=tar.gz --prefix="waydeck-${VERSION}/" -o "$SRC_TAR" HEAD
+
+          cp aur/waydeck/PKGBUILD "$BUILD_DIR/PKGBUILD"
+          if [[ -f aur/waydeck/waydeck.install ]]; then
+            cp aur/waydeck/waydeck.install "$BUILD_DIR/waydeck.install"
+          fi
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "$BUILD_DIR/PKGBUILD"
+          sed -i "s|^source=.*|source=(\"waydeck-${VERSION}.tar.gz\")|" "$BUILD_DIR/PKGBUILD"
+          chown -R builder:builder "$BUILD_DIR"
+
+          su - builder -c "cd '$BUILD_DIR' && makepkg --noconfirm --skipchecksums --nodeps"
+
+          mkdir -p dist-arch
+          cp "$BUILD_DIR"/waydeck-*.pkg.tar.zst dist-arch/
+
+          if [[ -n "${PACMAN_GPG_PRIVATE_KEY:-}" ]]; then
+            export GNUPGHOME="$(mktemp -d)"
+            printf '%s\n' "$PACMAN_GPG_PRIVATE_KEY" | gpg --batch --import
+            for pkg in dist-arch/*.pkg.tar.zst; do
+              gpg --batch --yes --pinentry-mode loopback \
+                --passphrase "${PACMAN_GPG_PASSPHRASE:-}" \
+                --detach-sign --use-agent "$pkg"
+            done
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-packages
+          path: dist-arch/*
+
+  publish-release:
+    needs: [meta, build-linux-packages, build-arch]
+    if: needs.meta.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+
+  publish-pacman-repo:
+    needs: [meta, build-arch]
+    if: needs.meta.outputs.is_tag == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    env:
+      PACMAN_GPG_PRIVATE_KEY: ${{ secrets.PACMAN_GPG_PRIVATE_KEY }}
+      PACMAN_GPG_PASSPHRASE: ${{ secrets.PACMAN_GPG_PASSPHRASE }}
+    steps:
+      - name: Install git
+        run: pacman -Syu --noconfirm --needed git gnupg
+
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: pages
+        continue-on-error: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-packages
+          path: arch-packages
+
+      - name: Update static Pacman repo and push to gh-pages
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_DIR="pages/x86_64"
+          if [[ ! -d pages/.git ]]; then
+            rm -rf pages
+            mkdir -p pages
+            git -C pages init -b gh-pages
+            git -C pages remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          fi
+
+          mkdir -p "$REPO_DIR"
+          rm -f "$REPO_DIR"/waydeck-*.pkg.tar.zst "$REPO_DIR"/waydeck-*.pkg.tar.zst.sig
+          cp arch-packages/*.pkg.tar.zst "$REPO_DIR/"
+          if compgen -G "arch-packages/*.pkg.tar.zst.sig" >/dev/null; then
+            cp arch-packages/*.pkg.tar.zst.sig "$REPO_DIR/"
+          fi
+
+          SIGN_ARGS=()
+          if [[ -n "${PACMAN_GPG_PRIVATE_KEY:-}" ]]; then
+            export GNUPGHOME="$(mktemp -d)"
+            printf '%s\n' "$PACMAN_GPG_PRIVATE_KEY" | gpg --batch --import
+            SIGN_ARGS=(--sign)
+          fi
+
+          cd "$REPO_DIR"
+          repo-add "${SIGN_ARGS[@]}" waydeck.db.tar.gz waydeck-*.pkg.tar.zst
+          rm -f waydeck.db waydeck.files waydeck.db.sig waydeck.files.sig
+          cp waydeck.db.tar.gz waydeck.db
+          cp waydeck.files.tar.gz waydeck.files
+          if [[ -f waydeck.db.tar.gz.sig ]]; then
+            cp waydeck.db.tar.gz.sig waydeck.db.sig
+          fi
+          if [[ -f waydeck.files.tar.gz.sig ]]; then
+            cp waydeck.files.tar.gz.sig waydeck.files.sig
+          fi
+          cd - >/dev/null
+
+          cat > pages/index.html <<'EOF'
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>waydeck Pacman Repo</title>
+          <h1>waydeck Pacman Repository</h1>
+          <pre>[waydeck]
+          SigLevel = Optional TrustAll
+          Server = https://waydeck-dev.github.io/waydeck/$arch</pre>
+          <p>Then run: <code>sudo pacman -Sy waydeck</code></p>
+          EOF
+
+          git -C pages config user.name "github-actions[bot]"
+          git -C pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C pages add -A
+          if git -C pages diff --cached --quiet; then
+            echo "No changes to pacman repo."
+            exit 0
+          fi
+          git -C pages commit -m "chore(repo): update waydeck ${{ needs.meta.outputs.version }}"
+          git -C pages push origin gh-pages

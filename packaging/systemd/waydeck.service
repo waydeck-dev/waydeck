@@ -1,0 +1,15 @@
+[Unit]
+Description=Waydeck headless Wayland game streaming server
+After=graphical-session.target pipewire.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+Environment=RUST_LOG=info
+EnvironmentFile=-%h/.config/waydeck/env
+ExecStart=/usr/bin/waydeck-server run --mode compositor --transport moonlight --moonlight-port 47989 --web-bind 0.0.0.0:47990
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

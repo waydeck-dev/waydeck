@@ -1,0 +1,82 @@
+name: "waydeck"
+arch: "amd64"
+platform: "linux"
+version: "${VERSION}"
+release: "1"
+section: "games"
+priority: "optional"
+maintainer: "waydeck-dev <https://github.com/waydeck-dev/waydeck>"
+description: |
+  Headless Wayland game streaming server.
+  Adapts to any client device's native resolution and refresh rate with
+  Moonlight compatibility and an embedded web management UI.
+homepage: "https://github.com/waydeck-dev/waydeck"
+license: "MIT OR Apache-2.0"
+
+contents:
+  - src: target/release/waydeck-server
+    dst: /usr/bin/waydeck-server
+    file_info:
+      mode: 0755
+  - src: target/release/waydeck-probe
+    dst: /usr/bin/waydeck-probe
+    file_info:
+      mode: 0755
+  - src: packaging/systemd/waydeck.service
+    dst: /usr/lib/systemd/user/waydeck.service
+    file_info:
+      mode: 0644
+  - src: deploy/apps.example.toml
+    dst: /usr/share/waydeck/apps.example.toml
+    file_info:
+      mode: 0644
+  - src: deploy/99-waydeck-uinput.rules
+    dst: /usr/share/waydeck/99-waydeck-uinput.rules
+    file_info:
+      mode: 0644
+  - src: deploy/start-kde-desktop.sh
+    dst: /usr/share/waydeck/start-kde-desktop.sh
+    file_info:
+      mode: 0755
+  - src: deploy/start-steam-bigpicture.sh
+    dst: /usr/share/waydeck/start-steam-bigpicture.sh
+    file_info:
+      mode: 0755
+  - src: README.md
+    dst: /usr/share/doc/waydeck/README.md
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libavcodec60 | libavcodec61 | libavcodec62 | libavcodec-extra
+      - libavutil58 | libavutil59 | libavutil60
+      - libdrm2
+      - libgbm1
+      - libopus0
+      - libpipewire-0.3-0t64 | libpipewire-0.3-0
+      - libva-drm2
+      - libva2
+      - libvulkan1
+      - libwayland-server0
+      - libxkbcommon0
+    recommends:
+      - xwayland
+      - avahi-daemon
+  rpm:
+    depends:
+      - libdrm
+      - libva
+      - libwayland-server
+      - libxkbcommon
+      - mesa-libgbm
+      - opus
+      - pipewire-libs
+      - vulkan-loader
+    recommends:
+      - xorg-x11-server-Xwayland
+      - avahi
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
