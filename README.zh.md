@@ -1,0 +1,61 @@
+<div align="center">
+  <h1 align="center">waydeck</h1>
+  <p align="center">基于 Wayland 协议的游戏串流服务端 —— 无需显示器，适配任意设备原生分辨率与刷新率，兼容 Moonlight 客户端</p>
+  <p align="center"><a href="README.md">English</a> | 中文</p>
+
+  <img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-green" alt="License">
+  <img src="https://img.shields.io/badge/Wayland-Native-FFBC00" alt="Wayland">
+  <img src="https://img.shields.io/badge/Linux-x86__64-informational" alt="Linux x86_64">
+  <img src="https://img.shields.io/badge/Rust-Server-000000" alt="Rust">
+  <img src="https://img.shields.io/badge/Moonlight-Compatible-5865F2" alt="Moonlight Compatible">
+  <br>
+  <a href="https://github.com/waydeck-dev/waydeck/stargazers"><img src="https://img.shields.io/github/stars/waydeck-dev/waydeck.svg" alt="GitHub stars"></a>
+</div>
+
+---
+
+<table align="center">
+  <tr>
+    <td align="center" valign="bottom">
+      <img src="./docs/images/demo-iphone.jpg" height="290" alt="iPhone 全屏串流游戏画面">
+      <br><sub>iPhone — 原生比例全屏游戏串流实拍</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="./docs/images/demo-macbook.jpg" height="290" alt="MacBook Air 原生分辨率串流 Arch Linux KDE Plasma 桌面">
+      <br><sub>MacBook Air — 原生分辨率 Linux 桌面与游戏会话</sub>
+    </td>
+  </tr>
+</table>
+
+**waydeck** 是一款面向 Linux 宿主机的游戏串流服务端，专注优化游戏场景。名称融合 `droiddeck` 与 `waydroid`，意为基于 Wayland 协议的掌机/客厅游戏串流服务端，让你在手机、平板、笔记本和电视上随时随地流畅开玩。
+
+## 核心特性
+
+- **无需显示器** — 服务端无需连接物理屏幕或显卡欺骗器即可直接启动并串流，同时不影响宿主机日常使用。
+- **适配任意设备分辨率与刷新率** — 无论是 Mac、iPhone，还是安卓手机、平板，都能自动按客户端的原生分辨率和刷新率进行渲染与串流，画面清晰流畅。
+- **高性能、低延迟** — 专注优化游戏体验，提供顺滑的画面节奏、跟手的键鼠与手柄操作（支持震动反馈）以及低延迟音频。
+- **兼容 Moonlight 客户端** — 直接支持 macOS、Windows、Linux、iOS、Android 与电视端 Moonlight 接入，开箱即用。
+- **内置网页配对与管理** — 可通过浏览器轻松完成设备配对、查看运行状态以及管理可启动的应用。
+- **游戏与桌面按需切换** — 支持直接进入 Steam Big Picture 大屏模式、单个游戏，或完整的 Linux 桌面会话。
+
+## 快速上手
+
+> 源码与发布包正在整理上传中。
+
+启动服务端后：
+
+1. 在 Linux 宿主机运行 **waydeck** 服务端；
+2. 在手机、平板、电脑或电视上打开 **Moonlight**，找到宿主机并点击配对；
+3. 在网页管理界面或命令行输入 4 位配对 PIN 码，选择应用或桌面会话即可开始游玩。
+
+## 支持客户端
+
+| 平台 | 客户端 |
+| --- | --- |
+| macOS / Windows / Linux | Moonlight |
+| iOS / iPadOS | Moonlight |
+| Android 手机 / 平板 / 电视 | Moonlight |
+
+## License
+
+采用 `MIT OR Apache-2.0` 双协议开源。
