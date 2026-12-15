@@ -1,0 +1,141 @@
+#version 450
+
+layout(binding = 0) uniform sampler2D src_rgba;
+
+#ifdef FMT_P010
+layout(binding = 1, r16) writeonly uniform image2D dst_y;
+layout(binding = 2, rg16) writeonly uniform image2D dst_uv;
+#else
+layout(binding = 1, r8) writeonly uniform image2D dst_y;
+layout(binding = 2, rg8) writeonly uniform image2D dst_uv;
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    uint color_mode;   // 0 = BT.601 Full-Range (420f), 1 = BT.709 Limited, 2 = BT.709 Full
+    uint swizzle_mode; // 0 = RGB (as sampled), 1 = swap R<->B (if raw RGBA view over BGRA)
+    int cursor_x;      // < 0 hides software cursor
+    int cursor_y;
+} pc;
+
+vec3 rgb_to_yuv(vec3 rgb) {
+    if (pc.color_mode == 1u) {
+        float y  = (16.0 / 255.0) + (219.0 / 255.0) * (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b);
+        float cb = 0.5 + (224.0 / 255.0) * (-0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b);
+        float cr = 0.5 + (224.0 / 255.0) * ( 0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b);
+        return clamp(vec3(y, cb, cr), 0.0, 1.0);
+    } else if (pc.color_mode == 2u) {
+        float y  = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+        float cb = -0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b + 0.5;
+        float cr =  0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b + 0.5;
+        return clamp(vec3(y, cb, cr), 0.0, 1.0);
+    } else {
+        // BT.601 Full Range (420f)
+        float y  =  0.299000 * rgb.r + 0.587000 * rgb.g + 0.114000 * rgb.b;
+        float cb = -0.168736 * rgb.r - 0.331264 * rgb.g + 0.500000 * rgb.b + 0.5;
+        float cr =  0.500000 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b + 0.5;
+        return clamp(vec3(y, cb, cr), 0.0, 1.0);
+    }
+}
+
+vec3 apply_cursor(vec3 rgb, uint x, uint y) {
+    if (pc.cursor_x < 0 || pc.cursor_y < 0) {
+        return rgb;
+    }
+    int dx = int(x) - pc.cursor_x;
+    int dy = int(y) - pc.cursor_y;
+    // Fast reject outside 20x26 cursor bounding box
+    if (dx < -1 || dx > 20 || dy < -1 || dy > 26) {
+        return rgb;
+    }
+    // Crisp arrow silhouette:
+    //   body: dy in [0..22], 0 <= dx <= dy * 0.72, and cut-out notch on bottom right
+    //   tail: dy in [16..24], narrow diagonal stem
+    bool inside_head = (dy >= 0 && dy <= 18 && dx >= 0 && float(dx) <= float(dy) * 0.78 && (dy <= 14 || float(dx) <= 13.0 - float(dy - 14) * 1.4));
+    bool inside_tail = (dy >= 13 && dy <= 23 && float(dx) >= float(dy) * 0.30 + 0.5 && float(dx) <= float(dy) * 0.30 + 4.0);
+    bool fill = inside_head || inside_tail;
+
+    // 1px dark outline around arrow for high contrast on both light and dark UIs
+    bool outline = false;
+    if (!fill) {
+        int odx[4] = int[4](-1, 1, 0, 0);
+        int ody[4] = int[4](0, 0, -1, 1);
+        for (int i = 0; i < 4; i++) {
+            int nx = dx + odx[i];
+            int ny = dy + ody[i];
+            bool nh = (ny >= 0 && ny <= 18 && nx >= 0 && float(nx) <= float(ny) * 0.78 && (ny <= 14 || float(nx) <= 13.0 - float(ny - 14) * 1.4));
+            bool nt = (ny >= 13 && ny <= 23 && float(nx) >= float(ny) * 0.30 + 0.5 && float(nx) <= float(ny) * 0.30 + 4.0);
+            if (nh || nt) {
+                outline = true;
+                break;
+            }
+        }
+    }
+    if (fill) return vec3(1.0, 1.0, 1.0);
+    if (outline) return vec3(0.05, 0.05, 0.08);
+    return rgb;
+}
+
+vec3 fetch_rgb(uint x, uint y) {
+    // Aspect-preserving fit inside dst_w x dst_h (letterbox/pillarbox black if ratios differ).
+    float dst_wf = float(pc.dst_w);
+    float dst_hf = float(pc.dst_h);
+    float src_wf = float(pc.src_w);
+    float src_hf = float(pc.src_h);
+
+    float scale = min(dst_wf / src_wf, dst_hf / src_hf);
+    float fit_w = src_wf * scale;
+    float fit_h = src_hf * scale;
+    float off_x = 0.5 * (dst_wf - fit_w);
+    float off_y = 0.5 * (dst_hf - fit_h);
+
+    float px = float(x) + 0.5;
+    float py = float(y) + 0.5;
+    if (px < off_x || px >= off_x + fit_w || py < off_y || py >= off_y + fit_h) {
+        return vec3(0.0, 0.0, 0.0);
+    }
+
+    vec2 uv = vec2((px - off_x) / fit_w, (py - off_y) / fit_h);
+    vec3 rgb = textureLod(src_rgba, uv, 0.0).rgb;
+    if (pc.swizzle_mode == 1u) {
+        rgb = rgb.bgr;
+    }
+    return apply_cursor(rgb, x, y);
+}
+
+void main() {
+    uvec2 uv_coord = gl_GlobalInvocationID.xy;
+    uvec2 base = uv_coord * 2u;
+    if (base.x >= pc.dst_w || base.y >= pc.dst_h) {
+        return;
+    }
+
+    uvec2 p00 = base;
+    uvec2 p10 = uvec2(min(base.x + 1u, pc.dst_w - 1u), base.y);
+    uvec2 p01 = uvec2(base.x, min(base.y + 1u, pc.dst_h - 1u));
+    uvec2 p11 = uvec2(min(base.x + 1u, pc.dst_w - 1u), min(base.y + 1u, pc.dst_h - 1u));
+
+    vec3 yuv00 = rgb_to_yuv(fetch_rgb(p00.x, p00.y));
+    vec3 yuv10 = rgb_to_yuv(fetch_rgb(p10.x, p10.y));
+    vec3 yuv01 = rgb_to_yuv(fetch_rgb(p01.x, p01.y));
+    vec3 yuv11 = rgb_to_yuv(fetch_rgb(p11.x, p11.y));
+
+    imageStore(dst_y, ivec2(p00), vec4(yuv00.x, 0.0, 0.0, 1.0));
+    if (base.x + 1u < pc.dst_w) {
+        imageStore(dst_y, ivec2(p10), vec4(yuv10.x, 0.0, 0.0, 1.0));
+    }
+    if (base.y + 1u < pc.dst_h) {
+        imageStore(dst_y, ivec2(p01), vec4(yuv01.x, 0.0, 0.0, 1.0));
+    }
+    if (base.x + 1u < pc.dst_w && base.y + 1u < pc.dst_h) {
+        imageStore(dst_y, ivec2(p11), vec4(yuv11.x, 0.0, 0.0, 1.0));
+    }
+
+    vec2 uv_avg = 0.25 * (yuv00.yz + yuv10.yz + yuv01.yz + yuv11.yz);
+    imageStore(dst_uv, ivec2(uv_coord), vec4(uv_avg, 0.0, 1.0));
+}

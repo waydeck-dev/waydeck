@@ -1,0 +1,387 @@
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::os::fd::RawFd;
+
+use anyhow::{anyhow, bail, Result};
+use waydeck_proto::{PixelFormat, VideoCodec, VideoFrameFlags};
+
+mod ffi;
+mod vulkan;
+
+static TEST_PATTERN_NV12_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/test_pattern_nv12.spv"));
+static TEST_PATTERN_P010_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/test_pattern_p010.spv"));
+static BGRA_TO_NV12_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bgra_to_nv12.spv"));
+static BGRA_TO_P010_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bgra_to_p010.spv"));
+
+#[derive(Debug, Clone)]
+pub struct VulkanDeviceInfo {
+    pub index: u32,
+    pub name: String,
+    pub driver_name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub has_video_encode_h265: bool,
+    pub has_video_encode_av1: bool,
+    pub has_intra_refresh: bool,
+    pub has_dmabuf_import: bool,
+    pub has_drm_modifier: bool,
+    pub has_external_semaphore_fd: bool,
+}
+
+pub fn probe_vulkan_devices() -> Result<Vec<VulkanDeviceInfo>> {
+    vulkan::probe_devices()
+}
+
+pub fn query_vulkan_drm_modifiers(device_index: Option<i32>, drm_fourcc: u32) -> Vec<u64> {
+    vulkan::query_drm_modifiers(device_index, drm_fourcc)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderBackend {
+    /// Zero-copy Rust `ash` Vulkan Compute + FFmpeg `hevc_vulkan` / `av1_vulkan` (primary path).
+    Vulkan,
+    /// Fallback FFmpeg `hevc_vaapi` / `av1_vaapi` on `/dev/dri/renderD129`.
+    Vaapi,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncoderConfig {
+    pub backend: EncoderBackend,
+    pub vulkan_device_index: Option<i32>,
+    pub drm_device: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub bitrate_kbps: u32,
+    pub codec: VideoCodec,
+    pub pixel_format: PixelFormat,
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        Self {
+            backend: EncoderBackend::Vulkan,
+            vulkan_device_index: None,
+            drm_device: "/dev/dri/renderD129".into(),
+            width: 2560,
+            height: 1664,
+            fps_num: 60,
+            fps_den: 1,
+            bitrate_kbps: 80_000,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::Nv12FullBt601,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DmabufDescriptor {
+    pub width: u32,
+    pub height: u32,
+    pub drm_fourcc: u32,
+    pub drm_modifier: u64,
+    pub num_planes: u32,
+    pub fds: [RawFd; 4],
+    pub offsets: [u32; 4],
+    pub strides: [u32; 4],
+    pub sync_fd: Option<RawFd>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedVideoFrame {
+    pub frame_id: u32,
+    pub data: Vec<u8>,
+    pub is_keyframe: bool,
+    pub frame_flags: VideoFrameFlags,
+    pub render_done_us: u64,
+    pub encode_done_us: u64,
+    pub compute_us: u64,
+    pub encode_us: u64,
+}
+
+enum InnerEncoder {
+    Vulkan(Box<vulkan::VulkanZeroCopyEncoder>),
+    Vaapi(*mut c_void),
+}
+
+// SAFETY: Encoder handle is exclusively owned by the encoding thread.
+unsafe impl Send for InnerEncoder {}
+
+impl Drop for InnerEncoder {
+    fn drop(&mut self) {
+        if let InnerEncoder::Vaapi(ptr) = *self {
+            unsafe { ffi::pl_vaapi_enc_destroy(ptr) };
+        }
+    }
+}
+
+pub struct VideoEncoder {
+    cfg: EncoderConfig,
+    inner: InnerEncoder,
+    gpu_name: String,
+    codec_name: String,
+    has_intra_refresh: bool,
+}
+
+impl VideoEncoder {
+    pub fn new(cfg: EncoderConfig) -> Result<Self> {
+        match cfg.backend {
+            EncoderBackend::Vulkan => {
+                let (tp_spv, conv_spv) = if cfg.pixel_format.is_10bit() {
+                    (TEST_PATTERN_P010_SPV, BGRA_TO_P010_SPV)
+                } else {
+                    (TEST_PATTERN_NV12_SPV, BGRA_TO_NV12_SPV)
+                };
+                let vk_enc = vulkan::VulkanZeroCopyEncoder::new(cfg.clone(), tp_spv, conv_spv)?;
+                let gpu_name = vk_enc.gpu_name().to_owned();
+                let codec_name = vk_enc.codec_name().to_owned();
+                let has_intra_refresh = vk_enc.has_intra_refresh();
+                Ok(Self {
+                    cfg,
+                    inner: InnerEncoder::Vulkan(Box::new(vk_enc)),
+                    gpu_name,
+                    codec_name,
+                    has_intra_refresh,
+                })
+            }
+            EncoderBackend::Vaapi => {
+                let mut err_buf = [0 as c_char; 512];
+                let c_dev = CString::new(cfg.drm_device.as_str())
+                    .map_err(|_| anyhow!("invalid drm_device path"))?;
+                let c_cfg = ffi::PlVaapiEncoderConfig {
+                    drm_device: c_dev.as_ptr(),
+                    width: cfg.width,
+                    height: cfg.height,
+                    fps_num: cfg.fps_num,
+                    fps_den: cfg.fps_den,
+                    bitrate_kbps: cfg.bitrate_kbps,
+                    codec: match cfg.codec {
+                        VideoCodec::Hevc => 0,
+                        VideoCodec::Av1 => 1,
+                        VideoCodec::H264 => 2,
+                    },
+                    pixel_format: match cfg.pixel_format {
+                        PixelFormat::Nv12FullBt601 => 0,
+                        PixelFormat::Nv12LimitedBt709 => 1,
+                        PixelFormat::P010Bt709 => 2,
+                        PixelFormat::P010Bt2020 => 3,
+                    },
+                };
+                let ptr = unsafe {
+                    ffi::pl_vaapi_enc_create(&c_cfg, err_buf.as_mut_ptr(), err_buf.len())
+                };
+                if ptr.is_null() {
+                    bail!(
+                        "VAAPI encoder init failed: {}",
+                        ffi::cstr_buf_to_string(&err_buf)
+                    );
+                }
+                let codec_name =
+                    ffi::cptr_to_string(unsafe { ffi::pl_vaapi_enc_codec_name(ptr) });
+                Ok(Self {
+                    gpu_name: format!("VAAPI ({})", cfg.drm_device),
+                    cfg,
+                    inner: InnerEncoder::Vaapi(ptr),
+                    codec_name,
+                    has_intra_refresh: false,
+                })
+            }
+        }
+    }
+
+    pub fn config(&self) -> &EncoderConfig {
+        &self.cfg
+    }
+
+    pub fn gpu_name(&self) -> &str {
+        &self.gpu_name
+    }
+
+    pub fn codec_name(&self) -> &str {
+        &self.codec_name
+    }
+
+    pub fn has_intra_refresh(&self) -> bool {
+        self.has_intra_refresh
+    }
+
+    pub fn set_cursor_pos(&mut self, pos: Option<(i32, i32)>) {
+        if let InnerEncoder::Vulkan(vk) = &mut self.inner {
+            vk.set_cursor_pos(pos);
+        }
+    }
+
+    pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<()> {
+        match &mut self.inner {
+            InnerEncoder::Vulkan(vk) => vk.set_bitrate_kbps(bitrate_kbps)?,
+            InnerEncoder::Vaapi(ptr) => {
+                let rc = unsafe { ffi::pl_vaapi_enc_set_bitrate(*ptr, bitrate_kbps) };
+                if rc < 0 {
+                    bail!("failed to update VAAPI bitrate to {bitrate_kbps} kbps");
+                }
+            }
+        }
+        self.cfg.bitrate_kbps = bitrate_kbps;
+        Ok(())
+    }
+
+    fn base_frame_flags(&self, is_keyframe: bool) -> VideoFrameFlags {
+        let mut flags = VideoFrameFlags::empty();
+        if is_keyframe {
+            flags |= VideoFrameFlags::KEYFRAME_IDR;
+        }
+        if self.cfg.pixel_format == PixelFormat::Nv12FullBt601 {
+            flags |= VideoFrameFlags::BT601_FULL;
+        }
+        if self.cfg.pixel_format.is_10bit() {
+            flags |= VideoFrameFlags::P010_10BIT;
+        }
+        match self.cfg.codec {
+            VideoCodec::Hevc => {}
+            VideoCodec::Av1 => flags |= VideoFrameFlags::CODEC_AV1,
+            VideoCodec::H264 => flags |= VideoFrameFlags::CODEC_H264,
+        }
+        flags
+    }
+
+    fn finalize_packet(
+        &self,
+        frame_id: u32,
+        render_done_us: u64,
+        mut pkt: ffi::PlEncodedPacket,
+    ) -> EncodedVideoFrame {
+        let data = if !pkt.data.is_null() && pkt.size > 0 {
+            unsafe { std::slice::from_raw_parts(pkt.data, pkt.size).to_vec() }
+        } else {
+            Vec::new()
+        };
+        let is_keyframe = pkt.is_keyframe != 0;
+        let compute_us = pkt.compute_us;
+        let encode_us = pkt.encode_us;
+        unsafe { ffi::pl_encoded_packet_free(&mut pkt) };
+
+        let encode_done_us = waydeck_sync::now_us();
+        EncodedVideoFrame {
+            frame_id,
+            data,
+            is_keyframe,
+            frame_flags: self.base_frame_flags(is_keyframe),
+            render_done_us,
+            encode_done_us,
+            compute_us,
+            encode_us,
+        }
+    }
+
+    pub fn encode_test_pattern(
+        &mut self,
+        frame_id: u32,
+        render_done_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedVideoFrame>> {
+        let pkt_opt = match &mut self.inner {
+            InnerEncoder::Vulkan(vk) => {
+                vk.encode_test_pattern(frame_id, render_done_us as i64, force_idr)?
+            }
+            InnerEncoder::Vaapi(ptr) => {
+                let mut err_buf = [0 as c_char; 512];
+                let mut pkt = ffi::PlEncodedPacket::default();
+                let rc = unsafe {
+                    ffi::pl_vaapi_enc_encode_test_pattern(
+                        *ptr,
+                        frame_id,
+                        render_done_us as i64,
+                        c_int::from(force_idr),
+                        &mut pkt,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                if rc < 0 {
+                    bail!(
+                        "VAAPI test pattern encode failed: {}",
+                        ffi::cstr_buf_to_string(&err_buf)
+                    );
+                }
+                if rc == 1 { None } else { Some(pkt) }
+            }
+        };
+        Ok(pkt_opt.map(|p| self.finalize_packet(frame_id, render_done_us, p)))
+    }
+
+    pub fn encode_dmabuf(
+        &mut self,
+        frame_id: u32,
+        dmabuf: &DmabufDescriptor,
+        render_done_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedVideoFrame>> {
+        let pkt_opt = match &mut self.inner {
+            InnerEncoder::Vulkan(vk) => {
+                vk.encode_dmabuf(dmabuf, render_done_us as i64, force_idr)?
+            }
+            InnerEncoder::Vaapi(_) => {
+                bail!("DMA-BUF direct compute import requires the Vulkan encoder backend");
+            }
+        };
+        Ok(pkt_opt.map(|p| self.finalize_packet(frame_id, render_done_us, p)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_shm(
+        &mut self,
+        frame_id: u32,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        drm_fourcc: u32,
+        render_done_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedVideoFrame>> {
+        let required = (stride as usize).saturating_mul(height as usize);
+        if pixels.len() < required {
+            bail!("SHM buffer too small: {} < {}", pixels.len(), required);
+        }
+        let pkt_opt = match &mut self.inner {
+            InnerEncoder::Vulkan(vk) => vk.encode_shm(
+                pixels,
+                width,
+                height,
+                stride,
+                drm_fourcc,
+                render_done_us as i64,
+                force_idr,
+            )?,
+            InnerEncoder::Vaapi(ptr) => {
+                let mut err_buf = [0 as c_char; 512];
+                let mut pkt = ffi::PlEncodedPacket::default();
+                let rc = unsafe {
+                    ffi::pl_vaapi_enc_encode_shm(
+                        *ptr,
+                        pixels.as_ptr(),
+                        width,
+                        height,
+                        stride,
+                        drm_fourcc,
+                        render_done_us as i64,
+                        c_int::from(force_idr),
+                        &mut pkt,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                if rc < 0 {
+                    bail!(
+                        "VAAPI SHM encode failed: {}",
+                        ffi::cstr_buf_to_string(&err_buf)
+                    );
+                }
+                if rc == 1 { None } else { Some(pkt) }
+            }
+        };
+        Ok(pkt_opt.map(|p| self.finalize_packet(frame_id, render_done_us, p)))
+    }
+}

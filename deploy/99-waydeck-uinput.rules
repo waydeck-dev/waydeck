@@ -1,0 +1,13 @@
+# Waydeck udev isolation rule template (optional; only needed when using `--uinput-kbm`).
+# Prevents the host desktop compositor (KDE KWin / Niri / libinput) from grabbing
+# Waydeck's virtual keyboard/mouse devices, while keeping them accessible to Waydeck sessions.
+#
+# Note: In default `--mode compositor`, keyboard and mouse are injected directly into
+# Waydeck's isolated Smithay Wayland seat, so you do NOT need to install this rule
+# unless you explicitly enable `--uinput-kbm`.
+#
+# Install (optional):
+#   sudo cp deploy/99-waydeck-uinput.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+ACTION=="add|change", SUBSYSTEM=="input", ATTRS{name}=="Waydeck Virtual Keyboard & Mouse", ENV{LIBINPUT_IGNORE_DEVICE}="1"

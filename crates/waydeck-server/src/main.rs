@@ -1,0 +1,603 @@
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use waydeck_proto::{
+    PixelFormat, VideoCodec, DEFAULT_DISCOVERY_PORT, DEFAULT_SERVER_PORT,
+};
+use waydeck_server::apps::AppCatalog;
+use waydeck_server::audio::AudioSourceMode;
+use waydeck_server::encode::{probe_vulkan_devices, EncoderBackend, EncoderConfig, VideoEncoder};
+use waydeck_server::input::InputManagerConfig;
+use waydeck_server::session::{run_server, ServerMode, ServerRuntimeConfig, TransportKind};
+use tracing::info;
+
+static GLOBAL_RUNNING: AtomicBool = AtomicBool::new(true);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    GLOBAL_RUNNING.store(false, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliMode {
+    TestPattern,
+    Compositor,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliTransport {
+    /// Moonlight / GameStream compatible host transport (default first receiver client)
+    Moonlight,
+    /// Waydeck native UDP transport (with Virtual VSync PLL)
+    Native,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliBackend {
+    Vulkan,
+    Vaapi,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCodec {
+    Hevc,
+    Av1,
+    H264,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliPixelFormat {
+    /// NV12 8-bit Full-Range BT.601 (`420f` — zero-fork macOS gpui::surface contract)
+    Nv12Bt601Full,
+    /// NV12 8-bit Limited-Range BT.709
+    Nv12Bt709,
+    /// P010 10-bit BT.709
+    P010Bt709,
+    /// P010 10-bit BT.2020 PQ
+    P010Bt2020,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliAudio {
+    Pipewire,
+    Tone,
+    Disabled,
+}
+
+impl From<CliCodec> for VideoCodec {
+    fn from(c: CliCodec) -> Self {
+        match c {
+            CliCodec::Hevc => VideoCodec::Hevc,
+            CliCodec::Av1 => VideoCodec::Av1,
+            CliCodec::H264 => VideoCodec::H264,
+        }
+    }
+}
+
+impl From<CliPixelFormat> for PixelFormat {
+    fn from(p: CliPixelFormat) -> Self {
+        match p {
+            CliPixelFormat::Nv12Bt601Full => PixelFormat::Nv12FullBt601,
+            CliPixelFormat::Nv12Bt709 => PixelFormat::Nv12LimitedBt709,
+            CliPixelFormat::P010Bt709 => PixelFormat::P010Bt709,
+            CliPixelFormat::P010Bt2020 => PixelFormat::P010Bt2020,
+        }
+    }
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "waydeck-server",
+    about = "Waydeck host streaming server (Smithay headless Wayland + zero-copy Vulkan Compute/hevc_vulkan + Virtual VSync PLL)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Inspect Vulkan GPUs, video encode extensions, DRM render nodes, and /dev/uinput readiness.
+    ProbeGpu,
+
+    /// List configured Wolf-style headless launchers/apps and whether each binary is installed.
+    ListApps {
+        #[arg(long)]
+        apps_config: Option<PathBuf>,
+    },
+
+    /// Run a real zero-copy GPU Compute + hardware encode throughput & latency benchmark.
+    Benchmark {
+        #[arg(long, value_enum, default_value_t = CliBackend::Vulkan)]
+        encoder: CliBackend,
+        #[arg(long, value_enum, default_value_t = CliCodec::Hevc)]
+        codec: CliCodec,
+        #[arg(long, value_enum, default_value_t = CliPixelFormat::Nv12Bt601Full)]
+        pixel_format: CliPixelFormat,
+        #[arg(long, default_value_t = 2560)]
+        width: u32,
+        #[arg(long, default_value_t = 1664)]
+        height: u32,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        #[arg(long, default_value_t = 80_000)]
+        bitrate_kbps: u32,
+        #[arg(long, default_value_t = 180)]
+        frames: u32,
+        #[arg(long)]
+        vulkan_device: Option<i32>,
+        #[arg(long, default_value = "/dev/dri/renderD129")]
+        drm_device: String,
+        /// Optional path to write the raw Annex-B HEVC/AV1 bitstream for ffprobe/ffmpeg validation.
+        #[arg(long)]
+        dump_bitstream: Option<PathBuf>,
+    },
+
+    /// Submit a 4-digit Moonlight pairing PIN to a running Waydeck server.
+    MoonlightPin {
+        /// 4-digit PIN displayed by Moonlight during pairing.
+        pin: String,
+        /// Local PIN admin port (defaults to moonlight_http_port + 1 = 47990).
+        #[arg(long, default_value_t = 47990)]
+        admin_port: u16,
+    },
+
+    /// Start the Waydeck streaming server.
+    Run {
+        #[arg(long, value_enum, default_value_t = CliMode::TestPattern)]
+        mode: CliMode,
+        /// Streaming receiver transport (`moonlight` is the default first receiver client).
+        #[arg(long, value_enum, default_value_t = CliTransport::Moonlight)]
+        transport: CliTransport,
+        /// Base HTTP port for Moonlight port family (HTTPS=port-5, PIN=port+1, Video=port+9, Ctrl=port+10, Audio=port+11, RTSP=port+21).
+        #[arg(long, default_value_t = 47989)]
+        moonlight_port: u16,
+        /// Directory for persistent Moonlight RSA identity & paired client certs (default ~/.config/waydeck/moonlight).
+        #[arg(long)]
+        moonlight_state_dir: Option<PathBuf>,
+        /// Disable Avahi `_nvstream._tcp` mDNS LAN discovery advertisement.
+        #[arg(long)]
+        no_mdns: bool,
+        /// Optional fixed 4-digit PIN for headless/automated Moonlight pairing.
+        #[arg(long)]
+        moonlight_auto_pin: Option<String>,
+        /// Fraction of frame interval over which multi-packet video frames are paced (reduces micro-burst jitter).
+        #[arg(long, default_value_t = 0.25)]
+        moonlight_pacing_fraction: f64,
+        /// Maximum per-frame packet pacing window in microseconds.
+        #[arg(long, default_value_t = 2500)]
+        moonlight_max_pacing_us: u64,
+        /// Bind address for the embedded Sunshine-style Vue Web UI (defaults to `0.0.0.0:<moonlight_port + 1>`).
+        #[arg(long)]
+        web_bind: Option<SocketAddr>,
+        /// Disable the embedded Vue Web UI server.
+        #[arg(long)]
+        no_web_ui: bool,
+        #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_SERVER_PORT}").parse().unwrap())]
+        bind: SocketAddr,
+        #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_DISCOVERY_PORT}").parse().unwrap())]
+        discovery_bind: SocketAddr,
+        #[arg(long)]
+        no_discovery: bool,
+        #[arg(long, value_enum, default_value_t = CliBackend::Vulkan)]
+        encoder: CliBackend,
+        #[arg(long, value_enum, default_value_t = CliCodec::Hevc)]
+        codec: CliCodec,
+        #[arg(long, value_enum, default_value_t = CliPixelFormat::Nv12Bt601Full)]
+        pixel_format: CliPixelFormat,
+        #[arg(long, default_value_t = 2560)]
+        width: u32,
+        #[arg(long, default_value_t = 1664)]
+        height: u32,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        #[arg(long, default_value_t = 80_000)]
+        bitrate_kbps: u32,
+        #[arg(long, default_value_t = 150_000)]
+        max_bitrate_kbps: u32,
+        #[arg(long, default_value_t = 1)]
+        base_fec_m: u16,
+        #[arg(long, value_enum, default_value_t = CliAudio::Pipewire)]
+        audio: CliAudio,
+        #[arg(long, default_value = "waydeck-sink")]
+        audio_sink_name: String,
+        #[arg(long, default_value_t = 128_000)]
+        audio_bitrate_bps: u32,
+        #[arg(long)]
+        vulkan_device: Option<i32>,
+        #[arg(long, default_value = "/dev/dri/renderD129")]
+        drm_device: String,
+        #[arg(long)]
+        wayland_socket: Option<String>,
+        #[arg(long)]
+        no_xwayland: bool,
+        /// Optional TOML app catalog path (defaults to ~/.config/waydeck/apps.toml or built-in defaults).
+        #[arg(long)]
+        apps_config: Option<PathBuf>,
+        #[arg(long)]
+        no_uinput_gamepad: bool,
+        /// Opt-in /dev/uinput keyboard & mouse (requires deploy/99-waydeck-uinput.rules to isolate host desktop).
+        #[arg(long)]
+        uinput_kbm: bool,
+        /// Launch an application inside the isolated compositor session (e.g. `vkcube --wsi wayland --present_mode 2`).
+        #[arg(long)]
+        exec: Option<String>,
+        #[arg(long)]
+        lock_resolution: bool,
+        /// Bypass Virtual VSync PLL and run fixed-period pacing (for A/B testing).
+        #[arg(long)]
+        fixed_pacing: bool,
+        #[arg(long, default_value_t = 10)]
+        session_timeout_secs: u64,
+        #[arg(long)]
+        max_frames: Option<u64>,
+    },
+}
+
+fn cmd_probe_gpu() -> Result<()> {
+    let devs = probe_vulkan_devices()?;
+    println!("Detected {} Vulkan physical device(s):", devs.len());
+    for d in &devs {
+        println!(
+            "  [{}] {} ({}) vendor=0x{:04x} device=0x{:04x}",
+            d.index, d.name, d.driver_name, d.vendor_id, d.device_id
+        );
+        println!(
+            "      hevc_encode={} av1_encode={} intra_refresh={} dmabuf={} drm_mod={} ext_sem_fd={}",
+            d.has_video_encode_h265,
+            d.has_video_encode_av1,
+            d.has_intra_refresh,
+            d.has_dmabuf_import,
+            d.has_drm_modifier,
+            d.has_external_semaphore_fd
+        );
+    }
+    println!(
+        "DRM renderD129 exists: {}",
+        std::path::Path::new("/dev/dri/renderD129").exists()
+    );
+    println!(
+        "/dev/uinput RW accessible: {}",
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/uinput")
+            .is_ok()
+    );
+    println!(
+        "Xwayland available: {}",
+        std::path::Path::new("/usr/bin/Xwayland").exists()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_benchmark(
+    encoder: CliBackend,
+    codec: CliCodec,
+    pixel_format: CliPixelFormat,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    frames: u32,
+    vulkan_device: Option<i32>,
+    drm_device: String,
+    dump_bitstream: Option<PathBuf>,
+) -> Result<()> {
+    let backend = match encoder {
+        CliBackend::Vulkan => EncoderBackend::Vulkan,
+        CliBackend::Vaapi => EncoderBackend::Vaapi,
+    };
+    let mut enc = VideoEncoder::new(EncoderConfig {
+        backend,
+        vulkan_device_index: vulkan_device,
+        drm_device,
+        width,
+        height,
+        fps_num: fps,
+        fps_den: 1,
+        bitrate_kbps,
+        codec: codec.into(),
+        pixel_format: pixel_format.into(),
+    })?;
+
+    info!(
+        gpu = enc.gpu_name(),
+        codec = enc.codec_name(),
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        frames,
+        "starting zero-copy GPU Compute + hardware encode benchmark"
+    );
+
+    let mut dump_file = match dump_bitstream {
+        Some(path) => Some(File::create(path)?),
+        None => None,
+    };
+
+    // Warmup 5 frames before measuring steady-state latency.
+    for w in 0..5u32 {
+        let _ = enc.encode_test_pattern(w, (w as u64) * 16_667, w == 0)?;
+    }
+
+    let mut compute_samples = Vec::with_capacity(frames as usize);
+    let mut encode_samples = Vec::with_capacity(frames as usize);
+    let mut total_samples = Vec::with_capacity(frames as usize);
+    let mut total_bytes = 0usize;
+    let mut idr_frames = 0u32;
+    let mut idr_bytes = 0usize;
+    let mut p_bytes = 0usize;
+
+    let wall_start = Instant::now();
+    for i in 0..frames {
+        let fid = i + 5;
+        let force_idr = i == 0;
+        let t0 = Instant::now();
+        let pkt = enc
+            .encode_test_pattern(fid, (fid as u64) * 16_667, force_idr)?
+            .ok_or_else(|| anyhow::anyhow!("encoder returned EAGAIN on frame {fid}"))?;
+        let wall_us = t0.elapsed().as_micros() as u64;
+
+        if let Some(ref mut f) = dump_file {
+            f.write_all(&pkt.data)?;
+        }
+
+        compute_samples.push(pkt.compute_us);
+        encode_samples.push(pkt.encode_us);
+        total_samples.push(wall_us);
+        total_bytes += pkt.data.len();
+        if pkt.is_keyframe {
+            idr_frames += 1;
+            idr_bytes += pkt.data.len();
+        } else {
+            p_bytes += pkt.data.len();
+        }
+    }
+    let wall_s = wall_start.elapsed().as_secs_f64();
+
+    if total_samples.is_empty() {
+        bail!("no frames encoded");
+    }
+    compute_samples.sort_unstable();
+    encode_samples.sort_unstable();
+    total_samples.sort_unstable();
+
+    let n = total_samples.len();
+    let pct = |v: &[u64], p: f64| -> u64 {
+        let idx = ((v.len() as f64 * p).ceil() as usize)
+            .saturating_sub(1)
+            .min(v.len() - 1);
+        v[idx]
+    };
+    let avg = |v: &[u64]| -> f64 { v.iter().sum::<u64>() as f64 / v.len() as f64 };
+
+    let actual_fps = n as f64 / wall_s;
+    let avg_kbps = (total_bytes as f64 * 8.0) / ((n as f64 / fps as f64) * 1000.0);
+
+    println!("=== Waydeck GPU Zero-Copy Encode Benchmark ===");
+    println!("GPU          : {}", enc.gpu_name());
+    println!("Encoder      : {} ({}x{} @ {}fps, target {} kbps)", enc.codec_name(), width, height, fps, bitrate_kbps);
+    println!("Frames       : {} in {:.3}s => {:.1} FPS", n, wall_s, actual_fps);
+    println!("Bitrate      : {:.1} kbps avg (IDR frames: {}, avg IDR={} B, avg P={} B)",
+        avg_kbps,
+        idr_frames,
+        if idr_frames > 0 { idr_bytes / idr_frames as usize } else { 0 },
+        if n > idr_frames as usize { p_bytes / (n - idr_frames as usize) } else { 0 }
+    );
+    println!(
+        "Compute (us) : avg={:.0}  p50={}  p95={}  p99={}",
+        avg(&compute_samples),
+        pct(&compute_samples, 0.50),
+        pct(&compute_samples, 0.95),
+        pct(&compute_samples, 0.99),
+    );
+    println!(
+        "Encode  (us) : avg={:.0}  p50={}  p95={}  p99={}",
+        avg(&encode_samples),
+        pct(&encode_samples, 0.50),
+        pct(&encode_samples, 0.95),
+        pct(&encode_samples, 0.99),
+    );
+    println!(
+        "Total   (us) : avg={:.0}  p50={}  p95={}  p99={}  (target < 3000 us)",
+        avg(&total_samples),
+        pct(&total_samples, 0.50),
+        pct(&total_samples, 0.95),
+        pct(&total_samples, 0.99),
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    install_signal_handlers();
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::ProbeGpu => cmd_probe_gpu(),
+        Commands::ListApps { apps_config } => {
+            let cat = AppCatalog::load(apps_config.as_deref())?;
+            let list = cat.to_proto_list(None);
+            println!("Waydeck Headless App Catalog ({} entries):", list.apps.len());
+            for app in list.apps {
+                let status = if app.available { "READY" } else { "not installed" };
+                println!("  {:<12} {:<24} [{:<10}] {}", app.id, app.title, app.category, status);
+            }
+            Ok(())
+        }
+        Commands::Benchmark {
+            encoder,
+            codec,
+            pixel_format,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            frames,
+            vulkan_device,
+            drm_device,
+            dump_bitstream,
+        } => cmd_benchmark(
+            encoder,
+            codec,
+            pixel_format,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            frames,
+            vulkan_device,
+            drm_device,
+            dump_bitstream,
+        ),
+        Commands::MoonlightPin { pin, admin_port } => {
+            let addr = format!("127.0.0.1:{admin_port}");
+            let mut stream = TcpStream::connect(&addr)
+                .map_err(|e| anyhow::anyhow!("failed connecting to Waydeck PIN admin at {addr}: {e}"))?;
+            let req = format!(
+                "POST /pin?pin={} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                pin.trim()
+            );
+            stream.write_all(req.as_bytes())?;
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp)?;
+            if resp.starts_with("HTTP/1.1 200") {
+                println!("Moonlight pairing PIN accepted by server on {addr}.");
+                Ok(())
+            } else {
+                bail!("server rejected PIN:\n{resp}");
+            }
+        }
+        Commands::Run {
+            mode,
+            transport,
+            moonlight_port,
+            moonlight_state_dir,
+            no_mdns,
+            moonlight_auto_pin,
+            moonlight_pacing_fraction,
+            moonlight_max_pacing_us,
+            web_bind,
+            no_web_ui,
+            bind,
+            discovery_bind,
+            no_discovery,
+            encoder,
+            codec,
+            pixel_format,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            max_bitrate_kbps,
+            base_fec_m,
+            audio,
+            audio_sink_name,
+            audio_bitrate_bps,
+            vulkan_device,
+            drm_device,
+            wayland_socket,
+            no_xwayland,
+            apps_config,
+            no_uinput_gamepad,
+            uinput_kbm,
+            exec,
+            lock_resolution,
+            fixed_pacing,
+            session_timeout_secs,
+            max_frames,
+        } => {
+            let running = Arc::new(AtomicBool::new(true));
+            let r_watcher = Arc::clone(&running);
+            std::thread::spawn(move || {
+                while GLOBAL_RUNNING.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                r_watcher.store(false, Ordering::SeqCst);
+            });
+
+            let runtime_cfg = ServerRuntimeConfig {
+                mode: match mode {
+                    CliMode::TestPattern => ServerMode::TestPattern,
+                    CliMode::Compositor => ServerMode::Compositor,
+                },
+                transport: match transport {
+                    CliTransport::Moonlight => TransportKind::Moonlight,
+                    CliTransport::Native => TransportKind::Native,
+                },
+                bind_addr: bind,
+                discovery_addr: if no_discovery { None } else { Some(discovery_bind) },
+                moonlight_http_port: moonlight_port,
+                moonlight_state_dir,
+                moonlight_enable_mdns: !no_mdns,
+                moonlight_auto_pin,
+                moonlight_pacing_fraction,
+                moonlight_max_pacing_us,
+                web_bind_addr: if no_web_ui {
+                    None
+                } else {
+                    Some(web_bind.unwrap_or_else(|| {
+                        SocketAddr::new(bind.ip(), moonlight_port.saturating_add(1))
+                    }))
+                },
+                encoder_backend: match encoder {
+                    CliBackend::Vulkan => EncoderBackend::Vulkan,
+                    CliBackend::Vaapi => EncoderBackend::Vaapi,
+                },
+                vulkan_device_index: vulkan_device,
+                drm_device,
+                width,
+                height,
+                fps_num: fps,
+                fps_den: 1,
+                codec: codec.into(),
+                pixel_format: pixel_format.into(),
+                bitrate_kbps,
+                max_bitrate_kbps,
+                base_fec_m,
+                audio_mode: match audio {
+                    CliAudio::Pipewire => AudioSourceMode::PipeWire,
+                    CliAudio::Tone => AudioSourceMode::TestTone,
+                    CliAudio::Disabled => AudioSourceMode::Disabled,
+                },
+                audio_sink_name,
+                audio_bitrate_bps,
+                input_cfg: InputManagerConfig {
+                    enable_uinput_gamepad: !no_uinput_gamepad,
+                    enable_uinput_kbm: uinput_kbm,
+                },
+                wayland_socket,
+                enable_xwayland: !no_xwayland,
+                apps_config,
+                exec_command: exec,
+                lock_server_resolution: lock_resolution,
+                force_fixed_pacing: fixed_pacing,
+                session_timeout_secs,
+                max_frames,
+            };
+            run_server(runtime_cfg, running)
+        }
+    }
+}

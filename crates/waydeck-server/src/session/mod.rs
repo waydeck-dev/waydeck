@@ -1,0 +1,1080 @@
+use std::net::SocketAddr;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use waydeck_compat_moonlight::{MoonlightAppEntry, MoonlightConfig, MoonlightPorts};
+use waydeck_proto::{
+    AppLifecycleState, AppStatus, PixelFormat, ServerCapabilities, ServerTelemetry, VideoCodec,
+};
+use waydeck_sync::{
+    now_us, AdaptiveLinkConfig, AdaptiveLinkController, FramePacer, PacingMode, PllConfig,
+    PllState,
+};
+use tracing::{debug, info, warn};
+
+use crate::apps::{is_executable_available, render_app_box_art, AppCatalog, AppManager};
+
+use crate::audio::{
+    enforce_isolated_audio_sink, wait_for_pulse_sink, AudioPipeline, AudioSourceMode,
+};
+use crate::compositor::{CapturedFrame, CompositorConfig, HeadlessCompositorHandle};
+use crate::encode::{probe_vulkan_devices, EncoderBackend, EncoderConfig, VideoEncoder};
+use crate::input::{InputManager, InputManagerConfig};
+use crate::transport::{
+    DiscoveryHandle, DiscoveryInfo, MoonlightTransport, NativeUdpConfig, NativeUdpTransport,
+    SessionConfig, SessionTransport, TransportEvent,
+};
+use crate::web::{ActiveSessionInfo, TuningConfig, WebCommand, WebSnapshot, WebUiServer};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    /// Moonlight / GameStream compatible host transport (primary first receiver client).
+    Moonlight,
+    /// Waydeck native UDP transport (with Virtual VSync PLL & 5-stage telemetry).
+    Native,
+}
+
+impl TransportKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Moonlight => "moonlight",
+            Self::Native => "native",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerMode {
+    /// Milestone 1 PoC: GPU Compute zero-copy dynamic test pattern -> hardware encode -> UDP + PLL.
+    TestPattern,
+    /// Milestone 2 Full Server: Smithay headless Wayland + XWayland Direct Scanout -> GPU Compute -> hardware encode.
+    Compositor,
+}
+
+impl ServerMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TestPattern => "test-pattern",
+            Self::Compositor => "compositor",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerRuntimeConfig {
+    pub mode: ServerMode,
+    pub transport: TransportKind,
+    pub bind_addr: SocketAddr,
+    pub discovery_addr: Option<SocketAddr>,
+    pub moonlight_http_port: u16,
+    pub moonlight_state_dir: Option<PathBuf>,
+    pub moonlight_enable_mdns: bool,
+    pub moonlight_auto_pin: Option<String>,
+    pub moonlight_pacing_fraction: f64,
+    pub moonlight_max_pacing_us: u64,
+    pub web_bind_addr: Option<SocketAddr>,
+    pub encoder_backend: EncoderBackend,
+    pub vulkan_device_index: Option<i32>,
+    pub drm_device: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub codec: VideoCodec,
+    pub pixel_format: PixelFormat,
+    pub bitrate_kbps: u32,
+    pub max_bitrate_kbps: u32,
+    pub base_fec_m: u16,
+    pub audio_mode: AudioSourceMode,
+    pub audio_sink_name: String,
+    pub audio_bitrate_bps: u32,
+    pub input_cfg: InputManagerConfig,
+    pub wayland_socket: Option<String>,
+    pub enable_xwayland: bool,
+    pub apps_config: Option<PathBuf>,
+    pub exec_command: Option<String>,
+    pub lock_server_resolution: bool,
+    pub force_fixed_pacing: bool,
+    pub session_timeout_secs: u64,
+    pub max_frames: Option<u64>,
+}
+
+fn host_name() -> String {
+    let mut buf = [0u8; 128];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    } else {
+        "archlinux".into()
+    }
+}
+
+fn stable_moonlight_app_id(id: &str) -> u32 {
+    // Deterministic 31-bit positive FNV-1a hash (matches Sunshine convention) so adding,
+    // removing, or reordering apps NEVER shifts existing IDs or scrambles Moonlight's cover cache.
+    let mut h: u32 = 2166136261;
+    for b in id.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    let masked = h & 0x7fff_ffff;
+    if masked == 0 { 1 } else { masked }
+}
+
+fn build_server_capabilities(cfg: &ServerRuntimeConfig, has_intra_refresh: bool) -> ServerCapabilities {
+    let mut caps = ServerCapabilities::VSYNC_PLL
+        | ServerCapabilities::FIVE_STAGE_TELEMETRY
+        | ServerCapabilities::DYNAMIC_BITRATE
+        | ServerCapabilities::ADAPTIVE_FEC;
+
+    if has_intra_refresh {
+        caps |= ServerCapabilities::INTRA_REFRESH;
+    }
+    if cfg.audio_mode != AudioSourceMode::Disabled {
+        caps |= ServerCapabilities::AUDIO_OPUS;
+    }
+    if cfg.input_cfg.enable_uinput_gamepad {
+        caps |= ServerCapabilities::RUMBLE_FEEDBACK;
+    }
+    match cfg.encoder_backend {
+        EncoderBackend::Vulkan => caps |= ServerCapabilities::HEVC_VULKAN,
+        EncoderBackend::Vaapi => caps |= ServerCapabilities::HEVC_VAAPI,
+    }
+    if cfg.mode == ServerMode::Compositor {
+        caps |= ServerCapabilities::DIRECT_SCANOUT;
+    }
+    caps
+}
+
+fn spawn_child_app(
+    cmd_str: &str,
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+    pipewire_sink: Option<&str>,
+) -> Result<Child> {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(cmd_str);
+    if let Some(wd) = wayland_display {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(xd) = x11_display {
+        cmd.env("DISPLAY", xd);
+    } else {
+        // Avoid accidentally popping up X11 apps onto the host desktop!
+        cmd.env_remove("DISPLAY");
+    }
+    if let Some(sink) = pipewire_sink {
+        cmd.env("PULSE_SINK", sink);
+        cmd.env("PIPEWIRE_NODE", sink);
+    }
+    info!(
+        cmd = cmd_str,
+        wayland_display = wayland_display.unwrap_or(""),
+        x11_display = x11_display.unwrap_or(""),
+        pipewire_sink = pipewire_sink.unwrap_or(""),
+        "launching isolated session application"
+    );
+    // Put the launched app in its own process group so clean server shutdown tears down
+    // both `/bin/sh` and any grandchild game process without leaving orphans.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .with_context(|| format!("failed spawning session app `{cmd_str}`"))
+}
+
+pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<()> {
+    let vk_devs = probe_vulkan_devices().unwrap_or_default();
+    let best_gpu = vk_devs
+        .iter()
+        .find(|d| d.has_video_encode_h265 && d.vendor_id == 0x1002)
+        .or_else(|| vk_devs.first());
+    let gpu_name = best_gpu
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "Unknown GPU".into());
+    let has_ir = best_gpu.map(|d| d.has_intra_refresh).unwrap_or(false);
+    let srv_caps = build_server_capabilities(&cfg, has_ir);
+
+    // Optional headless Smithay Wayland + XWayland compositor.
+    let compositor = if cfg.mode == ServerMode::Compositor {
+        let comp = HeadlessCompositorHandle::start(CompositorConfig {
+            socket_name: cfg.wayland_socket.clone(),
+            drm_device: cfg.drm_device.clone(),
+            vulkan_device_index: cfg.vulkan_device_index,
+            width: cfg.width,
+            height: cfg.height,
+            fps_num: cfg.fps_num,
+            fps_den: cfg.fps_den,
+            enable_xwayland: cfg.enable_xwayland,
+        })?;
+        Some(Arc::new(comp))
+    } else {
+        None
+    };
+
+    let catalog = AppCatalog::load(cfg.apps_config.as_deref())?;
+    let mut app_manager = AppManager::new(catalog);
+    info!(
+        apps = app_manager.catalog().entries().len(),
+        "loaded Waydeck headless app catalog"
+    );
+
+    let (transport_dyn, discovery, moonlight_arc): (
+        Arc<dyn SessionTransport>,
+        Option<DiscoveryHandle>,
+        Option<Arc<waydeck_compat_moonlight::MoonlightServer>>,
+    ) =
+        match cfg.transport {
+            TransportKind::Moonlight => {
+                let mut ml_apps = Vec::new();
+                // Always include the zero-copy GPU diagnostic test pattern first so users can
+                // immediately verify smoothness/latency without waiting for a game launcher.
+                ml_apps.push(MoonlightAppEntry {
+                    numeric_id: stable_moonlight_app_id("test-pattern"),
+                    id: "test-pattern".into(),
+                    title: "Waydeck Test".into(),
+                    box_art_png: render_app_box_art("test-pattern", "Waydeck Test", "Diagnostic"),
+                });
+                if cfg.mode == ServerMode::Compositor {
+                    for entry in app_manager.catalog().entries() {
+                        if !is_executable_available(&entry.command) {
+                            continue;
+                        }
+                        ml_apps.push(MoonlightAppEntry {
+                            numeric_id: stable_moonlight_app_id(&entry.id),
+                            id: entry.id.clone(),
+                            title: entry.title.clone(),
+                            box_art_png: render_app_box_art(
+                                &entry.id,
+                                &entry.title,
+                                &entry.category,
+                            ),
+                        });
+                    }
+                }
+                info!(
+                    count = ml_apps.len(),
+                    apps = ?ml_apps.iter().map(|a| format!("{}({})", a.title, a.numeric_id)).collect::<Vec<_>>(),
+                    "published Moonlight app list (stable hashed IDs, filtered to installed executables)"
+                );
+
+                let ml_transport = Arc::new(MoonlightTransport::start(
+                    MoonlightConfig {
+                        bind_ip: cfg.bind_addr.ip(),
+                        ports: MoonlightPorts::from_http_port(cfg.moonlight_http_port),
+                        hostname: host_name(),
+                        state_dir: cfg.moonlight_state_dir.clone(),
+                        default_width: cfg.width,
+                        default_height: cfg.height,
+                        default_fps: cfg.fps_num / cfg.fps_den.max(1),
+                        default_bitrate_kbps: cfg.bitrate_kbps,
+                        apps: ml_apps,
+                        enable_mdns: cfg.moonlight_enable_mdns,
+                        enable_builtin_pin_admin: cfg.web_bind_addr.is_none(),
+                        auto_pin: cfg.moonlight_auto_pin.clone(),
+                        pacing_fraction: cfg.moonlight_pacing_fraction,
+                        max_pacing_us: cfg.moonlight_max_pacing_us,
+                    },
+                    srv_caps,
+                )?);
+                let ml_arc = ml_transport.server_arc();
+                (ml_transport as Arc<dyn SessionTransport>, None, Some(ml_arc))
+            }
+            TransportKind::Native => {
+                let udp = Arc::new(NativeUdpTransport::bind(NativeUdpConfig {
+                    bind_addr: cfg.bind_addr,
+                    default_width: cfg.width,
+                    default_height: cfg.height,
+                    default_fps_num: cfg.fps_num,
+                    default_fps_den: cfg.fps_den,
+                    default_bitrate_kbps: cfg.bitrate_kbps,
+                    max_bitrate_kbps: cfg.max_bitrate_kbps,
+                    server_capabilities: srv_caps,
+                    session_timeout: Duration::from_secs(cfg.session_timeout_secs),
+                    lock_server_resolution: cfg.lock_server_resolution,
+                })?);
+                let disc = if let Some(disc_addr) = cfg.discovery_addr {
+                    let stream_port = udp.local_addr()?.port();
+                    let enc_label = match cfg.encoder_backend {
+                        EncoderBackend::Vulkan => "hevc_vulkan",
+                        EncoderBackend::Vaapi => "hevc_vaapi",
+                    };
+                    match DiscoveryHandle::spawn(
+                        disc_addr,
+                        DiscoveryInfo {
+                            stream_port,
+                            hostname: host_name(),
+                            gpu_name: gpu_name.clone(),
+                            encoder_name: enc_label.into(),
+                            mode: cfg.mode.as_str().into(),
+                            capabilities: srv_caps,
+                        },
+                    ) {
+                        Ok(d) => Some(d),
+                        Err(e) => {
+                            warn!(error = %e, %disc_addr, "discovery responder disabled");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                (udp as Arc<dyn SessionTransport>, disc, None)
+            }
+        };
+
+    let enc_label_init = match cfg.encoder_backend {
+        EncoderBackend::Vulkan => "hevc_vulkan",
+        EncoderBackend::Vaapi => "hevc_vaapi",
+    };
+    let web_ui = if let Some(web_addr) = cfg.web_bind_addr {
+        let initial_snap = WebSnapshot {
+            hostname: host_name(),
+            mode: cfg.mode.as_str().into(),
+            transport: cfg.transport.as_str().into(),
+            gpu_name: gpu_name.clone(),
+            encoder_name: enc_label_init.into(),
+            wayland_display: compositor.as_ref().map(|c| c.wayland_display().to_owned()),
+            web_port: web_addr.port(),
+            active_session: None,
+            active_app_id: None,
+            frames_sent: 0,
+            idr_count: 0,
+            fps: 0.0,
+            compute_us: 0,
+            encode_us: 0,
+            bitrate_kbps: cfg.bitrate_kbps,
+            fec_m: cfg.base_fec_m,
+            config: TuningConfig {
+                bitrate_kbps: cfg.bitrate_kbps,
+                max_bitrate_kbps: cfg.max_bitrate_kbps,
+                pacing_fraction: cfg.moonlight_pacing_fraction,
+                max_pacing_us: cfg.moonlight_max_pacing_us,
+                fec_percentage: 20,
+                min_required_fec_packets: 2,
+                default_width: cfg.width,
+                default_height: cfg.height,
+                default_fps: cfg.fps_num / cfg.fps_den.max(1),
+                force_fixed_pacing: cfg.force_fixed_pacing,
+            },
+            history: std::collections::VecDeque::new(),
+        };
+        match WebUiServer::start(
+            web_addr,
+            initial_snap,
+            app_manager.catalog().clone(),
+            moonlight_arc.clone(),
+        ) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                warn!(error = %e, %web_addr, "failed starting Waydeck Web UI");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Dedicated ultra-low-latency input pump thread (decoupled from video encode & frame pacing!).
+    let input_rx = transport_dyn.input_receiver();
+    let input_running = Arc::clone(&running);
+    let input_comp = compositor.clone();
+    let input_cfg = cfg.input_cfg;
+    let input_transport = transport_dyn.clone();
+    let input_thread = thread::Builder::new()
+        .name("waydeck-input".into())
+        .spawn(move || {
+            let mut mgr = InputManager::new(input_cfg, Some(input_transport));
+            while input_running.load(Ordering::Relaxed) {
+                match input_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(batch) => {
+                        for ev in batch {
+                            let forward_wayland = mgr.handle_event(ev);
+                            if forward_wayland
+                                && let Some(ref comp) = input_comp
+                            {
+                                comp.inject_input(ev);
+                            }
+                        }
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            debug!(
+                events = mgr.total_events_processed(),
+                "input pump thread stopped"
+            );
+        })
+        .context("failed to spawn input pump thread")?;
+
+    // If `--exec` was provided in compositor mode, start it immediately if requested,
+    // or wait briefly for XWayland ready so DISPLAY is populated too.
+    let mut child_app: Option<Child> = None;
+    if let (Some(cmd_str), Some(comp)) = (cfg.exec_command.as_deref(), compositor.as_ref()) {
+        if cfg.enable_xwayland {
+            for _ in 0..20 {
+                if comp.x11_display().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let sink_env = (cfg.audio_mode == AudioSourceMode::PipeWire)
+            .then_some(cfg.audio_sink_name.as_str());
+        match spawn_child_app(
+            cmd_str,
+            Some(comp.wayland_display()),
+            comp.x11_display().as_deref(),
+            sink_env,
+        ) {
+            Ok(child) => child_app = Some(child),
+            Err(e) => warn!(error = %e, "failed to start --exec application"),
+        }
+    }
+
+    info!(
+        mode = cfg.mode.as_str(),
+        transport = cfg.transport.as_str(),
+        gpu = %gpu_name,
+        endpoint = %transport_dyn.local_endpoint_label(),
+        wayland_display = compositor.as_ref().map(|c| c.wayland_display()).unwrap_or("none"),
+        "Waydeck server ready and waiting for client connection"
+    );
+
+    let mut active_session: Option<SessionConfig> = None;
+    let mut encoder: Option<VideoEncoder> = None;
+    // Start PipeWire isolated virtual sink persistently for the server's lifetime so launched
+    // games (Lutris/Wine/Proton/Steam) NEVER fail over to the host desktop's speakers on reconnect!
+    let mut audio_pipeline: Option<AudioPipeline> = if cfg.audio_mode == AudioSourceMode::PipeWire {
+        match AudioPipeline::start(
+            AudioSourceMode::PipeWire,
+            &cfg.audio_sink_name,
+            0,
+            waydeck_proto::AudioFrameDuration::Ms5,
+            cfg.audio_bitrate_bps,
+            transport_dyn.clone(),
+        ) {
+            Ok(pipe) => {
+                let _ = wait_for_pulse_sink(&cfg.audio_sink_name, Duration::from_millis(600));
+                Some(pipe)
+            }
+            Err(e) => {
+                warn!(error = %e, "failed starting persistent PipeWire virtual sink");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Dedicated background thread for audio jail so `pactl` / `/proc` scans NEVER stall 60fps pacing!
+    let jail_root_pid = Arc::new(std::sync::atomic::AtomicU32::new(
+        child_app.as_ref().map(|c| c.id()).unwrap_or(0),
+    ));
+    let _audio_jail_thread = if let (Some(comp), Some(sink)) = (
+        compositor.as_ref(),
+        audio_pipeline.as_ref().and_then(|a| a.sink_name()),
+    ) {
+        let jail_running = Arc::clone(&running);
+        let jail_pid = Arc::clone(&jail_root_pid);
+        let jail_sink = sink.to_owned();
+        let jail_wl = comp.wayland_display().to_owned();
+        thread::Builder::new()
+            .name("waydeck-audio-jail".into())
+            .spawn(move || {
+                while jail_running.load(Ordering::Relaxed) {
+                    let pid = jail_pid.load(Ordering::Relaxed);
+                    enforce_isolated_audio_sink(&jail_sink, &jail_wl, (pid != 0).then_some(pid));
+                    for _ in 0..10 {
+                        if !jail_running.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            })
+            .ok()
+    } else {
+        None
+    };
+    let mut pacer = FramePacer::new(
+        cfg.fps_num,
+        cfg.fps_den,
+        PacingMode::FixedPeriod,
+        PllConfig::default(),
+    );
+    let mut link_ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig {
+        initial_bitrate_kbps: cfg.bitrate_kbps,
+        max_bitrate_kbps: cfg.max_bitrate_kbps,
+        base_fec_m: cfg.base_fec_m,
+        ..Default::default()
+    });
+
+    let mut frame_id = 0u32;
+    let mut total_frames_sent = 0u64;
+    let mut idr_count = 0u32;
+    let mut need_idr = true;
+    let mut ever_got_wayland_frame = false;
+
+    let mut last_telemetry_us = now_us();
+    let mut last_log_us = now_us();
+    let mut window_frames = 0u32;
+    let mut last_render_us = 0u32;
+    let mut last_encode_us = 0u32;
+
+    while running.load(Ordering::Relaxed) {
+        // 1. Drain control/transport events + Web UI commands.
+        let mut pending_events = transport_dyn.poll_events();
+        if let Some(ref wui) = web_ui {
+            for cmd in wui.poll_commands() {
+                match cmd {
+                    WebCommand::ForceIdr => {
+                        need_idr = true;
+                        info!("Web UI forced immediate IDR keyframe");
+                    }
+                    WebCommand::StopSession => {
+                        if let Some(sess) = active_session.take() {
+                            info!(session_id = sess.session_id, "Web UI stopped active session");
+                            encoder = None;
+                            if cfg.audio_mode != AudioSourceMode::PipeWire {
+                                audio_pipeline = None;
+                            }
+                            if let Some(ref disc) = discovery {
+                                disc.set_active_session(false);
+                            }
+                        }
+                    }
+                    WebCommand::LaunchApp { app_id } => {
+                        pending_events.push(TransportEvent::LaunchApp { app_id });
+                    }
+                    WebCommand::StopApp => {
+                        pending_events.push(TransportEvent::StopApp);
+                    }
+                    WebCommand::UpdateConfig(patch) => {
+                        if let Some(bps) = patch.bitrate_kbps {
+                            let clamped = bps.clamp(1_000, 300_000);
+                            if let Some(enc) = encoder.as_mut() {
+                                if let Err(e) = enc.set_bitrate_kbps(clamped) {
+                                    warn!(error = %e, bitrate_kbps = clamped, "live encoder bitrate update failed");
+                                } else {
+                                    info!(bitrate_kbps = clamped, "Web UI updated live encoder bitrate");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ev in pending_events {
+            match ev {
+                TransportEvent::SessionStarted(sess) => {
+                    info!(
+                        session_id = sess.session_id,
+                        client = %sess.client_name,
+                        res = format!("{}x{}", sess.width, sess.height),
+                        fps = format!("{}/{}", sess.fps_num, sess.fps_den),
+                        bitrate_kbps = sess.bitrate_kbps,
+                        pll_enabled = sess.capabilities.vsync_phase_feedback && !cfg.force_fixed_pacing,
+                        "activating streaming pipeline for session"
+                    );
+
+                    if let Some(ref comp) = compositor {
+                        comp.resize_output(sess.width, sess.height, sess.fps_num, sess.fps_den);
+                    }
+
+                    let enc_cfg = EncoderConfig {
+                        backend: cfg.encoder_backend,
+                        vulkan_device_index: cfg.vulkan_device_index,
+                        drm_device: cfg.drm_device.clone(),
+                        width: sess.width,
+                        height: sess.height,
+                        fps_num: sess.fps_num,
+                        fps_den: sess.fps_den,
+                        bitrate_kbps: sess.bitrate_kbps,
+                        codec: sess.codec,
+                        pixel_format: sess.pixel_format,
+                    };
+                    match VideoEncoder::new(enc_cfg) {
+                        Ok(enc) => {
+                            if let Some(ref disc) = discovery {
+                                let gname = enc.gpu_name().to_owned();
+                                let cname = enc.codec_name().to_owned();
+                                disc.update_info(|info| {
+                                    info.gpu_name = gname;
+                                    info.encoder_name = cname;
+                                });
+                                disc.set_active_session(true);
+                            }
+                            encoder = Some(enc);
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "failed initializing VideoEncoder for session");
+                            encoder = None;
+                            active_session = None;
+                            continue;
+                        }
+                    }
+
+                    let pacing_mode = if sess.capabilities.vsync_phase_feedback
+                        && !cfg.force_fixed_pacing
+                    {
+                        PacingMode::VirtualVsyncPll
+                    } else {
+                        PacingMode::FixedPeriod
+                    };
+                    pacer = FramePacer::new(
+                        sess.fps_num,
+                        sess.fps_den,
+                        pacing_mode,
+                        PllConfig::default(),
+                    );
+                    link_ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig {
+                        initial_bitrate_kbps: sess.bitrate_kbps,
+                        max_bitrate_kbps: cfg.max_bitrate_kbps,
+                        base_fec_m: cfg.base_fec_m,
+                        ..Default::default()
+                    });
+
+                    // Ensure session audio pipeline is active (keep persistent PipeWire sink alive!).
+                    if sess.audio_enabled && cfg.audio_mode != AudioSourceMode::Disabled {
+                        let need_start = match cfg.audio_mode {
+                            AudioSourceMode::PipeWire => audio_pipeline.is_none(),
+                            AudioSourceMode::TestTone => true,
+                            AudioSourceMode::Disabled => false,
+                        };
+                        if need_start {
+                            audio_pipeline = None;
+                            match AudioPipeline::start(
+                                cfg.audio_mode,
+                                &cfg.audio_sink_name,
+                                sess.session_id,
+                                sess.audio_frame_duration,
+                                cfg.audio_bitrate_bps,
+                                transport_dyn.clone(),
+                            ) {
+                                Ok(pipe) => {
+                                    if cfg.audio_mode == AudioSourceMode::PipeWire {
+                                        let _ = wait_for_pulse_sink(
+                                            &cfg.audio_sink_name,
+                                            Duration::from_millis(500),
+                                        );
+                                    }
+                                    audio_pipeline = Some(pipe);
+                                }
+                                Err(e) => warn!(error = %e, "failed starting audio pipeline; continuing video-only"),
+                            }
+                        }
+                    } else if cfg.audio_mode != AudioSourceMode::PipeWire {
+                        audio_pipeline = None;
+                    }
+
+                    frame_id = 0;
+                    idr_count = 0;
+                    need_idr = true;
+                    ever_got_wayland_frame = false;
+                    if let Some(ref wui) = web_ui
+                        && let Ok(mut snap) = wui.snapshot().lock()
+                    {
+                        snap.active_session = Some(ActiveSessionInfo::from(&sess));
+                        snap.bitrate_kbps = sess.bitrate_kbps;
+                        if let Some(ref enc) = encoder {
+                            snap.encoder_name = enc.codec_name().to_owned();
+                            snap.gpu_name = enc.gpu_name().to_owned();
+                        }
+                    }
+                    active_session = Some(sess);
+                }
+                TransportEvent::SessionEnded { session_id, reason } => {
+                    if active_session.as_ref().map(|s| s.session_id) == Some(session_id) {
+                        info!(session_id, ?reason, "tearing down session pipeline");
+                        active_session = None;
+                        encoder = None;
+                        // Keep PipeWire virtual sink alive if in PipeWire mode so any running game
+                        // never fails over to the host desktop speakers!
+                        if cfg.audio_mode != AudioSourceMode::PipeWire {
+                            audio_pipeline = None;
+                        }
+                        if let Some(ref disc) = discovery {
+                            disc.set_active_session(false);
+                        }
+                        if let Some(ref wui) = web_ui
+                            && let Ok(mut snap) = wui.snapshot().lock()
+                        {
+                            snap.active_session = None;
+                            snap.fps = 0.0;
+                        }
+                    }
+                }
+                TransportEvent::VsyncFeedback(fb) => {
+                    let st = pacer.on_vsync_feedback(&fb, now_us());
+                    debug!(
+                        frame_id = fb.frame_id,
+                        margin_us = fb.margin_us,
+                        target_us = st.target_margin_us as i64,
+                        adjust_us = st.adjust_us as i64,
+                        state = ?st.state,
+                        "PLL feedback applied"
+                    );
+                }
+                TransportEvent::VideoNack {
+                    frame_id: nack_fid,
+                    missing_slices,
+                    request_idr,
+                } => {
+                    if request_idr {
+                        need_idr = true;
+                    }
+                    if missing_slices > 0 {
+                        let rec = link_ctrl.on_nack(missing_slices, now_us());
+                        if rec.bitrate_changed
+                            && let Some(enc) = encoder.as_mut()
+                        {
+                            let _ = enc.set_bitrate_kbps(rec.target_bitrate_kbps);
+                        }
+                        debug!(
+                            nack_fid,
+                            missing_slices,
+                            request_idr,
+                            fec_m = rec.fec_m,
+                            bitrate_kbps = rec.target_bitrate_kbps,
+                            "handled VideoNack"
+                        );
+                    } else {
+                        debug!(nack_fid, request_idr, "handled on-demand IDR request");
+                    }
+                }
+                TransportEvent::BitrateHint(hint) => {
+                    let rec = link_ctrl.on_link_metrics(
+                        Some(hint.target_bitrate_kbps),
+                        hint.packet_loss_permille,
+                        hint.rtt_us,
+                        now_us(),
+                    );
+                    if rec.bitrate_changed
+                        && let Some(enc) = encoder.as_mut()
+                    {
+                        let _ = enc.set_bitrate_kbps(rec.target_bitrate_kbps);
+                    }
+                }
+                TransportEvent::InputBatch(_) => {}
+                TransportEvent::ListApps { peer, session_id } => {
+                    let list = app_manager.app_list();
+                    let _ = transport_dyn.send_app_list(peer, session_id, list);
+                }
+                TransportEvent::LaunchApp { app_id } => {
+                    if app_id == "test-pattern" {
+                        let _ = app_manager.stop();
+                        jail_root_pid.store(0, Ordering::Relaxed);
+                        ever_got_wayland_frame = false;
+                        need_idr = true;
+                        let _ = transport_dyn.send_app_status(AppStatus {
+                            app_id,
+                            state: AppLifecycleState::Running,
+                            detail: "GPU zero-copy test pattern".into(),
+                        });
+                    } else if let Some(ref comp) = compositor {
+                        if cfg.enable_xwayland && comp.x11_display().is_none() {
+                            for _ in 0..20 {
+                                if comp.x11_display().is_some() {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                        }
+                        let sink_name = audio_pipeline
+                            .as_ref()
+                            .and_then(|a| a.sink_name())
+                            .or_else(|| {
+                                (cfg.audio_mode == AudioSourceMode::PipeWire)
+                                    .then_some(cfg.audio_sink_name.as_str())
+                            });
+                        let status = match app_manager.launch(
+                            &app_id,
+                            comp.wayland_display(),
+                            comp.x11_display().as_deref(),
+                            sink_name,
+                        ) {
+                            Ok(st) => {
+                                jail_root_pid.store(
+                                    app_manager.active_pid().unwrap_or(0),
+                                    Ordering::Relaxed,
+                                );
+                                ever_got_wayland_frame = false;
+                                need_idr = true;
+                                st
+                            }
+                            Err(e) => {
+                                warn!(app_id = %app_id, error = %e, "LaunchApp failed");
+                                AppStatus {
+                                    app_id,
+                                    state: AppLifecycleState::Failed,
+                                    detail: e.to_string(),
+                                }
+                            }
+                        };
+                        let _ = transport_dyn.send_app_status(status);
+                    } else if app_id == "test-pattern" {
+                        need_idr = true;
+                        let _ = transport_dyn.send_app_status(AppStatus {
+                            app_id,
+                            state: AppLifecycleState::Running,
+                            detail: "GPU zero-copy test pattern".into(),
+                        });
+                    } else {
+                        let _ = transport_dyn.send_app_status(AppStatus {
+                            app_id,
+                            state: AppLifecycleState::Failed,
+                            detail: "server is running in test-pattern mode; start with --mode compositor".into(),
+                        });
+                    }
+                }
+                TransportEvent::StopApp => {
+                    if let Some(st) = app_manager.stop() {
+                        jail_root_pid.store(0, Ordering::Relaxed);
+                        ever_got_wayland_frame = false;
+                        need_idr = true;
+                        let _ = transport_dyn.send_app_status(st);
+                    }
+                }
+            }
+        }
+
+        // Poll whether the currently running launcher/game exited on its own.
+        if let Some(exit_status) = app_manager.poll_exit() {
+            jail_root_pid.store(0, Ordering::Relaxed);
+            ever_got_wayland_frame = false;
+            need_idr = true;
+            let _ = transport_dyn.send_app_status(exit_status);
+        }
+
+        // Idle wait when no client is connected (still keep Web UI snapshot fresh!).
+        if active_session.is_none() || encoder.is_none() {
+            if let Some(ref wui) = web_ui
+                && let Ok(mut snap) = wui.snapshot().lock()
+            {
+                snap.active_app_id = app_manager.active_app_id().map(str::to_owned);
+                snap.active_session = None;
+            }
+            thread::sleep(Duration::from_millis(15));
+            continue;
+        }
+
+        // 2. Wait for next Virtual VSync PLL (or Fixed Period) frame tick!
+        let tick = pacer.wait_next_tick();
+        if !running.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let enc = encoder.as_mut().unwrap();
+        let force_idr = need_idr || frame_id == 0;
+
+        // 3. Acquire & encode frame (zero-copy GPU test pattern OR Smithay Direct Scanout DMA-BUF).
+        let encoded_opt = match cfg.mode {
+            ServerMode::TestPattern => {
+                let render_done_us = now_us();
+                match enc.encode_test_pattern(frame_id, render_done_us, force_idr) {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        warn!(error = %e, frame_id, "test-pattern encode failed");
+                        None
+                    }
+                }
+            }
+            ServerMode::Compositor => {
+                let comp = compositor.as_ref().unwrap();
+                enc.set_cursor_pos(Some(comp.cursor_pos()));
+                let pres_ms = (tick.actual_us / 1000) as u32;
+                match comp.tick_and_capture(pres_ms) {
+                    Ok(Some(captured)) => {
+                        ever_got_wayland_frame = true;
+                        let committed_us = captured.committed_us();
+                        match captured {
+                            CapturedFrame::Dmabuf { release_token, .. } => {
+                                let desc = captured.as_dmabuf_descriptor().unwrap();
+                                let res = enc.encode_dmabuf(frame_id, &desc, committed_us, force_idr);
+                                // Immediately release Direct Scanout wl_buffer + explicit sync release_point!
+                                comp.release_dmabuf(release_token);
+                                match res {
+                                    Ok(opt) => opt,
+                                    Err(e) => {
+                                        warn!(error = %e, frame_id, "DMA-BUF encode failed");
+                                        None
+                                    }
+                                }
+                            }
+                            CapturedFrame::Shm {
+                                pixels,
+                                width,
+                                height,
+                                stride,
+                                drm_fourcc,
+                                committed_us,
+                            } => match enc.encode_shm(
+                                frame_id,
+                                &pixels,
+                                width,
+                                height,
+                                stride,
+                                drm_fourcc,
+                                committed_us,
+                                force_idr,
+                            ) {
+                                Ok(opt) => opt,
+                                Err(e) => {
+                                    warn!(error = %e, frame_id, "SHM encode failed");
+                                    None
+                                }
+                            },
+                        }
+                    }
+                    Ok(None) => {
+                        // Before any Wayland app has committed a frame, output GPU standby test-pattern
+                        // so client displays live video and locks its PLL immediately!
+                        if !ever_got_wayland_frame {
+                            let render_done_us = now_us();
+                            enc.encode_test_pattern(frame_id, render_done_us, force_idr)
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "compositor tick_and_capture failed");
+                        None
+                    }
+                }
+            }
+        };
+
+        if let Some(encoded) = encoded_opt {
+            last_render_us = encoded.compute_us as u32;
+            last_encode_us = encoded.encode_us as u32;
+
+            let fec_m = link_ctrl.current_fec_m();
+            match transport_dyn.send_video_frame(&encoded, fec_m) {
+                Ok(stats) => {
+                    if stats.packets_sent > 0 {
+                        if encoded.is_keyframe {
+                            need_idr = false;
+                            idr_count += 1;
+                        }
+                        frame_id = frame_id.wrapping_add(1);
+                        total_frames_sent += 1;
+                        window_frames += 1;
+                    } else if encoded.is_keyframe {
+                        // Peer UDP endpoint not yet learned (e.g. awaiting Moonlight VideoPing):
+                        // keep requesting IDR so the very first delivered frame is a clean keyframe!
+                        need_idr = true;
+                    }
+                }
+                Err(e) => {
+                    debug!(error = %e, frame_id, "send_video_frame failed");
+                }
+            }
+
+            if let Some(limit) = cfg.max_frames
+                && total_frames_sent >= limit
+            {
+                info!(total_frames_sent, "reached --max-frames limit; stopping cleanly");
+                break;
+            }
+        }
+
+        // 4. Periodic 5-stage server telemetry (4Hz) & concise status log (0.5Hz).
+        let now = now_us();
+        if now.saturating_sub(last_telemetry_us) >= 250_000 {
+            let elapsed_s = (now - last_telemetry_us) as f64 / 1_000_000.0;
+            let fps_x100 = ((window_frames as f64 / elapsed_s.max(0.001)) * 100.0)
+                .clamp(0.0, u16::MAX as f64) as u16;
+            let pll_st = pacer.pll_status();
+            let telemetry = ServerTelemetry {
+                render_us: last_render_us,
+                encode_us: last_encode_us,
+                bitrate_kbps: link_ctrl.current_bitrate_kbps(),
+                pll_adjust_us: pll_st.adjust_us.round() as i32,
+                pll_period_us: pll_st.current_period_us.round() as u32,
+                fec_m: link_ctrl.current_fec_m(),
+                fps_x100,
+                idr_count,
+                pll_locked: pll_st.state == PllState::Locked,
+            };
+            let _ = transport_dyn.send_telemetry(telemetry);
+
+            if let Some(ref wui) = web_ui
+                && let Ok(mut snap) = wui.snapshot().lock()
+            {
+                snap.frames_sent = total_frames_sent;
+                snap.idr_count = idr_count;
+                snap.fec_m = link_ctrl.current_fec_m();
+                snap.active_app_id = app_manager.active_app_id().map(str::to_owned);
+                let live_kbps = encoder
+                    .as_ref()
+                    .map(|e| e.config().bitrate_kbps)
+                    .unwrap_or_else(|| link_ctrl.current_bitrate_kbps());
+                snap.push_telemetry(
+                    fps_x100 as f64 / 100.0,
+                    last_render_us,
+                    last_encode_us,
+                    live_kbps,
+                );
+            }
+
+            if now.saturating_sub(last_log_us) >= 2_000_000 {
+                info!(
+                    frames = total_frames_sent,
+                    fps = format!("{:.1}", fps_x100 as f64 / 100.0),
+                    compute_us = last_render_us,
+                    encode_us = last_encode_us,
+                    pll_state = ?pll_st.state,
+                    pll_adj_us = pll_st.adjust_us.round() as i64,
+                    margin_us = pll_st.last_margin_us.round() as i64,
+                    fec_m = link_ctrl.current_fec_m(),
+                    bitrate_kbps = link_ctrl.current_bitrate_kbps(),
+                    "stream telemetry"
+                );
+                last_log_us = now;
+            }
+
+            window_frames = 0;
+            last_telemetry_us = now;
+        }
+    }
+
+    // Clean teardown: stop managed apps, child process group, audio, encoder, input pump, then join compositor cleanly.
+    let _ = app_manager.stop();
+    drop(audio_pipeline);
+    drop(encoder);
+    if let Some(ref wui) = web_ui {
+        wui.shutdown();
+    }
+    transport_dyn.shutdown();
+    if let Some(mut child) = child_app {
+        let pgid = -(child.id() as libc::pid_t);
+        unsafe {
+            libc::kill(pgid, libc::SIGTERM);
+        }
+        thread::sleep(Duration::from_millis(80));
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
+        }
+        let _ = child.wait();
+    }
+    if let Some(ref comp) = compositor {
+        comp.shutdown();
+    }
+    let _ = input_thread.join();
+    drop(compositor);
+    Ok(())
+}

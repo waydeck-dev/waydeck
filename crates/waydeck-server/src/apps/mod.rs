@@ -1,0 +1,832 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use waydeck_proto::{AppInfo, AppLifecycleState, AppList, AppStatus};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppEntry {
+    pub id: String,
+    pub title: String,
+    #[serde(default = "default_category")]
+    pub category: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    /// Wrap the launcher in `dbus-run-session` (default: `true`) so single-instance GTK/Qt
+    /// launchers like Lutris run cleanly isolated from any host desktop (and work with no desktop).
+    #[serde(default = "default_true")]
+    pub isolated_dbus: bool,
+}
+
+fn default_category() -> String {
+    "Launcher".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AppsTomlFile {
+    #[serde(default)]
+    apps: Vec<AppEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppCatalog {
+    entries: Vec<AppEntry>,
+}
+
+impl AppCatalog {
+    /// Load app catalog from explicit path, `$XDG_CONFIG_HOME/waydeck/apps.toml`,
+    /// `~/.config/waydeck/apps.toml`, or built-in Arch Linux launcher defaults.
+    pub fn load(explicit_path: Option<&Path>) -> Result<Self> {
+        if let Some(p) = explicit_path {
+            return Self::load_file(p);
+        }
+        if let Some(default_path) = default_config_path()
+            && default_path.exists()
+        {
+            info!(path = %default_path.display(), "loading Waydeck app catalog");
+            return Self::load_file(&default_path);
+        }
+        Ok(Self {
+            entries: builtin_default_apps(),
+        })
+    }
+
+    fn load_file(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed reading apps config {}", path.display()))?;
+        let parsed: AppsTomlFile = toml::from_str(&raw)
+            .with_context(|| format!("failed parsing TOML apps config {}", path.display()))?;
+        if parsed.apps.is_empty() {
+            warn!(path = %path.display(), "apps config has no [[apps]] entries; falling back to defaults");
+            return Ok(Self {
+                entries: builtin_default_apps(),
+            });
+        }
+        Ok(Self {
+            entries: parsed.apps,
+        })
+    }
+
+    pub fn entries(&self) -> &[AppEntry] {
+        &self.entries
+    }
+
+    pub fn find(&self, id: &str) -> Option<&AppEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    pub fn to_proto_list(&self, active_app_id: Option<&str>) -> AppList {
+        let apps = self
+            .entries
+            .iter()
+            .map(|e| AppInfo {
+                id: e.id.clone(),
+                title: e.title.clone(),
+                category: e.category.clone(),
+                available: is_executable_available(&e.command),
+                running: active_app_id == Some(e.id.as_str()),
+            })
+            .collect();
+        AppList {
+            active_app_id: active_app_id.map(str::to_owned),
+            apps,
+        }
+    }
+}
+
+fn default_config_path() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("waydeck/apps.toml"));
+    }
+    env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".config/waydeck/apps.toml"))
+}
+
+pub fn default_state_dir() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("waydeck");
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".local/state/waydeck");
+    }
+    PathBuf::from("/tmp/waydeck")
+}
+
+/// Generate (and cache on disk) a crisp 600x800 PNG box-art cover for Moonlight `/appasset`.
+/// Uses `rsvg-convert` if available; returns `None` otherwise so Moonlight falls back to its titled card.
+pub fn render_app_box_art(id: &str, title: &str, category: &str) -> Option<Vec<u8>> {
+    let assets_dir = default_state_dir().join("assets");
+    let _ = std::fs::create_dir_all(&assets_dir);
+    let png_path = assets_dir.join(format!("{id}-v1.png"));
+    if let Ok(bytes) = std::fs::read(&png_path)
+        && bytes.len() > 256
+    {
+        return Some(bytes);
+    }
+
+    let (accent, accent_dark, glyph) = match id {
+        "steam" => ("#38bdf8", "#0c4a6e", "S"),
+        "lutris" => ("#f59e0b", "#78350f", "L"),
+        "vkcube" => ("#34d399", "#064e3b", "V"),
+        "test-pattern" => ("#a78bfa", "#3b0764", "P"),
+        "kde-desktop" => ("#2dd4bf", "#134e4a", "K"),
+        "heroic" => ("#f472b6", "#831843", "H"),
+        "retroarch" => ("#fb7185", "#881337", "R"),
+        _ => ("#38bdf8", "#1e3a5f", "G"),
+    };
+
+    let safe_title = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let safe_cat = category
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+
+    // Split long titles into up to 2 lines so nothing overflows the 600px card width.
+    let (line1, line2) = if safe_title.len() > 14 {
+        let mid = safe_title
+            .rfind(' ')
+            .filter(|&i| i >= 6 && i <= 18)
+            .or_else(|| safe_title.find(' '))
+            .unwrap_or(safe_title.len());
+        let (a, b) = safe_title.split_at(mid);
+        (a.trim(), b.trim())
+    } else {
+        (safe_title.as_str(), "")
+    };
+
+    let title_svg = if line2.is_empty() {
+        format!(
+            r##"<text x="52" y="650" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="48" font-weight="700" fill="#f1f5f9">{line1}</text>"##
+        )
+    } else {
+        format!(
+            r##"<text x="52" y="616" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="42" font-weight="700" fill="#f1f5f9">{line1}</text>
+               <text x="52" y="670" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="42" font-weight="700" fill="#e2e8f0">{line2}</text>"##
+        )
+    };
+
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="800" viewBox="0 0 600 800">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#141c28"/>
+      <stop offset="55%" stop-color="{accent_dark}"/>
+      <stop offset="100%" stop-color="#0b1017"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="{accent}" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="{accent}" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="800" fill="url(#bg)"/>
+  <rect x="0" y="0" width="600" height="10" fill="{accent}"/>
+  <circle cx="300" cy="300" r="145" fill="url(#glow)" stroke="{accent}" stroke-opacity="0.45" stroke-width="3"/>
+  <text x="300" y="346" text-anchor="middle" font-family="Inter, sans-serif" font-size="136" font-weight="800" fill="#f8fafc">{glyph}</text>
+  <rect x="52" y="520" width="148" height="38" rx="19" fill="{accent}" fill-opacity="0.22" stroke="{accent}" stroke-opacity="0.55" stroke-width="1.5"/>
+  <text x="126" y="545" text-anchor="middle" font-family="Inter, sans-serif" font-size="19" font-weight="600" fill="{accent}">{safe_cat}</text>
+  {title_svg}
+  <text x="52" y="732" font-family="Inter, sans-serif" font-size="20" fill="#94a3b8">Waydeck Zero-Copy Host</text>
+</svg>"##
+    );
+
+    let svg_path = assets_dir.join(format!("{id}-v1.svg"));
+    if std::fs::write(&svg_path, svg).is_err() {
+        return None;
+    }
+
+    let status = Command::new("rsvg-convert")
+        .args([
+            "-w",
+            "600",
+            "-h",
+            "800",
+            "-o",
+            png_path.to_str()?,
+            svg_path.to_str()?,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    let _ = std::fs::remove_file(&svg_path);
+    if !status.success() {
+        return None;
+    }
+    std::fs::read(&png_path).ok()
+}
+
+pub fn is_executable_available(cmd: &str) -> bool {
+    let p = Path::new(cmd);
+    if p.components().count() > 1 {
+        return is_exec_file(p);
+    }
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            if is_exec_file(&dir.join(cmd)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_exec_file(p: &Path) -> bool {
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn builtin_default_apps() -> Vec<AppEntry> {
+    let kde_script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/start-kde-desktop.sh");
+    let steam_script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/start-steam-bigpicture.sh"
+    );
+    vec![
+        AppEntry {
+            id: "kde-desktop".into(),
+            title: "KDE Plasma Desktop".into(),
+            category: "Desktop".into(),
+            command: kde_script.into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            working_dir: None,
+            isolated_dbus: true,
+        },
+        AppEntry {
+            id: "lutris".into(),
+            title: "Lutris".into(),
+            category: "Launcher".into(),
+            command: "lutris".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            working_dir: None,
+            isolated_dbus: true,
+        },
+        AppEntry {
+            id: "steam".into(),
+            title: "Steam Big Picture".into(),
+            category: "Launcher".into(),
+            command: steam_script.into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            working_dir: None,
+            isolated_dbus: true,
+        },
+        AppEntry {
+            id: "heroic".into(),
+            title: "Heroic Games Launcher".into(),
+            category: "Launcher".into(),
+            command: "heroic".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            working_dir: None,
+            isolated_dbus: true,
+        },
+        AppEntry {
+            id: "bottles".into(),
+            title: "Bottles".into(),
+            category: "Launcher".into(),
+            command: "bottles".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            working_dir: None,
+            isolated_dbus: true,
+        },
+        AppEntry {
+            id: "retroarch".into(),
+            title: "RetroArch".into(),
+            category: "Emulator".into(),
+            command: "retroarch".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            working_dir: None,
+            isolated_dbus: false,
+        },
+        AppEntry {
+            id: "vkcube".into(),
+            title: "Vulkan 3D Cube (Test)".into(),
+            category: "Diagnostic".into(),
+            command: "vkcube".into(),
+            args: vec![
+                "--wsi".into(),
+                "wayland".into(),
+                "--present_mode".into(),
+                "2".into(),
+                "--gpu_number".into(),
+                "0".into(),
+            ],
+            env: BTreeMap::new(),
+            working_dir: None,
+            isolated_dbus: false,
+        },
+    ]
+}
+
+struct RunningApp {
+    id: String,
+    child: Child,
+}
+
+/// Host physical gamepads discovered from `/proc/bus/input/devices` and `/sys/class/hidraw`.
+#[derive(Debug, Default, Clone)]
+pub struct HostGamepadIsolation {
+    /// Device nodes to mask via `bwrap --ro-bind /dev/null <node>` (e.g. `/dev/input/event13`, `/dev/input/js0`, `/dev/hidraw9`).
+    pub masked_nodes: Vec<String>,
+    /// `0xVVVV/0xPPPP` pairs for `SDL_GAMECONTROLLER_IGNORE_DEVICES`.
+    pub ignore_vid_pids: Vec<String>,
+}
+
+fn is_waydeck_virtual_device(name: &str) -> bool {
+    name.contains("Waydeck Virtual")
+}
+
+fn looks_like_gamepad_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "dualsense",
+        "dualshock",
+        "wireless controller",
+        "xbox",
+        "x-box",
+        "gamepad",
+        "joystick",
+        "switch pro",
+        "8bitdo",
+        "gamesir",
+        "flydigi",
+        "gulikit",
+        "stadia controller",
+        "steam deck",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn parse_host_gamepad_devices(proc_bus_input: &str) -> (Vec<String>, Vec<(u16, u16)>) {
+    let mut nodes = Vec::new();
+    let mut vid_pids: Vec<(u16, u16)> = Vec::new();
+
+    for block in proc_bus_input.split("\n\n") {
+        let mut name = "";
+        let mut vendor: Option<u16> = None;
+        let mut product: Option<u16> = None;
+        let mut handlers: Vec<&str> = Vec::new();
+
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("N: Name=") {
+                name = rest.trim_matches('"');
+            } else if line.starts_with("I:") {
+                for tok in line.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix("Vendor=") {
+                        vendor = u16::from_str_radix(v, 16).ok();
+                    } else if let Some(p) = tok.strip_prefix("Product=") {
+                        product = u16::from_str_radix(p, 16).ok();
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("H: Handlers=") {
+                handlers.extend(rest.split_whitespace());
+            }
+        }
+
+        if name.is_empty() || is_waydeck_virtual_device(name) {
+            continue;
+        }
+        let has_js = handlers.iter().any(|h| h.starts_with("js"));
+        // Exclude pure headset audio jacks on controllers while masking joystick/motion/touchpad nodes.
+        let is_audio_jack = name.to_ascii_lowercase().contains("headset jack");
+        if is_audio_jack {
+            continue;
+        }
+        if !has_js && !looks_like_gamepad_name(name) {
+            continue;
+        }
+
+        for h in handlers {
+            if (h.starts_with("event") || h.starts_with("js") || h.starts_with("mouse"))
+                && h.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                let p = format!("/dev/input/{h}");
+                if !nodes.contains(&p) {
+                    nodes.push(p);
+                }
+            }
+        }
+        if let (Some(v), Some(p)) = (vendor, product)
+            && !vid_pids.contains(&(v, p))
+        {
+            vid_pids.push((v, p));
+        }
+    }
+
+    (nodes, vid_pids)
+}
+
+/// Discover all physical host gamepads (`event*`, `js*`, `mouse*`, and matching `hidraw*`)
+/// so launched Waydeck apps ONLY see Waydeck's virtual Xbox 360 controller (`045e:028e`).
+pub fn discover_host_gamepad_isolation() -> HostGamepadIsolation {
+    let Ok(proc_text) = std::fs::read_to_string("/proc/bus/input/devices") else {
+        return HostGamepadIsolation::default();
+    };
+    let (mut masked_nodes, vid_pids) = parse_host_gamepad_devices(&proc_text);
+
+    // Match corresponding /dev/hidraw* nodes via /sys/class/hidraw/*/device/uevent (blocks DualSense hidapi!).
+    if !vid_pids.is_empty()
+        && let Ok(entries) = std::fs::read_dir("/sys/class/hidraw")
+    {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let hname = fname.to_string_lossy();
+            let uevent_path = entry.path().join("device/uevent");
+            let Ok(uevent) = std::fs::read_to_string(&uevent_path) else {
+                continue;
+            };
+            for line in uevent.lines() {
+                if let Some(hid_id) = line.strip_prefix("HID_ID=") {
+                    let parts: Vec<&str> = hid_id.split(':').collect();
+                    if parts.len() == 3
+                        && let (Ok(v), Ok(p)) = (
+                            u32::from_str_radix(parts[1], 16),
+                            u32::from_str_radix(parts[2], 16),
+                        )
+                        && vid_pids.contains(&(v as u16, p as u16))
+                    {
+                        let dev_path = format!("/dev/{hname}");
+                        if !masked_nodes.contains(&dev_path) {
+                            masked_nodes.push(dev_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    masked_nodes.retain(|p| Path::new(p).exists());
+    masked_nodes.sort();
+    let ignore_vid_pids = vid_pids
+        .into_iter()
+        .map(|(v, p)| format!("0x{v:04x}/0x{p:04x}"))
+        .collect();
+
+    HostGamepadIsolation {
+        masked_nodes,
+        ignore_vid_pids,
+    }
+}
+
+/// Manages headless launching & process-group teardown of Wolf-style launchers/games
+/// inside Waydeck's isolated Smithay Wayland + XWayland + PipeWire session (no host desktop required).
+pub struct AppManager {
+    catalog: AppCatalog,
+    running: Option<RunningApp>,
+}
+
+impl AppManager {
+    pub fn new(catalog: AppCatalog) -> Self {
+        Self {
+            catalog,
+            running: None,
+        }
+    }
+
+    pub fn catalog(&self) -> &AppCatalog {
+        &self.catalog
+    }
+
+    pub fn active_app_id(&self) -> Option<&str> {
+        self.running.as_ref().map(|r| r.id.as_str())
+    }
+
+    pub fn active_pid(&self) -> Option<u32> {
+        self.running.as_ref().map(|r| r.child.id())
+    }
+
+    pub fn app_list(&self) -> AppList {
+        self.catalog.to_proto_list(self.active_app_id())
+    }
+
+    /// Launch an app from the catalog inside the isolated headless Wayland + XWayland + PipeWire session.
+    pub fn launch(
+        &mut self,
+        app_id: &str,
+        wayland_display: &str,
+        x11_display: Option<&str>,
+        pipewire_sink: Option<&str>,
+    ) -> Result<AppStatus> {
+        let entry = self
+            .catalog
+            .find(app_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown app id `{app_id}`"))?;
+
+        if !is_executable_available(&entry.command) {
+            bail!("executable `{}` is not installed on this host", entry.command);
+        }
+
+        // Stop any previously running launcher/game cleanly first.
+        let _ = self.stop();
+
+        // Isolate physical host gamepads (e.g. DualSense plugged into host PC) from this session
+        // via an unprivileged `bwrap` mount namespace + `SDL_GAMECONTROLLER_IGNORE_DEVICES` so games
+        // ONLY see Waydeck's virtual Xbox 360 controller and send FF_RUMBLE back to Moonlight!
+        let gp_iso = discover_host_gamepad_isolation();
+        let use_dbus_wrap = entry.isolated_dbus && is_executable_available("dbus-run-session");
+
+        // Break the 120s `plasma_waitforname` D-Bus hang whenever any isolated app (Steam/CEF,
+        // Lutris, KDE) queries `org.freedesktop.Notifications` inside `dbus-run-session`.
+        let host_notif_svc = Path::new("/usr/share/dbus-1/services/org.kde.plasma.Notifications.service");
+        let override_notif_svc = if use_dbus_wrap && host_notif_svc.exists() {
+            let state_dir = default_state_dir();
+            let _ = std::fs::create_dir_all(&state_dir);
+            let p = state_dir.join("org.kde.plasma.Notifications.service");
+            let _ = std::fs::write(
+                &p,
+                "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/bin/false\n",
+            );
+            Some(p)
+        } else {
+            None
+        };
+
+        let use_bwrap = (!gp_iso.masked_nodes.is_empty() || override_notif_svc.is_some())
+            && is_executable_available("bwrap");
+
+        let mut cmd = if use_bwrap {
+            let mut c = Command::new("bwrap");
+            c.args(["--dev-bind", "/", "/"]);
+            for node in &gp_iso.masked_nodes {
+                c.args(["--ro-bind", "/dev/null", node]);
+            }
+            if let Some(ref notif_path) = override_notif_svc {
+                c.arg("--ro-bind")
+                    .arg(notif_path)
+                    .arg(host_notif_svc);
+            }
+            c.arg("--");
+            if use_dbus_wrap {
+                c.arg("dbus-run-session").arg("--");
+            }
+            c.arg(&entry.command).args(&entry.args);
+            c
+        } else if use_dbus_wrap {
+            let mut c = Command::new("dbus-run-session");
+            c.arg("--").arg(&entry.command).args(&entry.args);
+            c
+        } else {
+            let mut c = Command::new(&entry.command);
+            c.args(&entry.args);
+            c
+        };
+        if !gp_iso.ignore_vid_pids.is_empty() {
+            cmd.env(
+                "SDL_GAMECONTROLLER_IGNORE_DEVICES",
+                gp_iso.ignore_vid_pids.join(","),
+            );
+        }
+        if !gp_iso.masked_nodes.is_empty() {
+            info!(
+                app_id = %entry.id,
+                use_bwrap,
+                masked = ?gp_iso.masked_nodes,
+                ignore_vid_pids = ?gp_iso.ignore_vid_pids,
+                "isolated physical host gamepads from session app (only Waydeck Xbox 360 visible)"
+            );
+        }
+        let app_log_dir = default_state_dir().join("logs");
+        let _ = std::fs::create_dir_all(&app_log_dir);
+        let app_log_path = app_log_dir.join(format!("app-{}.log", entry.id));
+        let (stdout_cfg, stderr_cfg) = match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&app_log_path)
+        {
+            Ok(f) => match f.try_clone() {
+                Ok(f2) => (Stdio::from(f), Stdio::from(f2)),
+                Err(_) => (Stdio::from(f), Stdio::null()),
+            },
+            Err(_) => (Stdio::null(), Stdio::null()),
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg);
+
+        if let Some(ref wd) = entry.working_dir {
+            cmd.current_dir(wd);
+        }
+
+        // Strip host desktop shell / compositor environment overrides (e.g. Niri + dms-plasma-shell)
+        // so headless apps and nested KDE Plasma never load host QML shims or talk to host compositors.
+        for var in [
+            "QML_IMPORT_PATH",
+            "QML2_IMPORT_PATH",
+            "DMS_SHELL_DIR",
+            "NIRI_SOCKET",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "SWAYSOCK",
+            "I3SOCK",
+        ] {
+            cmd.env_remove(var);
+        }
+
+        // Headless Wayland + XWayland + PipeWire isolation (works with zero host desktop!).
+        cmd.env("WAYLAND_DISPLAY", wayland_display);
+        if let Some(xd) = x11_display {
+            cmd.env("DISPLAY", xd);
+        } else {
+            cmd.env_remove("DISPLAY");
+        }
+        if let Some(sink) = pipewire_sink {
+            cmd.env("PULSE_SINK", sink);
+            cmd.env("PIPEWIRE_NODE", sink);
+            cmd.env("SDL_AUDIODRIVER", "pulseaudio");
+            cmd.env("PULSE_PROP_node.dont_reconnect", "true");
+        }
+        cmd.env("XDG_SESSION_TYPE", "wayland");
+        cmd.env("XDG_CURRENT_DESKTOP", "Waydeck");
+        cmd.env("GDK_BACKEND", "wayland,x11");
+        cmd.env("QT_QPA_PLATFORM", "wayland;xcb");
+        cmd.env("SDL_VIDEODRIVER", "wayland,x11");
+        // Avoid desktop-specific portal hangs when running completely headless without a desktop shell.
+        cmd.env("GTK_USE_PORTAL", "0");
+
+        for (k, v) in &entry.env {
+            cmd.env(k, v);
+        }
+
+        // Own process group so stopping the launcher also cleanly tears down any child game processes.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("failed spawning `{}` ({})", entry.title, entry.command))?;
+        let pid = child.id();
+
+        info!(
+            app_id = %entry.id,
+            title = %entry.title,
+            pid,
+            wayland_display,
+            x11_display = x11_display.unwrap_or(""),
+            pipewire_sink = pipewire_sink.unwrap_or(""),
+            "launched headless app in isolated Waydeck session"
+        );
+
+        self.running = Some(RunningApp {
+            id: entry.id.clone(),
+            child,
+        });
+
+        Ok(AppStatus {
+            app_id: entry.id,
+            state: AppLifecycleState::Running,
+            detail: format!("pid {pid}"),
+        })
+    }
+
+    /// Non-blocking check for whether the currently running launcher/game exited on its own.
+    pub fn poll_exit(&mut self) -> Option<AppStatus> {
+        let running = self.running.as_mut()?;
+        match running.child.try_wait() {
+            Ok(Some(status)) => {
+                let finished = self.running.take().unwrap();
+                let detail = match status.code() {
+                    Some(c) => format!("exit code {c}"),
+                    None => "terminated by signal".into(),
+                };
+                info!(app_id = %finished.id, %detail, "headless app exited");
+                Some(AppStatus {
+                    app_id: finished.id,
+                    state: AppLifecycleState::Exited,
+                    detail,
+                })
+            }
+            Ok(None) => None,
+            Err(e) => {
+                warn!(error = %e, "try_wait on running app failed");
+                None
+            }
+        }
+    }
+
+    /// Terminate the currently running app and its entire process group cleanly.
+    pub fn stop(&mut self) -> Option<AppStatus> {
+        let mut running = self.running.take()?;
+        let pgid = -(running.child.id() as libc::pid_t);
+        info!(app_id = %running.id, pid = running.child.id(), "stopping headless app process group");
+        unsafe {
+            libc::kill(pgid, libc::SIGTERM);
+        }
+        for _ in 0..10 {
+            if let Ok(Some(_)) = running.child.try_wait() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if let Ok(None) = running.child.try_wait() {
+            unsafe {
+                libc::kill(pgid, libc::SIGKILL);
+            }
+            let _ = running.child.wait();
+        }
+        Some(AppStatus {
+            app_id: running.id,
+            state: AppLifecycleState::Exited,
+            detail: "stopped by user".into(),
+        })
+    }
+}
+
+impl Drop for AppManager {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_catalog_contains_lutris_and_steam() {
+        let cat = AppCatalog {
+            entries: builtin_default_apps(),
+        };
+        assert!(cat.find("lutris").is_some());
+        assert!(cat.find("steam").is_some());
+        let list = cat.to_proto_list(Some("lutris"));
+        assert_eq!(list.active_app_id.as_deref(), Some("lutris"));
+        assert!(list.apps.iter().any(|a| a.id == "lutris" && a.running));
+    }
+
+    #[test]
+    fn parser_masks_dualsense_and_keeps_waydeck_xbox_visible() {
+        let sample = r#"I: Bus=0003 Vendor=054c Product=0ce6 Version=8111
+N: Name="Sony Interactive Entertainment DualSense Wireless Controller"
+P: Phys=
+H: Handlers=event13 js0
+
+I: Bus=0003 Vendor=054c Product=0ce6 Version=8111
+N: Name="Sony Interactive Entertainment DualSense Wireless Controller Motion Sensors"
+P: Phys=
+H: Handlers=event14 js1
+
+I: Bus=0003 Vendor=054c Product=0ce6 Version=8111
+N: Name="Sony Interactive Entertainment DualSense Wireless Controller Touchpad"
+P: Phys=
+H: Handlers=event15 mouse2
+
+I: Bus=0003 Vendor=054c Product=0ce6 Version=8111
+N: Name="Sony Interactive Entertainment DualSense Wireless Controller Headset Jack"
+P: Phys=
+H: Handlers=event16 Headphone Jack
+
+I: Bus=0003 Vendor=045e Product=028e Version=0110
+N: Name="Waydeck Virtual Xbox 360 Controller"
+P: Phys=
+H: Handlers=event30 js2
+"#;
+        let (nodes, vid_pids) = parse_host_gamepad_devices(sample);
+        assert!(nodes.contains(&"/dev/input/event13".to_owned()));
+        assert!(nodes.contains(&"/dev/input/js0".to_owned()));
+        assert!(nodes.contains(&"/dev/input/event14".to_owned()));
+        assert!(nodes.contains(&"/dev/input/event15".to_owned()));
+        assert!(!nodes.contains(&"/dev/input/event16".to_owned()));
+        assert!(!nodes.contains(&"/dev/input/event30".to_owned()));
+        assert!(!nodes.contains(&"/dev/input/js2".to_owned()));
+        assert_eq!(vid_pids, vec![(0x054c, 0x0ce6)]);
+    }
+}

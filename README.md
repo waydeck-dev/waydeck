@@ -40,13 +40,20 @@
 
 ## Quick Start
 
-> Source code and prebuilt packages are being prepared for public release.
+### 1. Build & run the server
 
-Once running on your Linux host:
+```bash
+cargo build --release --bin waydeck-server
+./target/release/waydeck-server run --mode compositor
+```
 
-1. Start the **waydeck** server.
-2. Open **Moonlight** on your phone, tablet, laptop, or TV and select the host.
-3. Enter the 4-digit pairing PIN via the web UI or command line, then pick an app or desktop session to start playing.
+### 2. Pair with Moonlight
+
+1. Open **Moonlight** on your phone, tablet, laptop, or TV and select the host.
+2. Submit the 4-digit pairing PIN shown by Moonlight using either method:
+   - **Web UI**: open `http://127.0.0.1:47990/`
+   - **CLI**: `waydeck-server moonlight-pin <PIN>`
+3. Pick an app or desktop session and start playing.
 
 ## Supported Clients
 
@@ -55,6 +62,20 @@ Once running on your Linux host:
 | macOS / Windows / Linux | Moonlight |
 | iOS / iPadOS | Moonlight |
 | Android Phone / Tablet / TV | Moonlight |
+
+## Repository Layout
+
+```text
+waydeck/
+├── crates/
+│   ├── waydeck-server/           # Wayland streaming server & built-in web UI
+│   ├── waydeck-compat-moonlight/ # Moonlight / GameStream compatibility layer
+│   ├── waydeck-proto/            # Wire protocol & packet handling
+│   └── waydeck-sync/             # Clock sync & frame pacing
+├── webui/                        # Web management console
+├── deploy/                       # Launch scripts, app catalog & udev rules
+└── docs/                         # Screenshots & design notes
+```
 
 ## License
 

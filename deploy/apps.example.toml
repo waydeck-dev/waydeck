@@ -1,0 +1,40 @@
+# Waydeck Host App Catalog (Wolf-style launcher & game selection)
+# Place at `~/.config/waydeck/apps.toml` or pass `--apps-config /path/to/apps.toml`.
+# Each entry launches directly inside Waydeck's isolated headless Wayland + XWayland + PipeWire session
+# without requiring any host desktop environment.
+
+[[apps]]
+id = "lutris"
+title = "Lutris"
+category = "Launcher"
+command = "lutris"
+args = []
+
+[[apps]]
+id = "steam"
+title = "Steam Big Picture"
+category = "Launcher"
+command = "steam"
+args = ["-gamepadui"]
+
+[[apps]]
+id = "heroic"
+title = "Heroic Games Launcher"
+category = "Launcher"
+command = "heroic"
+args = []
+
+[[apps]]
+id = "vkcube"
+title = "Vulkan 3D Cube (Test)"
+category = "Diagnostic"
+command = "vkcube"
+args = ["--wsi", "wayland", "--present_mode", "2", "--gpu_number", "0"]
+
+# Example: Direct game launch through Lutris (by lutris game slug or numeric ID)
+# [[apps]]
+# id = "zzz"
+# title = "Zenless Zone Zero (Lutris)"
+# category = "Game"
+# command = "lutris"
+# args = ["lutris:rungame/zenless-zone-zero"]

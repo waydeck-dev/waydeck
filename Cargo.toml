@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/waydeck-proto",
+    "crates/waydeck-sync",
+    "crates/waydeck-compat-moonlight",
+    "crates/waydeck-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+bitflags = { version = "2.9", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+crossbeam-channel = "0.5"
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+waydeck-proto = { path = "crates/waydeck-proto" }
+waydeck-sync = { path = "crates/waydeck-sync" }
+waydeck-compat-moonlight = { path = "crates/waydeck-compat-moonlight" }

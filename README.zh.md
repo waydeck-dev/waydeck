@@ -40,13 +40,20 @@
 
 ## 快速上手
 
-> 源码与发布包正在整理上传中。
+### 1. 编译并启动服务端
 
-启动服务端后：
+```bash
+cargo build --release --bin waydeck-server
+./target/release/waydeck-server run --mode compositor
+```
 
-1. 在 Linux 宿主机运行 **waydeck** 服务端；
-2. 在手机、平板、电脑或电视上打开 **Moonlight**，找到宿主机并点击配对；
-3. 在网页管理界面或命令行输入 4 位配对 PIN 码，选择应用或桌面会话即可开始游玩。
+### 2. Moonlight 配对
+
+1. 在手机、平板、电脑或电视上打开 **Moonlight**，找到宿主机并点击配对；
+2. 通过以下任意一种方式输入 Moonlight 显示的 4 位 PIN 码：
+   - **网页界面**：访问 `http://127.0.0.1:47990/`
+   - **命令行**：`waydeck-server moonlight-pin <PIN>`
+3. 选择应用或桌面会话即可开始游玩。
 
 ## 支持客户端
 
@@ -55,6 +62,20 @@
 | macOS / Windows / Linux | Moonlight |
 | iOS / iPadOS | Moonlight |
 | Android 手机 / 平板 / 电视 | Moonlight |
+
+## 仓库结构
+
+```text
+waydeck/
+├── crates/
+│   ├── waydeck-server/           # Wayland 串流服务端与内置管理界面
+│   ├── waydeck-compat-moonlight/ # Moonlight / GameStream 兼容层
+│   ├── waydeck-proto/            # 传输协议与封包
+│   └── waydeck-sync/             # 时钟同步与帧节拍控制
+├── webui/                        # 网页管理后台源码
+├── deploy/                       # 启动脚本、应用配置示例与 udev 规则
+└── docs/                         # 效果展示图与设计文档
+```
 
 ## License
 
