@@ -170,6 +170,8 @@ jobs:
     if: needs.meta.outputs.is_tag == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -181,8 +183,20 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*
-          generate_release_notes: true
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          NOTES=".github/release-notes/${TAG}.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+            if [[ -f "$NOTES" ]]; then
+              gh release edit "$TAG" --notes-file "$NOTES"
+            fi
+          elif [[ -f "$NOTES" ]]; then
+            gh release create "$TAG" artifacts/* --title "$TAG" --notes-file "$NOTES"
+          else
+            gh release create "$TAG" artifacts/* --title "$TAG" --generate-notes
+          fi
