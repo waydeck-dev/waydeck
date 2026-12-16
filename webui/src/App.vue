@@ -5,7 +5,9 @@ import {
   type AppEntryInfo,
   type PairedClientInfo,
   type PluginEntryInfo,
+  type RateControlStrategy,
   type RegistryPluginInfo,
+  type ResolutionPreset,
   type ServerStatusResponse,
   type TuningConfig,
   type UpsertAppPayload,
@@ -131,6 +133,12 @@ const onSaveTuning = (patch: Partial<TuningConfig>) =>
     return r.message || '调参已应用'
   })
 
+const onChangeStrategy = (strategy: RateControlStrategy) =>
+  onSaveTuning({ rate_control_strategy: strategy })
+
+const onChangeResolution = (preset: ResolutionPreset) =>
+  onSaveTuning({ resolution_preset: preset })
+
 const onLaunchApp = (appId: string) =>
   runAction(async () => {
     const r = await api.launchApp(appId)
@@ -248,7 +256,7 @@ onUnmounted(() => {
           <span v-if="status?.pending_pin" class="nav-badge">PIN</span>
         </button>
         <button class="nav-btn" :class="{ active: activeTab === 'tuning' }" @click="activeTab = 'tuning'">
-          <span>串流调参</span>
+          <span>策略与调参</span>
         </button>
         <button class="nav-btn" :class="{ active: activeTab === 'apps' }" @click="activeTab = 'apps'; refreshApps()">
           <span>应用管理</span>
@@ -317,6 +325,8 @@ onUnmounted(() => {
             @stop-session="onStopSession"
             @stop-app="onStopApp"
             @copy-host="onCopyHost"
+            @change-strategy="onChangeStrategy"
+            @change-resolution="onChangeResolution"
           />
           <PairingTab
             v-else-if="activeTab === 'pairing'"
@@ -330,6 +340,10 @@ onUnmounted(() => {
           <TuningTab
             v-else-if="activeTab === 'tuning'"
             :config="status.config"
+            :active-session="status.active_session"
+            :live-bitrate-kbps="status.bitrate_kbps"
+            :active-fec-pct="status.active_fec_pct"
+            :has-active-session="Boolean(status.active_session)"
             :busy="busy"
             @save="onSaveTuning"
           />

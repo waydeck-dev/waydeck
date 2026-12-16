@@ -16,6 +16,7 @@ use crate::apps::{AppCatalog, AppEntry};
 use crate::plugins::{
     fetch_plugin_registry, install_plugin_from_url, uninstall_plugin, PluginCatalog,
 };
+use crate::session::ResolutionPreset;
 use crate::transport::SessionConfig;
 
 /// Single-file Vue 3 + TypeScript + Vite bundle embedded directly in `waydeck-server`.
@@ -37,22 +38,30 @@ pub struct ActiveSessionInfo {
     pub session_id: u16,
     pub client_name: String,
     pub peer: String,
+    /// Active stream/encode width (after applying `resolution_preset`).
     pub width: u32,
+    /// Active stream/encode height (after applying `resolution_preset`).
     pub height: u32,
+    /// Original client-negotiated native width before scaling.
+    pub negotiated_width: u32,
+    /// Original client-negotiated native height before scaling.
+    pub negotiated_height: u32,
     pub fps_num: u32,
     pub fps_den: u32,
     pub codec: String,
     pub bitrate_kbps: u32,
 }
 
-impl From<&SessionConfig> for ActiveSessionInfo {
-    fn from(s: &SessionConfig) -> Self {
+impl ActiveSessionInfo {
+    pub fn from_session(s: &SessionConfig, eff_width: u32, eff_height: u32) -> Self {
         Self {
             session_id: s.session_id,
             client_name: s.client_name.clone(),
             peer: s.peer.to_string(),
-            width: s.width,
-            height: s.height,
+            width: eff_width,
+            height: eff_height,
+            negotiated_width: s.width,
+            negotiated_height: s.height,
             fps_num: s.fps_num,
             fps_den: s.fps_den,
             codec: format!("{:?}", s.codec),
@@ -79,10 +88,22 @@ pub struct MoonlightPortsInfo {
     pub web: u16,
 }
 
+fn default_rate_control_strategy() -> String {
+    "balanced".into()
+}
+
+fn default_resolution_preset() -> String {
+    "native".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TuningConfig {
     pub bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
+    #[serde(default = "default_rate_control_strategy")]
+    pub rate_control_strategy: String,
+    #[serde(default = "default_resolution_preset")]
+    pub resolution_preset: String,
     pub pacing_fraction: f64,
     pub max_pacing_us: u64,
     pub fec_percentage: u8,
@@ -97,6 +118,8 @@ pub struct TuningConfig {
 pub struct TuningConfigPatch {
     pub bitrate_kbps: Option<u32>,
     pub max_bitrate_kbps: Option<u32>,
+    pub rate_control_strategy: Option<String>,
+    pub resolution_preset: Option<String>,
     pub pacing_fraction: Option<f64>,
     pub max_pacing_us: Option<u64>,
     pub fec_percentage: Option<u8>,
@@ -170,6 +193,7 @@ pub struct ServerStatusResponse {
     pub encode_us: u32,
     pub bitrate_kbps: u32,
     pub fec_m: u16,
+    pub active_fec_pct: u8,
     pub config: TuningConfig,
     pub history: Vec<TelemetryPoint>,
 }
@@ -203,6 +227,7 @@ pub struct WebSnapshot {
     pub encode_us: u32,
     pub bitrate_kbps: u32,
     pub fec_m: u16,
+    pub active_fec_pct: u8,
     pub config: TuningConfig,
     pub history: VecDeque<TelemetryPoint>,
 }
@@ -470,6 +495,7 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                 encode_us: snap.encode_us,
                 bitrate_kbps: snap.bitrate_kbps,
                 fec_m: snap.fec_m,
+                active_fec_pct: snap.active_fec_pct,
                 config: snap.config.clone(),
                 history: snap.history.iter().cloned().collect(),
             };
@@ -534,6 +560,22 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
             let Ok(patch) = serde_json::from_slice::<TuningConfigPatch>(&req.body) else {
                 return ("400 Bad Request", json_err("invalid config patch JSON"));
             };
+            if let Some(ref s) = patch.rate_control_strategy
+                && waydeck_sync::RateControlStrategy::parse_str(s).is_none()
+            {
+                return (
+                    "400 Bad Request",
+                    json_err("未知的串流策略，仅支持 fixed / quality / balanced / smooth"),
+                );
+            }
+            if let Some(ref r) = patch.resolution_preset
+                && ResolutionPreset::parse_str(r).is_none()
+            {
+                return (
+                    "400 Bad Request",
+                    json_err("未知的分辨率档位，仅支持 native / 1080p / 860p / 720p"),
+                );
+            }
             // Apply live pacing & FEC immediately on MoonlightVideoSender if active.
             if let Some(ref ml) = ctx.moonlight {
                 ml.update_video_tuning(
@@ -552,6 +594,16 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                 if let Some(mb) = patch.max_bitrate_kbps {
                     snap.config.max_bitrate_kbps = mb.clamp(5_000, 300_000);
                 }
+                if let Some(ref s) = patch.rate_control_strategy {
+                    if let Some(parsed) = waydeck_sync::RateControlStrategy::parse_str(s) {
+                        snap.config.rate_control_strategy = parsed.as_str().to_owned();
+                    }
+                }
+                if let Some(ref r) = patch.resolution_preset {
+                    if let Some(parsed) = ResolutionPreset::parse_str(r) {
+                        snap.config.resolution_preset = parsed.as_str().to_owned();
+                    }
+                }
                 if let Some(pf) = patch.pacing_fraction {
                     snap.config.pacing_fraction = pf.clamp(0.0, 0.5);
                 }
@@ -559,7 +611,9 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                     snap.config.max_pacing_us = mp.min(8000);
                 }
                 if let Some(fp) = patch.fec_percentage {
-                    snap.config.fec_percentage = fp.min(50);
+                    let clamped_fp = fp.min(50);
+                    snap.config.fec_percentage = clamped_fp;
+                    snap.active_fec_pct = clamped_fp;
                 }
                 if let Some(mf) = patch.min_required_fec_packets {
                     snap.config.min_required_fec_packets = mf.min(10);
@@ -584,7 +638,7 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                 serde_json::json!({
                     "ok": true,
                     "config": updated,
-                    "message": "参数已更新（码率、发包整形与 FEC 已热生效）"
+                    "message": "串流策略与调优参数已更新（实时生效）"
                 })
                 .to_string(),
             )

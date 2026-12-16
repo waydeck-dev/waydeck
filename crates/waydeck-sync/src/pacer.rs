@@ -67,6 +67,12 @@ impl FramePacer {
         self.pll.status()
     }
 
+    /// Re-anchor the frame deadline to `now_server_us` (used after an event-driven
+    /// catch-up capture on a missed/idle tick so the next tick is a full frame period away).
+    pub fn reanchor(&mut self, now_server_us: u64) {
+        self.next_deadline_us = Some(now_server_us as f64);
+    }
+
     /// Compute the next deadline in server monotonic microseconds without sleeping
     /// (useful for event-loop timers such as `calloop` in Smithay).
     pub fn advance_deadline(&mut self, now_server_us: u64) -> (u64, f64) {

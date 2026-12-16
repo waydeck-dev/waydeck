@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import type { ServerStatusResponse } from '../api'
+import {
+  computeScaledResolution,
+  type RateControlStrategy,
+  type ResolutionPreset,
+  type ServerStatusResponse,
+} from '../api'
 import SignalSparkline from './SignalSparkline.vue'
 
 const props = defineProps<{
@@ -12,7 +17,31 @@ const emit = defineEmits<{
   stopSession: []
   stopApp: []
   copyHost: []
+  changeStrategy: [strategy: RateControlStrategy]
+  changeResolution: [preset: ResolutionPreset]
 }>()
+
+const quickStrategies: { value: RateControlStrategy; label: string }[] = [
+  { value: 'fixed', label: '固定码率' },
+  { value: 'quality', label: '画质优先' },
+  { value: 'balanced', label: '均衡动态' },
+  { value: 'smooth', label: '流畅优先' },
+]
+
+const quickResolutions: { value: ResolutionPreset; label: string }[] = [
+  { value: 'native', label: '原生' },
+  { value: '1080p', label: '1080p' },
+  { value: '860p', label: '860p' },
+  { value: '720p', label: '720p' },
+]
+
+const previewResLabel = () => {
+  const s = props.status.active_session
+  const baseW = s ? s.negotiated_width || s.width : props.status.config.default_width
+  const baseH = s ? s.negotiated_height || s.height : props.status.config.default_height
+  const res = computeScaledResolution(baseW, baseH, props.status.config.resolution_preset)
+  return `${res.width}×${res.height}`
+}
 
 const hostAddress = () => {
   const host = window.location.hostname || '127.0.0.1'
@@ -82,10 +111,61 @@ const hostAddress = () => {
           <th style="width: 180px">当前会话</th>
           <td v-if="status.active_session" class="mono">
             {{ status.active_session.client_name }} ({{ status.active_session.peer }}) —
-            {{ status.active_session.width }}x{{ status.active_session.height }}@{{ status.active_session.fps_num }}Hz
+            <template
+              v-if="
+                status.active_session.negotiated_width &&
+                (status.active_session.negotiated_width !== status.active_session.width ||
+                  status.active_session.negotiated_height !== status.active_session.height)
+              "
+            >
+              {{ status.active_session.negotiated_width }}×{{ status.active_session.negotiated_height }} →
+            </template>
+            {{ status.active_session.width }}×{{ status.active_session.height }}@{{ status.active_session.fps_num }}Hz
             [{{ status.active_session.codec }}]
           </td>
           <td v-else style="color: var(--text-muted)">空闲，等待 Moonlight 客户端接入</td>
+        </tr>
+        <tr>
+          <th>串流调控策略</th>
+          <td>
+            <div class="strategy-pill-row">
+              <button
+                v-for="s in quickStrategies"
+                :key="s.value"
+                type="button"
+                class="strategy-pill"
+                :class="{ active: status.config.rate_control_strategy === s.value }"
+                :disabled="busy"
+                @click="emit('changeStrategy', s.value)"
+              >
+                {{ s.label }}
+              </button>
+            </div>
+            <span class="mono" style="margin-left: 10px; font-size: 12px; color: var(--text-muted)">
+              FEC {{ status.active_fec_pct }}%
+            </span>
+          </td>
+        </tr>
+        <tr>
+          <th>等比分辨率档位</th>
+          <td>
+            <div class="strategy-pill-row">
+              <button
+                v-for="r in quickResolutions"
+                :key="r.value"
+                type="button"
+                class="strategy-pill"
+                :class="{ active: status.config.resolution_preset === r.value }"
+                :disabled="busy"
+                @click="emit('changeResolution', r.value)"
+              >
+                {{ r.label }}
+              </button>
+            </div>
+            <span class="mono" style="margin-left: 10px; font-size: 12px; color: var(--text-muted)">
+              {{ previewResLabel() }}
+            </span>
+          </td>
         </tr>
         <tr>
           <th>运行模式 / 传输层</th>

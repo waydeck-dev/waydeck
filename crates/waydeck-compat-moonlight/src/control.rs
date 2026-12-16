@@ -11,7 +11,7 @@ use rusty_enet::{Event, Host, HostSettings, Packet, PacketKind, PeerID};
 use tracing::{debug, info, warn};
 
 use crate::crypto::{aes_gcm_decrypt, aes_gcm_encrypt};
-use crate::keymap::vk_to_evdev;
+use crate::keymap::{ascii_char_to_evdev, vk_to_evdev};
 
 // Moonlight ENet control packet types (ControlStream.c)
 const PTYPE_ENCRYPTED_V2: u16 = 0x0001;
@@ -34,6 +34,7 @@ const MOUSE_BUTTON_UP_MAGIC: u32 = 0x0000_0009;
 const SCROLL_MAGIC: u32 = 0x0000_000A;
 const MULTI_CONTROLLER_MAGIC: u32 = 0x0000_000C;
 const ENABLE_HAPTICS_MAGIC: u32 = 0x0000_000D;
+const UTF8_TEXT_EVENT_MAGIC: u32 = 0x0000_0017;
 const SS_HSCROLL_MAGIC: u32 = 0x5500_0001;
 const SS_TOUCH_MAGIC: u32 = 0x5500_0002;
 const SS_CONTROLLER_ARRIVAL_MAGIC: u32 = 0x5500_0004;
@@ -586,6 +587,45 @@ fn parse_moonlight_input(payload: &[u8], mouse_btn_mask: &mut u8) -> Vec<InputEv
                 right_stick_y,
             })]
         }
+        UTF8_TEXT_EVENT_MAGIC => {
+            // SS_TEXT_PACKET: raw UTF-8 bytes (possibly NUL-terminated) from mobile/soft keyboards.
+            let text = String::from_utf8_lossy(body);
+            let mut out = Vec::new();
+            for ch in text.trim_end_matches('\0').chars() {
+                if let Some((evdev_code, shift)) = ascii_char_to_evdev(ch) {
+                    if shift {
+                        out.push(InputEvent::Key {
+                            evdev_code: 42, // KEY_LEFTSHIFT
+                            pressed: true,
+                            modifiers: KeyModifiers::LEFT_SHIFT,
+                        });
+                    }
+                    let mods = if shift {
+                        KeyModifiers::LEFT_SHIFT
+                    } else {
+                        KeyModifiers::empty()
+                    };
+                    out.push(InputEvent::Key {
+                        evdev_code,
+                        pressed: true,
+                        modifiers: mods,
+                    });
+                    out.push(InputEvent::Key {
+                        evdev_code,
+                        pressed: false,
+                        modifiers: mods,
+                    });
+                    if shift {
+                        out.push(InputEvent::Key {
+                            evdev_code: 42,
+                            pressed: false,
+                            modifiers: KeyModifiers::empty(),
+                        });
+                    }
+                }
+            }
+            out
+        }
         ENABLE_HAPTICS_MAGIC | SS_CONTROLLER_ARRIVAL_MAGIC | SS_CONTROLLER_BATTERY_MAGIC => {
             // Harmless capability/metadata notifications sent on stream start.
             Vec::new()
@@ -594,5 +634,66 @@ fn parse_moonlight_input(payload: &[u8], mouse_btn_mask: &mut u8) -> Vec<InputEv
             warn!(magic = format!("0x{other:08x}"), len = body.len(), "unrecognized Moonlight input packet magic");
             Vec::new()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pkt(magic: u32, body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + body.len());
+        v.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+        v.extend_from_slice(&magic.to_le_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[test]
+    fn parses_keyboard_mouse_scroll_and_utf8_text() {
+        let mut mask = 0u8;
+
+        // Key down 'W' (0x8057)
+        let kd = make_pkt(KEY_DOWN_EVENT_MAGIC, &[0, 0x57, 0x80, 0x01, 0, 0]);
+        let evs = parse_moonlight_input(&kd, &mut mask);
+        assert_eq!(
+            evs,
+            vec![InputEvent::Key {
+                evdev_code: 17,
+                pressed: true,
+                modifiers: KeyModifiers::LEFT_SHIFT,
+            }]
+        );
+
+        // Mouse button left down + right down
+        let mb_l = make_pkt(MOUSE_BUTTON_DOWN_MAGIC, &[1]);
+        let evs = parse_moonlight_input(&mb_l, &mut mask);
+        assert_eq!(mask, 0b0000_0001);
+        assert_eq!(
+            evs,
+            vec![InputEvent::MouseButton {
+                button_mask: 0b0000_0001,
+                changed_button: 0,
+                pressed: true,
+            }]
+        );
+
+        // Vertical scroll up (+120)
+        let sc = make_pkt(SCROLL_MAGIC, &120i16.to_be_bytes());
+        assert_eq!(
+            parse_moonlight_input(&sc, &mut mask),
+            vec![InputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: 120,
+            }]
+        );
+
+        // UTF-8 text "Hi" -> Shift+H, i
+        let txt = make_pkt(UTF8_TEXT_EVENT_MAGIC, b"Hi\0");
+        let evs = parse_moonlight_input(&txt, &mut mask);
+        assert_eq!(evs.len(), 6);
+        assert!(matches!(evs[0], InputEvent::Key { evdev_code: 42, pressed: true, .. }));
+        assert!(matches!(evs[1], InputEvent::Key { evdev_code: 35, pressed: true, .. }));
+        assert!(matches!(evs[4], InputEvent::Key { evdev_code: 23, pressed: true, .. }));
     }
 }

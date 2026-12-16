@@ -963,35 +963,52 @@ impl AppManager {
         let gp_iso = discover_host_gamepad_isolation();
         let use_dbus_wrap = entry.isolated_dbus && is_executable_available("dbus-run-session");
 
-        // Break the 120s `plasma_waitforname` D-Bus hang whenever any isolated app (Steam/CEF,
-        // Lutris, KDE) queries `org.freedesktop.Notifications` inside `dbus-run-session`.
-        let host_notif_svc = Path::new("/usr/share/dbus-1/services/org.kde.plasma.Notifications.service");
-        let override_notif_svc = if use_dbus_wrap && host_notif_svc.exists() {
+        // Break the 120s `plasma_waitforname` D-Bus hang and silence noisy/broken headless
+        // D-Bus services (FUSE Documents portal, KDE Connect, KSplash) inside `dbus-run-session`.
+        let mut dbus_service_overrides: Vec<(PathBuf, &'static str)> = Vec::new();
+        if use_dbus_wrap {
             let state_dir = default_state_dir();
             let _ = std::fs::create_dir_all(&state_dir);
-            let p = state_dir.join("org.kde.plasma.Notifications.service");
-            let _ = std::fs::write(
-                &p,
-                "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/bin/false\n",
-            );
-            Some(p)
-        } else {
-            None
-        };
+            for (svc_name, host_path) in [
+                (
+                    "org.freedesktop.Notifications",
+                    "/usr/share/dbus-1/services/org.kde.plasma.Notifications.service",
+                ),
+                (
+                    "org.freedesktop.portal.Documents",
+                    "/usr/share/dbus-1/services/org.freedesktop.portal.Documents.service",
+                ),
+                (
+                    "org.kde.kdeconnect",
+                    "/usr/share/dbus-1/services/org.kde.kdeconnect.service",
+                ),
+                (
+                    "org.kde.KSplash",
+                    "/usr/share/dbus-1/services/org.kde.KSplash.service",
+                ),
+            ] {
+                if Path::new(host_path).exists() {
+                    let stub_path = state_dir.join(format!("{svc_name}.stub.service"));
+                    let _ = std::fs::write(
+                        &stub_path,
+                        format!("[D-BUS Service]\nName={svc_name}\nExec=/bin/false\n"),
+                    );
+                    dbus_service_overrides.push((stub_path, host_path));
+                }
+            }
+        }
 
-        let use_bwrap = (!gp_iso.masked_nodes.is_empty() || override_notif_svc.is_some())
+        let use_bwrap = (!gp_iso.masked_nodes.is_empty() || !dbus_service_overrides.is_empty())
             && is_executable_available("bwrap");
 
         let mut cmd = if use_bwrap {
             let mut c = Command::new("bwrap");
-            c.args(["--dev-bind", "/", "/"]);
+            c.args(["--die-with-parent", "--dev-bind", "/", "/"]);
             for node in &gp_iso.masked_nodes {
                 c.args(["--ro-bind", "/dev/null", node]);
             }
-            if let Some(ref notif_path) = override_notif_svc {
-                c.arg("--ro-bind")
-                    .arg(notif_path)
-                    .arg(host_notif_svc);
+            for (stub_path, host_path) in &dbus_service_overrides {
+                c.arg("--ro-bind").arg(stub_path).arg(host_path);
             }
             c.arg("--");
             if use_dbus_wrap {

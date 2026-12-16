@@ -14,7 +14,7 @@ use waydeck_proto::{
 };
 use waydeck_sync::{
     now_us, AdaptiveLinkConfig, AdaptiveLinkController, FramePacer, PacingMode, PllConfig,
-    PllState,
+    PllState, RateControlStrategy,
 };
 use tracing::{debug, info, warn};
 
@@ -69,6 +69,72 @@ impl ServerMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResolutionPreset {
+    /// Keep the client's negotiated native resolution unchanged (e.g. MacBook 2560x1664, iPhone 2556x1179).
+    #[default]
+    Native,
+    /// Scale short edge to 1080px while preserving the client's exact negotiated aspect ratio.
+    P1080,
+    /// Scale short edge to 860px while preserving the client's exact negotiated aspect ratio.
+    P860,
+    /// Scale short edge to 720px while preserving the client's exact negotiated aspect ratio.
+    P720,
+}
+
+impl ResolutionPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::P1080 => "1080p",
+            Self::P860 => "860p",
+            Self::P720 => "720p",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "native" | "original" | "auto" => Some(Self::Native),
+            "1080p" | "1080" | "fhd" => Some(Self::P1080),
+            "860p" | "860" => Some(Self::P860),
+            "720p" | "720" | "hd" => Some(Self::P720),
+            _ => None,
+        }
+    }
+
+    pub fn target_short_edge(self) -> Option<u32> {
+        match self {
+            Self::Native => None,
+            Self::P1080 => Some(1080),
+            Self::P860 => Some(860),
+            Self::P720 => Some(720),
+        }
+    }
+
+    /// Computes effective `(width, height)` by scaling the client's negotiated resolution
+    /// down to `target_short_edge` while preserving its exact aspect ratio (zero black bars)
+    /// and aligning dimensions to multiples of 4 for NV12/P010 hardware encoders.
+    /// Never upscales above the client's negotiated resolution.
+    pub fn resolve(self, negotiated_w: u32, negotiated_h: u32) -> (u32, u32) {
+        let w = negotiated_w.max(64);
+        let h = negotiated_h.max(64);
+        let Some(target) = self.target_short_edge() else {
+            return (w, h);
+        };
+        let short_edge = w.min(h);
+        if short_edge <= target {
+            return (w, h);
+        }
+        let scale = target as f64 / short_edge as f64;
+        let align4 = |v: f64| -> u32 { (((v / 4.0).round() as u32) * 4).max(64) };
+        if w >= h {
+            (align4(w as f64 * scale), align4(target as f64))
+        } else {
+            (align4(target as f64), align4(h as f64 * scale))
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerRuntimeConfig {
     pub mode: ServerMode,
@@ -93,6 +159,8 @@ pub struct ServerRuntimeConfig {
     pub pixel_format: PixelFormat,
     pub bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
+    pub rate_control_strategy: RateControlStrategy,
+    pub resolution_preset: ResolutionPreset,
     pub base_fec_m: u16,
     pub audio_mode: AudioSourceMode,
     pub audio_sink_name: String,
@@ -346,9 +414,12 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             encode_us: 0,
             bitrate_kbps: cfg.bitrate_kbps,
             fec_m: cfg.base_fec_m,
+            active_fec_pct: 20,
             config: TuningConfig {
                 bitrate_kbps: cfg.bitrate_kbps,
                 max_bitrate_kbps: cfg.max_bitrate_kbps,
+                rate_control_strategy: cfg.rate_control_strategy.as_str().to_owned(),
+                resolution_preset: cfg.resolution_preset.as_str().to_owned(),
                 pacing_fraction: cfg.moonlight_pacing_fraction,
                 max_pacing_us: cfg.moonlight_max_pacing_us,
                 fec_percentage: 20,
@@ -446,6 +517,8 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
 
     let mut active_session: Option<SessionConfig> = None;
     let mut encoder: Option<VideoEncoder> = None;
+    let mut active_resolution_preset = cfg.resolution_preset;
+    let mut active_stream_size: (u32, u32) = cfg.resolution_preset.resolve(cfg.width, cfg.height);
     // Start PipeWire isolated virtual sink persistently for the server's lifetime so launched
     // games (Lutris/Wine/Proton/Steam) NEVER fail over to the host desktop's speakers on reconnect!
     let mut audio_pipeline: Option<AudioPipeline> = if cfg.audio_mode == AudioSourceMode::PipeWire {
@@ -507,6 +580,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
         PllConfig::default(),
     );
     let mut link_ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig {
+        strategy: cfg.rate_control_strategy,
         initial_bitrate_kbps: cfg.bitrate_kbps,
         max_bitrate_kbps: cfg.max_bitrate_kbps,
         base_fec_m: cfg.base_fec_m,
@@ -518,6 +592,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
     let mut idr_count = 0u32;
     let mut need_idr = true;
     let mut ever_got_wayland_frame = false;
+    let mut compositor_waiting_commit = false;
 
     // WAN / low-bitrate adaptive control & IDR storm guard state
     let mut last_idr_sent_us = 0u64;
@@ -578,14 +653,130 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         info!(count, "Web UI reloaded plugins (Moonlight applist hot-reloaded)");
                     }
                     WebCommand::UpdateConfig(patch) => {
+                        if let Some(fp) = patch.fec_percentage {
+                            let clamped_fp = fp.min(50);
+                            session_base_fec_pct = clamped_fp;
+                            last_applied_fec_pct = clamped_fp;
+                        }
+                        if let Some(ref raw) = patch.rate_control_strategy
+                            && let Some(strategy) = RateControlStrategy::parse_str(raw)
+                        {
+                            let prev = link_ctrl.strategy();
+                            link_ctrl.set_strategy(strategy);
+                            info!(
+                                from = prev.as_str(),
+                                to = strategy.as_str(),
+                                "Web UI updated live rate-control strategy"
+                            );
+                            if strategy == RateControlStrategy::Fixed {
+                                if let Some(ref ml) = moonlight_arc
+                                    && last_applied_fec_pct != session_base_fec_pct
+                                {
+                                    ml.update_video_tuning(
+                                        None,
+                                        None,
+                                        Some(session_base_fec_pct),
+                                        None,
+                                    );
+                                    last_applied_fec_pct = session_base_fec_pct;
+                                }
+                                if let Some(enc) = encoder.as_mut() {
+                                    let target = link_ctrl.current_bitrate_kbps();
+                                    if enc.set_bitrate_kbps(target).is_ok() {
+                                        last_applied_bitrate_kbps = target;
+                                        last_bitrate_apply_us = now_us();
+                                        need_idr = true;
+                                    }
+                                }
+                            }
+                        }
                         if let Some(bps) = patch.bitrate_kbps {
                             let clamped = bps.clamp(1_000, 300_000);
+                            link_ctrl.set_user_bitrate_cap(clamped);
                             if let Some(enc) = encoder.as_mut() {
                                 if let Err(e) = enc.set_bitrate_kbps(clamped) {
                                     warn!(error = %e, bitrate_kbps = clamped, "live encoder bitrate update failed");
                                 } else {
+                                    last_applied_bitrate_kbps = clamped;
+                                    last_bitrate_apply_us = now_us();
                                     info!(bitrate_kbps = clamped, "Web UI updated live encoder bitrate");
                                 }
+                            }
+                        }
+                        if let Some(ref raw_res) = patch.resolution_preset
+                            && let Some(preset) = ResolutionPreset::parse_str(raw_res)
+                        {
+                            let prev = active_resolution_preset;
+                            active_resolution_preset = preset;
+                            if let Some(ref sess) = active_session {
+                                let (new_w, new_h) = preset.resolve(sess.width, sess.height);
+                                if (new_w, new_h) != active_stream_size {
+                                    let enc_cfg = EncoderConfig {
+                                        backend: cfg.encoder_backend,
+                                        vulkan_device_index: cfg.vulkan_device_index,
+                                        drm_device: cfg.drm_device.clone(),
+                                        width: new_w,
+                                        height: new_h,
+                                        fps_num: sess.fps_num,
+                                        fps_den: sess.fps_den,
+                                        bitrate_kbps: last_applied_bitrate_kbps,
+                                        codec: sess.codec,
+                                        pixel_format: sess.pixel_format,
+                                    };
+                                    match VideoEncoder::new(enc_cfg) {
+                                        Ok(new_enc) => {
+                                            if let Some(ref comp) = compositor {
+                                                comp.resize_output(
+                                                    new_w,
+                                                    new_h,
+                                                    sess.fps_num,
+                                                    sess.fps_den,
+                                                );
+                                            }
+                                            encoder = Some(new_enc);
+                                            let old_size = active_stream_size;
+                                            active_stream_size = (new_w, new_h);
+                                            need_idr = true;
+                                            if let Some(ref wui) = web_ui
+                                                && let Ok(mut snap) = wui.snapshot().lock()
+                                            {
+                                                snap.active_session = Some(
+                                                    ActiveSessionInfo::from_session(
+                                                        sess, new_w, new_h,
+                                                    ),
+                                                );
+                                            }
+                                            info!(
+                                                from_preset = prev.as_str(),
+                                                to_preset = preset.as_str(),
+                                                negotiated = format!("{}x{}", sess.width, sess.height),
+                                                from = format!("{}x{}", old_size.0, old_size.1),
+                                                to = format!("{new_w}x{new_h}"),
+                                                "Web UI hot-switched aspect-ratio-preserving stream resolution"
+                                            );
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                error = %e,
+                                                preset = preset.as_str(),
+                                                target = format!("{new_w}x{new_h}"),
+                                                "live encoder resize failed; keeping previous stream resolution"
+                                            );
+                                        }
+                                    }
+                                }
+                            } else {
+                                let (new_w, new_h) = preset.resolve(cfg.width, cfg.height);
+                                active_stream_size = (new_w, new_h);
+                                if let Some(ref comp) = compositor {
+                                    comp.resize_output(new_w, new_h, cfg.fps_num, cfg.fps_den);
+                                }
+                                info!(
+                                    from_preset = prev.as_str(),
+                                    to_preset = preset.as_str(),
+                                    standby_res = format!("{new_w}x{new_h}"),
+                                    "Web UI updated resolution preset for upcoming sessions"
+                                );
                             }
                         }
                     }
@@ -595,10 +786,13 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
         for ev in pending_events {
             match ev {
                 TransportEvent::SessionStarted(sess) => {
+                    let (eff_w, eff_h) = active_resolution_preset.resolve(sess.width, sess.height);
                     info!(
                         session_id = sess.session_id,
                         client = %sess.client_name,
-                        res = format!("{}x{}", sess.width, sess.height),
+                        negotiated_res = format!("{}x{}", sess.width, sess.height),
+                        effective_res = format!("{eff_w}x{eff_h}"),
+                        resolution_preset = active_resolution_preset.as_str(),
                         fps = format!("{}/{}", sess.fps_num, sess.fps_den),
                         bitrate_kbps = sess.bitrate_kbps,
                         pll_enabled = sess.capabilities.vsync_phase_feedback && !cfg.force_fixed_pacing,
@@ -606,15 +800,15 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                     );
 
                     if let Some(ref comp) = compositor {
-                        comp.resize_output(sess.width, sess.height, sess.fps_num, sess.fps_den);
+                        comp.resize_output(eff_w, eff_h, sess.fps_num, sess.fps_den);
                     }
 
                     let enc_cfg = EncoderConfig {
                         backend: cfg.encoder_backend,
                         vulkan_device_index: cfg.vulkan_device_index,
                         drm_device: cfg.drm_device.clone(),
-                        width: sess.width,
-                        height: sess.height,
+                        width: eff_w,
+                        height: eff_h,
                         fps_num: sess.fps_num,
                         fps_den: sess.fps_den,
                         bitrate_kbps: sess.bitrate_kbps,
@@ -656,7 +850,9 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         PllConfig::default(),
                     );
                     let session_cap_kbps = sess.bitrate_kbps.min(cfg.max_bitrate_kbps).max(1_500);
+                    let active_strategy = link_ctrl.strategy();
                     link_ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig {
+                        strategy: active_strategy,
                         min_bitrate_kbps: 1_500,
                         initial_bitrate_kbps: session_cap_kbps,
                         max_bitrate_kbps: session_cap_kbps,
@@ -727,16 +923,28 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                     idr_count = 0;
                     need_idr = true;
                     ever_got_wayland_frame = false;
+                    compositor_waiting_commit = false;
                     if let Some(ref wui) = web_ui
                         && let Ok(mut snap) = wui.snapshot().lock()
                     {
-                        snap.active_session = Some(ActiveSessionInfo::from(&sess));
-                        snap.bitrate_kbps = sess.bitrate_kbps;
+                        snap.active_session = Some(ActiveSessionInfo::from_session(&sess, eff_w, eff_h));
+                        snap.bitrate_kbps = session_cap_kbps;
+                        snap.active_fec_pct = last_applied_fec_pct;
+                        snap.config.bitrate_kbps = session_cap_kbps;
+                        snap.config.fec_percentage = session_base_fec_pct;
+                        if let Some(ref ml) = moonlight_arc {
+                            let cur_params = ml.current_video_params();
+                            snap.config.pacing_fraction = cur_params.pacing_fraction;
+                            snap.config.max_pacing_us = cur_params.max_pacing_us;
+                            snap.config.min_required_fec_packets =
+                                cur_params.min_required_fec_packets;
+                        }
                         if let Some(ref enc) = encoder {
                             snap.encoder_name = enc.codec_name().to_owned();
                             snap.gpu_name = enc.gpu_name().to_owned();
                         }
                     }
+                    active_stream_size = (eff_w, eff_h);
                     active_session = Some(sess);
                 }
                 TransportEvent::SessionEnded { session_id, reason } => {
@@ -829,16 +1037,19 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                             1.0
                         };
                         let since_apply_us = now.saturating_sub(last_bitrate_apply_us);
+                        let (min_delta_pct, min_cooldown_us) =
+                            link_ctrl.strategy().backoff_apply_gate();
                         // Only reconfigure hardware encoder bitrate on actual bitrate changes
                         // driven by unrecoverable congestion (never on benign FEC-only reordering).
                         if rec.bitrate_changed
                             && target_video_kbps != last_applied_bitrate_kbps
-                            && delta_pct >= 0.08
-                            && since_apply_us >= 800_000
+                            && delta_pct >= min_delta_pct
+                            && since_apply_us >= min_cooldown_us
                             && let Some(enc) = encoder.as_mut()
                         {
                             if enc.set_bitrate_kbps(target_video_kbps).is_ok() {
                                 info!(
+                                    strategy = link_ctrl.strategy().as_str(),
                                     from_kbps = last_applied_bitrate_kbps,
                                     to_kbps = target_video_kbps,
                                     fec_pct = active_fec_pct,
@@ -882,6 +1093,9 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                 TransportEvent::LaunchApp { app_id } => {
                     if app_id == "test-pattern" {
                         let _ = app_manager.stop();
+                        if let Some(ref comp) = compositor {
+                            comp.clear_frames();
+                        }
                         jail_root_pid.store(0, Ordering::Relaxed);
                         ever_got_wayland_frame = false;
                         need_idr = true;
@@ -891,6 +1105,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                             detail: "GPU zero-copy test pattern".into(),
                         });
                     } else if let Some(ref comp) = compositor {
+                        comp.clear_frames();
                         if cfg.enable_xwayland && comp.x11_display().is_none() {
                             for _ in 0..20 {
                                 if comp.x11_display().is_some() {
@@ -907,8 +1122,8 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                                     .then_some(cfg.audio_sink_name.as_str())
                             });
                         let session_ctx = SessionLaunchContext {
-                            width: active_session.as_ref().map(|s| s.width).or(Some(cfg.width)),
-                            height: active_session.as_ref().map(|s| s.height).or(Some(cfg.height)),
+                            width: Some(active_stream_size.0),
+                            height: Some(active_stream_size.1),
                             fps: active_session
                                 .as_ref()
                                 .map(|s| s.fps_num / s.fps_den.max(1))
@@ -958,6 +1173,9 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                 }
                 TransportEvent::StopApp => {
                     if let Some(st) = app_manager.stop() {
+                        if let Some(ref comp) = compositor {
+                            comp.clear_frames();
+                        }
                         jail_root_pid.store(0, Ordering::Relaxed);
                         ever_got_wayland_frame = false;
                         need_idr = true;
@@ -969,6 +1187,9 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
 
         // Poll whether the currently running launcher/game exited on its own.
         if let Some(exit_status) = app_manager.poll_exit() {
+            if let Some(ref comp) = compositor {
+                comp.clear_frames();
+            }
             jail_root_pid.store(0, Ordering::Relaxed);
             ever_got_wayland_frame = false;
             need_idr = true;
@@ -987,8 +1208,23 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             continue;
         }
 
-        // 2. Wait for next Virtual VSync PLL (or Fixed Period) frame tick!
-        let tick = pacer.wait_next_tick();
+        // 2. Wait for next Virtual VSync PLL / Fixed Period tick — or wake immediately on
+        //    the next Wayland commit when a previous tick missed (eliminates KWin 30 FPS half-rate lock!).
+        let tick_actual_us = if cfg.mode == ServerMode::Compositor
+            && compositor_waiting_commit
+            && ever_got_wayland_frame
+        {
+            let comp = compositor.as_ref().unwrap();
+            if comp.wait_frame_ready(Duration::from_millis(12)) {
+                let now = now_us();
+                pacer.reanchor(now);
+                now
+            } else {
+                now_us()
+            }
+        } else {
+            pacer.wait_next_tick().actual_us
+        };
         if !running.load(Ordering::Relaxed) {
             break;
         }
@@ -1011,17 +1247,20 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             ServerMode::Compositor => {
                 let comp = compositor.as_ref().unwrap();
                 enc.set_cursor_pos(comp.cursor_pos());
-                let pres_ms = (tick.actual_us / 1000) as u32;
+                let pres_ms = (tick_actual_us / 1000) as u32;
                 match comp.tick_and_capture(pres_ms) {
                     Ok(Some(captured)) => {
                         ever_got_wayland_frame = true;
+                        compositor_waiting_commit = false;
+                        comp.drain_frame_notify();
                         let committed_us = captured.committed_us();
                         match captured {
                             CapturedFrame::Dmabuf { release_token, .. } => {
                                 let desc = captured.as_dmabuf_descriptor().unwrap();
                                 let res = enc.encode_dmabuf(frame_id, &desc, committed_us, force_idr);
-                                // Immediately release Direct Scanout wl_buffer + explicit sync release_point!
-                                comp.release_dmabuf(release_token);
+                                // Release Direct Scanout wl_buffer + explicit sync release_point AND
+                                // deliver frame/presentation callbacks in the same Wayland flush!
+                                comp.release_dmabuf_and_signal(release_token, pres_ms);
                                 match res {
                                     Ok(opt) => opt,
                                     Err(e) => {
@@ -1064,6 +1303,8 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                                 .ok()
                                 .flatten()
                         } else {
+                            // Client was static or missed this tick slightly; wake immediately on next commit.
+                            compositor_waiting_commit = true;
                             None
                         }
                     }
@@ -1135,13 +1376,16 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             } else {
                 0.0
             };
+            let (rec_min_delta_pct, rec_min_cooldown_us) =
+                link_ctrl.strategy().recovery_apply_gate();
             if target_video_kbps > last_applied_bitrate_kbps
-                && delta_pct >= 0.12
-                && now.saturating_sub(last_bitrate_apply_us) >= 2_500_000
+                && delta_pct >= rec_min_delta_pct
+                && now.saturating_sub(last_bitrate_apply_us) >= rec_min_cooldown_us
                 && let Some(enc) = encoder.as_mut()
                 && enc.set_bitrate_kbps(target_video_kbps).is_ok()
             {
                 info!(
+                    strategy = link_ctrl.strategy().as_str(),
                     from_kbps = last_applied_bitrate_kbps,
                     to_kbps = target_video_kbps,
                     fec_pct = active_fec_pct,
@@ -1176,6 +1420,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                 snap.frames_sent = total_frames_sent;
                 snap.idr_count = idr_count;
                 snap.fec_m = link_ctrl.current_fec_m();
+                snap.active_fec_pct = last_applied_fec_pct;
                 snap.active_app_id = app_manager.active_app_id().map(str::to_owned);
                 let live_kbps = encoder
                     .as_ref()
@@ -1298,4 +1543,43 @@ fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<Moonl
         }
     }
     ml_apps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolution_preset_preserves_mac_and_iphone_aspect_ratios() {
+        // MacBook Air 2560x1664
+        assert_eq!(ResolutionPreset::Native.resolve(2560, 1664), (2560, 1664));
+        assert_eq!(ResolutionPreset::P1080.resolve(2560, 1664), (1660, 1080));
+        assert_eq!(ResolutionPreset::P860.resolve(2560, 1664), (1324, 860));
+        assert_eq!(ResolutionPreset::P720.resolve(2560, 1664), (1108, 720));
+
+        // iPhone landscape 2556x1179
+        assert_eq!(ResolutionPreset::P1080.resolve(2556, 1179), (2340, 1080));
+        assert_eq!(ResolutionPreset::P860.resolve(2556, 1179), (1864, 860));
+        assert_eq!(ResolutionPreset::P720.resolve(2556, 1179), (1560, 720));
+
+        // Portrait 1179x2556 scales short edge (width) cleanly
+        assert_eq!(ResolutionPreset::P720.resolve(1179, 2556), (720, 1560));
+
+        // Standard 16:9 4K
+        assert_eq!(ResolutionPreset::P1080.resolve(3840, 2160), (1920, 1080));
+        assert_eq!(ResolutionPreset::P860.resolve(3840, 2160), (1528, 860));
+        assert_eq!(ResolutionPreset::P720.resolve(3840, 2160), (1280, 720));
+
+        // Never upscales when client is already at or below target
+        assert_eq!(ResolutionPreset::P1080.resolve(1280, 720), (1280, 720));
+    }
+
+    #[test]
+    fn resolution_preset_parses_aliases() {
+        assert_eq!(ResolutionPreset::parse_str("native"), Some(ResolutionPreset::Native));
+        assert_eq!(ResolutionPreset::parse_str("1080p"), Some(ResolutionPreset::P1080));
+        assert_eq!(ResolutionPreset::parse_str("860p"), Some(ResolutionPreset::P860));
+        assert_eq!(ResolutionPreset::parse_str("720p"), Some(ResolutionPreset::P720));
+        assert_eq!(ResolutionPreset::parse_str("invalid"), None);
+    }
 }

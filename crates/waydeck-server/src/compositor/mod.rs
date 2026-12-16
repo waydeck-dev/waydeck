@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::process::Stdio;
@@ -15,9 +16,18 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer as AllocBuffer, Format as DrmFormat, Fourcc, Modifier};
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
-use smithay::input::keyboard::{FilterResult, Keycode, XkbConfig};
+use smithay::input::keyboard::{
+    FilterResult, Keycode, KeyboardTarget, KeysymHandle, ModifiersState, XkbConfig,
+};
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent,
+    AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
+    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+    GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, MotionEvent,
+    PointerTarget, RelativeMotionEvent,
+};
+use smithay::input::touch::{
+    DownEvent as TouchDownEvent, MotionEvent as TouchMotionEvent, OrientationEvent, ShapeEvent,
+    TouchTarget, UpEvent as TouchUpEvent,
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel};
@@ -34,12 +44,15 @@ use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Display, DisplayHandle};
-use smithay::utils::{DeviceFd, Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
+use smithay::utils::{
+    DeviceFd, IsAlive, Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER,
+};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     get_parent, with_states, with_surface_tree_downward, BufferAssignment, CompositorClientState,
     CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
 };
+use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{
     get_dmabuf, DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
 };
@@ -47,11 +60,15 @@ use smithay::wayland::drm_syncobj::{
     supports_syncobj_eventfd, DrmSyncPoint, DrmSyncobjCachedState, DrmSyncobjHandler,
     DrmSyncobjState,
 };
+use smithay::wayland::keyboard_shortcuts_inhibit::{
+    KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
+};
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::pointer_constraints::{
     with_pointer_constraint, PointerConstraintsHandler, PointerConstraintsState,
 };
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
+use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
 };
@@ -66,16 +83,20 @@ use smithay::wayland::presentation::{
     PresentationFeedbackCachedState, PresentationState, Refresh,
 };
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
+use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::viewporter::ViewporterState;
+use smithay::wayland::xwayland_keyboard_grab::{
+    XWaylandKeyboardGrabHandler, XWaylandKeyboardGrabState,
+};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandClientData, XWaylandEvent, XwmHandler};
 use smithay::{
-    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_drm_syncobj,
-    delegate_output, delegate_pointer_constraints, delegate_relative_pointer, delegate_seat,
-    delegate_presentation, delegate_shm, delegate_single_pixel_buffer, delegate_viewporter,
-    delegate_xdg_decoration, delegate_xdg_shell,
-    delegate_xwayland_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
+    delegate_drm_syncobj, delegate_keyboard_shortcuts_inhibit, delegate_output,
+    delegate_pointer_constraints, delegate_presentation, delegate_relative_pointer, delegate_seat,
+    delegate_shm, delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_decoration,
+    delegate_xdg_shell, delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
 };
 use tracing::{debug, info, warn};
 
@@ -165,6 +186,7 @@ enum CompositorCmd {
     },
     ReleaseDmabuf {
         token: u64,
+        presentation_time_ms: Option<u32>,
     },
     InjectInput(InputEvent),
     ResizeOutput {
@@ -173,6 +195,7 @@ enum CompositorCmd {
         fps_num: u32,
         fps_den: u32,
     },
+    ClearFrames,
     Shutdown,
 }
 
@@ -185,6 +208,7 @@ pub struct HeadlessCompositorHandle {
     cursor_pos_packed: Arc<AtomicU64>,
     has_syncobj: bool,
     cmd_tx: calloop_channel::Sender<CompositorCmd>,
+    frame_notify_rx: crossbeam_channel::Receiver<()>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -192,6 +216,7 @@ impl HeadlessCompositorHandle {
     pub fn start(cfg: CompositorConfig) -> Result<Self> {
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<(String, bool)>>(1);
         let (cmd_tx, cmd_rx) = calloop_channel::channel::<CompositorCmd>();
+        let (frame_notify_tx, frame_notify_rx) = crossbeam_channel::bounded::<()>(1);
         let x11_display = Arc::new(Mutex::new(None));
         let x11_display_bg = Arc::clone(&x11_display);
         // Start hidden until pointer activity arrives (avoids a stray arrow in gamepad-only games).
@@ -207,6 +232,7 @@ impl HeadlessCompositorHandle {
                     ready_tx.clone(),
                     x11_display_bg,
                     cursor_pos_bg,
+                    frame_notify_tx,
                 ) {
                     let _ = ready_tx.try_send(Err(e));
                 }
@@ -229,6 +255,7 @@ impl HeadlessCompositorHandle {
             cursor_pos_packed,
             has_syncobj,
             cmd_tx,
+            frame_notify_rx,
             thread: Some(thread),
         })
     }
@@ -270,10 +297,36 @@ impl HeadlessCompositorHandle {
             .map_err(|_| anyhow!("timed out waiting for compositor frame capture"))
     }
 
+    /// Blocks until the active client commits a new frame (or `timeout` elapses).
+    /// Used for zero-stall catch-up when a client (e.g. nested KWin) misses a tick by ~1ms
+    /// or wakes up from a static desktop.
+    pub fn wait_frame_ready(&self, timeout: Duration) -> bool {
+        self.frame_notify_rx.recv_timeout(timeout).is_ok()
+    }
+
+    /// Drains any pending frame-ready notification token before entering catch-up wait.
+    pub fn drain_frame_notify(&self) {
+        while self.frame_notify_rx.try_recv().is_ok() {}
+    }
+
     /// Releases a Direct Scanout `wl_buffer` and signals its explicit sync `release_point`
-    /// once GPU compute/encode has finished reading it.
+    /// once GPU compute/encode has finished reading it, optionally delivering deferred
+    /// `wl_surface.frame` / `wp_presentation_feedback` callbacks in the same flush.
     pub fn release_dmabuf(&self, token: u64) {
-        let _ = self.cmd_tx.send(CompositorCmd::ReleaseDmabuf { token });
+        let _ = self.cmd_tx.send(CompositorCmd::ReleaseDmabuf {
+            token,
+            presentation_time_ms: None,
+        });
+    }
+
+    /// Releases the DMA-BUF lease and immediately fires `wl_surface.frame` + presentation
+    /// callbacks in the same Wayland socket flush so double-buffered compositors (KWin 6)
+    /// always have a free swapchain buffer ready when they wake up.
+    pub fn release_dmabuf_and_signal(&self, token: u64, presentation_time_ms: u32) {
+        let _ = self.cmd_tx.send(CompositorCmd::ReleaseDmabuf {
+            token,
+            presentation_time_ms: Some(presentation_time_ms),
+        });
     }
 
     /// Directly injects client keyboard/mouse events into the isolated Smithay `wl_seat`.
@@ -289,6 +342,12 @@ impl HeadlessCompositorHandle {
             fps_num,
             fps_den,
         });
+    }
+
+    /// Drops any cached unconsumed or SHM frames (e.g. when switching/stopping apps)
+    /// so a previous launcher like Lutris can never flash over a newly launched session.
+    pub fn clear_frames(&self) {
+        let _ = self.cmd_tx.send(CompositorCmd::ClearFrames);
     }
 
     pub fn shutdown(&self) {
@@ -324,6 +383,7 @@ struct StoredDmabuf {
 }
 
 struct StoredShm {
+    surface: WlSurface,
     pixels: Vec<u8>,
     width: u32,
     height: u32,
@@ -353,6 +413,367 @@ impl InflightDmabufLease {
     }
 }
 
+/// Unified seat focus target covering both native Wayland surfaces (`xdg_toplevel`)
+/// and XWayland windows (`X11Surface`). Using `X11Surface` directly as a `KeyboardTarget`
+/// ensures Smithay sends `XSetInputFocus`, `WM_TAKE_FOCUS`, and `_NET_ACTIVE_WINDOW`
+/// so standalone Wine/Proton/Steam/X11 game windows receive full keyboard & mouse input.
+#[derive(Debug, Clone, PartialEq)]
+enum FocusTarget {
+    Wayland(WlSurface),
+    X11(X11Surface),
+}
+
+impl FocusTarget {
+    fn wl_surface_owned(&self) -> Option<WlSurface> {
+        match self {
+            Self::Wayland(s) => Some(s.clone()),
+            Self::X11(x) => x.wl_surface(),
+        }
+    }
+}
+
+impl IsAlive for FocusTarget {
+    fn alive(&self) -> bool {
+        match self {
+            Self::Wayland(s) => s.alive(),
+            Self::X11(x) => x.alive(),
+        }
+    }
+}
+
+impl WaylandFocus for FocusTarget {
+    fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
+        match self {
+            Self::Wayland(s) => Some(Cow::Borrowed(s)),
+            Self::X11(x) => x.wl_surface().map(Cow::Owned),
+        }
+    }
+}
+
+impl KeyboardTarget<CompositorStateInner> for FocusTarget {
+    fn enter(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        keys: Vec<KeysymHandle<'_>>,
+        serial: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::enter(s, seat, data, keys, serial),
+            Self::X11(x) => KeyboardTarget::enter(x, seat, data, keys, serial),
+        }
+    }
+
+    fn leave(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        serial: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::leave(s, seat, data, serial),
+            Self::X11(x) => KeyboardTarget::leave(x, seat, data, serial),
+        }
+    }
+
+    fn key(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        key: KeysymHandle<'_>,
+        state: KeyState,
+        serial: Serial,
+        time: u32,
+    ) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::key(s, seat, data, key, state, serial, time),
+            Self::X11(x) => KeyboardTarget::key(x, seat, data, key, state, serial, time),
+        }
+    }
+
+    fn modifiers(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        modifiers: ModifiersState,
+        serial: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::modifiers(s, seat, data, modifiers, serial),
+            Self::X11(x) => KeyboardTarget::modifiers(x, seat, data, modifiers, serial),
+        }
+    }
+}
+
+impl PointerTarget<CompositorStateInner> for FocusTarget {
+    fn enter(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &MotionEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::enter(s, seat, data, event),
+            Self::X11(x) => PointerTarget::enter(x, seat, data, event),
+        }
+    }
+
+    fn motion(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &MotionEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::motion(s, seat, data, event),
+            Self::X11(x) => PointerTarget::motion(x, seat, data, event),
+        }
+    }
+
+    fn relative_motion(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &RelativeMotionEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::relative_motion(s, seat, data, event),
+            Self::X11(x) => PointerTarget::relative_motion(x, seat, data, event),
+        }
+    }
+
+    fn button(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &ButtonEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::button(s, seat, data, event),
+            Self::X11(x) => PointerTarget::button(x, seat, data, event),
+        }
+    }
+
+    fn axis(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        frame: AxisFrame,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::axis(s, seat, data, frame),
+            Self::X11(x) => PointerTarget::axis(x, seat, data, frame),
+        }
+    }
+
+    fn frame(&self, seat: &Seat<CompositorStateInner>, data: &mut CompositorStateInner) {
+        match self {
+            Self::Wayland(s) => PointerTarget::frame(s, seat, data),
+            Self::X11(x) => PointerTarget::frame(x, seat, data),
+        }
+    }
+
+    fn leave(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        serial: Serial,
+        time: u32,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::leave(s, seat, data, serial, time),
+            Self::X11(x) => PointerTarget::leave(x, seat, data, serial, time),
+        }
+    }
+
+    fn gesture_swipe_begin(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_swipe_begin(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_swipe_begin(x, seat, data, event),
+        }
+    }
+
+    fn gesture_swipe_update(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_swipe_update(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_swipe_update(x, seat, data, event),
+        }
+    }
+
+    fn gesture_swipe_end(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &GestureSwipeEndEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_swipe_end(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_swipe_end(x, seat, data, event),
+        }
+    }
+
+    fn gesture_pinch_begin(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &GesturePinchBeginEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_pinch_begin(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_pinch_begin(x, seat, data, event),
+        }
+    }
+
+    fn gesture_pinch_update(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_pinch_update(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_pinch_update(x, seat, data, event),
+        }
+    }
+
+    fn gesture_pinch_end(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &GesturePinchEndEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_pinch_end(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_pinch_end(x, seat, data, event),
+        }
+    }
+
+    fn gesture_hold_begin(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &GestureHoldBeginEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_hold_begin(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_hold_begin(x, seat, data, event),
+        }
+    }
+
+    fn gesture_hold_end(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &GestureHoldEndEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_hold_end(s, seat, data, event),
+            Self::X11(x) => PointerTarget::gesture_hold_end(x, seat, data, event),
+        }
+    }
+}
+
+impl TouchTarget<CompositorStateInner> for FocusTarget {
+    fn down(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &TouchDownEvent,
+        seq: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => TouchTarget::down(s, seat, data, event, seq),
+            Self::X11(x) => TouchTarget::down(x, seat, data, event, seq),
+        }
+    }
+
+    fn up(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &TouchUpEvent,
+        seq: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => TouchTarget::up(s, seat, data, event, seq),
+            Self::X11(x) => TouchTarget::up(x, seat, data, event, seq),
+        }
+    }
+
+    fn motion(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &TouchMotionEvent,
+        seq: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => TouchTarget::motion(s, seat, data, event, seq),
+            Self::X11(x) => TouchTarget::motion(x, seat, data, event, seq),
+        }
+    }
+
+    fn frame(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        seq: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => TouchTarget::frame(s, seat, data, seq),
+            Self::X11(x) => TouchTarget::frame(x, seat, data, seq),
+        }
+    }
+
+    fn cancel(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        seq: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => TouchTarget::cancel(s, seat, data, seq),
+            Self::X11(x) => TouchTarget::cancel(x, seat, data, seq),
+        }
+    }
+
+    fn shape(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &ShapeEvent,
+        seq: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => TouchTarget::shape(s, seat, data, event, seq),
+            Self::X11(x) => TouchTarget::shape(x, seat, data, event, seq),
+        }
+    }
+
+    fn orientation(
+        &self,
+        seat: &Seat<CompositorStateInner>,
+        data: &mut CompositorStateInner,
+        event: &OrientationEvent,
+        seq: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => TouchTarget::orientation(s, seat, data, event, seq),
+            Self::X11(x) => TouchTarget::orientation(x, seat, data, event, seq),
+        }
+    }
+}
+
 enum ManagedWindow {
     Wayland(ToplevelSurface),
     X11(X11Surface),
@@ -370,6 +791,19 @@ impl ManagedWindow {
         match self {
             Self::Wayland(t) => Some(t.wl_surface().clone()),
             Self::X11(x) => x.wl_surface(),
+        }
+    }
+
+    fn focus_target(&self) -> Option<(FocusTarget, WlSurface)> {
+        match self {
+            Self::Wayland(t) => {
+                let s = t.wl_surface().clone();
+                Some((FocusTarget::Wayland(s.clone()), s))
+            }
+            Self::X11(x) => {
+                let s = x.wl_surface()?;
+                Some((FocusTarget::X11(x.clone()), s))
+            }
         }
     }
 
@@ -399,6 +833,9 @@ struct CompositorStateInner {
     drm_syncobj_state: Option<DrmSyncobjState>,
     _relative_pointer_state: RelativePointerManagerState,
     _pointer_constraints_state: PointerConstraintsState,
+    _cursor_shape_state: CursorShapeManagerState,
+    keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
+    _xwayland_keyboard_grab_state: XWaylandKeyboardGrabState,
     xwayland_shell_state: XWaylandShellState,
     xwm: Option<X11Wm>,
     x11_display_shared: Arc<Mutex<Option<String>>>,
@@ -407,6 +844,8 @@ struct CompositorStateInner {
     output_size: Size<i32, Logical>,
     output_refresh_mhz: i32,
     presentation_seq: u64,
+    last_pres_time: Duration,
+    frame_notify_tx: crossbeam_channel::Sender<()>,
     seat: Seat<Self>,
     pointer_pos: Point<f64, Logical>,
     cursor_pos_shared: Arc<AtomicU64>,
@@ -416,17 +855,26 @@ struct CompositorStateInner {
     cursor_surface: Option<WlSurface>,
     cursor_surface_transparent: bool,
     mouse_button_mask: u8,
+    pressed_keys: HashSet<u16>,
 
     /// Unified MRU stack of Wayland & XWayland windows (top = active fullscreen game or launcher).
     /// Enables seamless `Lutris (Wayland) -> Wine/Proton game (XWayland) -> exit -> back to Lutris`!
     window_stack: Vec<ManagedWindow>,
-    /// Active focused surface (Direct Scanout + keyboard/pointer target).
+    /// Active focused window target (Wayland `WlSurface` or XWayland `X11Surface`).
+    active_focus: Option<FocusTarget>,
+    /// Active focused backing `WlSurface` (Direct Scanout target).
     active_surface: Option<WlSurface>,
+    /// True once the current `active_surface` has committed at least one frame buffer.
+    active_surface_committed: bool,
+    /// Dimensions of the last committed frame from `active_surface`, used to invert
+    /// aspect-fit letterboxing when mapping pointer coordinates into standalone game windows.
+    active_frame_size: Option<(u32, u32)>,
 
     /// Most recently committed frame from the active surface.
     latest_frame: Option<LatestSurfaceFrame>,
-    /// Cached last SHM frame so cursor motion over a static Wayland window (e.g. Lutris)
-    /// re-emits immediately with the updated GPU-composited cursor!
+    /// Cached last SHM frame (bound to its owning `WlSurface`) so cursor motion over a static
+    /// Wayland SHM window (e.g. Lutris) re-emits immediately with the updated GPU cursor,
+    /// without ever bleeding into a different window (KDE Desktop / Steam DMA-BUF)!
     last_shm: Option<StoredShm>,
     next_lease_token: u64,
     inflight_leases: HashMap<u64, InflightDmabufLease>,
@@ -452,55 +900,107 @@ impl CompositorStateInner {
         self.ensure_focus();
     }
 
+    fn drop_pending_frames(&mut self) {
+        if let Some(LatestSurfaceFrame::Dmabuf(old)) = self.latest_frame.take() {
+            InflightDmabufLease {
+                buffer: old.buffer,
+                release_point: old.release_point,
+            }
+            .release();
+        }
+        self.last_shm = None;
+        self.cursor_dirty = false;
+    }
+
+    fn clear_frames_on_app_switch(&mut self) {
+        self.drop_pending_frames();
+        self.active_frame_size = None;
+        self.active_surface_committed = false;
+        self.ensure_focus();
+    }
+
     fn ensure_focus(&mut self) {
         self.window_stack.retain(|w| w.alive());
 
         // Pick the topmost mapped window that already has a backing WlSurface.
-        let target = self
+        let top_pair = self
             .window_stack
             .iter()
             .rev()
-            .find_map(|w| w.wl_surface());
+            .find_map(|w| w.focus_target());
+        let (target_focus, target_surface) = match top_pair {
+            Some((f, s)) => (Some(f), Some(s)),
+            None => (None, None),
+        };
 
-        let changed = self.active_surface.as_ref() != target.as_ref();
+        let changed = self.active_focus.as_ref() != target_focus.as_ref()
+            || self.active_surface.as_ref() != target_surface.as_ref();
         if changed {
-            // Drop any stale unconsumed frame from the previous window so the new window takes over cleanly.
-            if let Some(LatestSurfaceFrame::Dmabuf(old)) = self.latest_frame.take() {
-                InflightDmabufLease {
-                    buffer: old.buffer,
-                    release_point: old.release_point,
-                }
-                .release();
-            }
+            // Drop any stale unconsumed DMA-BUF AND stale SHM cache (e.g. Lutris) so the
+            // newly focused window (KDE Desktop / Steam / game) takes over with zero flicker!
+            self.drop_pending_frames();
 
-            self.active_surface = target.clone();
+            self.active_focus = target_focus.clone();
+            self.active_surface = target_surface;
+            self.active_surface_committed = false;
+            self.active_frame_size = None;
             self.cursor_client_visible = true;
             self.cursor_surface = None;
             self.cursor_surface_transparent = false;
             self.sync_cursor_shared();
-            // Prompt the newly active top window (e.g. Lutris after a game exits) to repaint immediately!
-            if let Some(top) = self.window_stack.last() {
-                match top {
-                    ManagedWindow::Wayland(t) => self.configure_toplevel_fullscreen(t),
-                    ManagedWindow::X11(x) => {
-                        let geo = Rectangle::new((0, 0).into(), self.output_size);
-                        let _ = x.configure(geo);
+
+            // Deactivate non-top X11 windows and activate/raise the newly focused top window.
+            let active_x11_id = match self.active_focus {
+                Some(FocusTarget::X11(ref x)) => Some(x.window_id()),
+                _ => None,
+            };
+            for w in &self.window_stack {
+                if let ManagedWindow::X11(x) = w
+                    && !x.is_override_redirect()
+                    && Some(x.window_id()) != active_x11_id
+                {
+                    let _ = x.set_activated(false);
+                }
+            }
+
+            // Prompt the newly active top window to repaint, activate, and sit atop X11 stacking!
+            match self.active_focus.clone() {
+                Some(FocusTarget::Wayland(ref surf)) => {
+                    if let Some(ManagedWindow::Wayland(t)) = self
+                        .window_stack
+                        .iter()
+                        .rev()
+                        .find(|w| w.wl_surface().as_ref() == Some(surf))
+                    {
+                        self.configure_toplevel_fullscreen(t);
                     }
                 }
+                Some(FocusTarget::X11(ref x)) => {
+                    if !x.is_override_redirect() {
+                        let geo = Rectangle::new((0, 0).into(), self.output_size);
+                        let _ = x.configure(geo);
+                        let _ = x.set_fullscreen(true);
+                        let _ = x.set_activated(true);
+                    }
+                    if let Some(ref mut xwm) = self.xwm {
+                        let _ = xwm.raise_window(x);
+                    }
+                }
+                None => {}
             }
 
             let serial = SERIAL_COUNTER.next_serial();
             if let Some(kb) = self.seat.get_keyboard() {
-                kb.set_focus(self, target.clone(), serial);
+                kb.set_focus(self, target_focus.clone(), serial);
             }
             // Do NOT send `wl_pointer.enter` synchronously inside `new_toplevel` before the
             // client has mapped/committed its output (nested `kwin_wayland` has not registered
             // its `WaylandOutput` yet, so premature `enter` leaves `m_enteredOutput == nullptr`
             // and crashes KWin in `BackendOutput::modeSize()` on the first `wl_pointer.motion`).
-            // Instead, clear old pointer focus here so the first pointer event (after mapping)
+            // Instead, clear old pointer focus here so the first pointer event (motion/click/wheel)
             // delivers a clean `wl_pointer.enter` + `wl_pointer.motion`.
             if let Some(ptr) = self.seat.get_pointer() {
-                let loc = self.pointer_pos;
+                let loc = self.output_to_surface_point(self.pointer_pos);
                 ptr.motion(
                     self,
                     None,
@@ -513,6 +1013,76 @@ impl CompositorStateInner {
                 ptr.frame(self);
             }
         }
+    }
+
+    fn output_to_surface_point(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let Some((src_w, src_h)) = self.active_frame_size else {
+            return pos;
+        };
+        map_output_to_surface(
+            pos,
+            (self.output_size.w.max(1) as u32, self.output_size.h.max(1) as u32),
+            (src_w, src_h),
+        )
+    }
+
+    fn surface_to_output_point(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let Some((src_w, src_h)) = self.active_frame_size else {
+            return pos;
+        };
+        map_surface_to_output(
+            pos,
+            (self.output_size.w.max(1) as u32, self.output_size.h.max(1) as u32),
+            (src_w, src_h),
+        )
+    }
+
+    /// Ensures the seat pointer has entered `active_focus` before delivering button clicks,
+    /// scroll events, or activating `zwp_pointer_constraints_v1`.
+    fn ensure_pointer_entered(&mut self, serial: Serial, time_ms: u32) {
+        let Some(target) = self.active_focus.clone() else {
+            return;
+        };
+        let Some(ptr) = self.seat.get_pointer() else {
+            return;
+        };
+        if ptr.current_focus().as_ref() == Some(&target) {
+            return;
+        }
+        let loc = self.output_to_surface_point(self.pointer_pos);
+        ptr.motion(
+            self,
+            Some((target, Point::<f64, Logical>::from((0.0, 0.0)))),
+            &MotionEvent {
+                location: loc,
+                serial,
+                time: time_ms,
+            },
+        );
+    }
+
+    /// Activates any pending pointer constraint (`locked_pointer` / `confined_pointer`) on
+    /// the active surface once pointer focus is established, and returns whether pointer is locked.
+    fn activate_and_check_pointer_locked(&self) -> bool {
+        let Some(ref surf) = self.active_surface else {
+            return false;
+        };
+        let Some(ptr) = self.seat.get_pointer() else {
+            return false;
+        };
+        let mut is_locked = false;
+        with_pointer_constraint(surf, &ptr, |c| {
+            if let Some(c) = c {
+                if !c.is_active() {
+                    c.activate();
+                }
+                is_locked = matches!(
+                    &*c,
+                    smithay::wayland::pointer_constraints::PointerConstraint::Locked(_)
+                );
+            }
+        });
+        is_locked
     }
 
     fn is_active_pointer_locked(&self) -> bool {
@@ -549,6 +1119,11 @@ impl CompositorStateInner {
         let prev = self.cursor_pos_shared.swap(next, Ordering::Relaxed);
         if prev != next {
             self.cursor_dirty = true;
+            if let Some(ref shm) = self.last_shm
+                && self.active_surface.as_ref() == Some(&shm.surface)
+            {
+                let _ = self.frame_notify_tx.try_send(());
+            }
         }
     }
 
@@ -577,11 +1152,14 @@ impl CompositorStateInner {
         }
         self.presentation_seq = self.presentation_seq.wrapping_add(1);
         let seq = self.presentation_seq;
-        // `PresentationState` advertises `CLOCK_MONOTONIC`; we MUST pass the real
+        // `PresentationState` advertises `CLOCK_MONOTONIC`; we MUST pass a real
         // `CLOCK_MONOTONIC` timestamp (NOT process-relative `now_us()`), otherwise
         // nested KWin's `RenderLoop` sees a timestamp hours in the past and falls back
         // to an 8 FPS (125 ms) safety timer.
-        let pres_time = {
+        // Apply a small 4 ms phase lead so KWin 6's deadline-predictive RenderLoop finishes
+        // OpenGL compositing comfortably BEFORE Waydeck's next 60 Hz scanout tick instead of
+        // missing by ~1 ms and dropping to 30 FPS half-rate lock!
+        let mono_now = {
             let mut ts = libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
@@ -591,6 +1169,10 @@ impl CompositorStateInner {
             }
             Duration::new(ts.tv_sec.max(0) as u64, ts.tv_nsec.max(0) as u32)
         };
+        let pres_time = mono_now
+            .saturating_sub(Duration::from_millis(4))
+            .max(self.last_pres_time);
+        self.last_pres_time = pres_time;
         let refresh_mhz = self.output_refresh_mhz.max(1000) as u64;
         let refresh_dur = Duration::from_nanos(1_000_000_000_000 / refresh_mhz);
         let output = &self.output;
@@ -633,6 +1215,8 @@ impl CompositorStateInner {
             None => {
                 if self.cursor_dirty
                     && let Some(ref shm) = self.last_shm
+                    && self.active_surface.as_ref() == Some(&shm.surface)
+                    && shm.surface.alive()
                 {
                     self.cursor_dirty = false;
                     return Some(CapturedFrame::Shm {
@@ -644,12 +1228,21 @@ impl CompositorStateInner {
                         committed_us: now_us(),
                     });
                 }
+                // Clear stale SHM cache if its owning surface is no longer active.
+                if let Some(ref shm) = self.last_shm
+                    && (self.active_surface.as_ref() != Some(&shm.surface) || !shm.surface.alive())
+                {
+                    self.last_shm = None;
+                }
                 return None;
             }
         };
         self.cursor_dirty = false;
         match frame {
             LatestSurfaceFrame::Dmabuf(stored) => {
+                // Active surface is delivering GPU DMA-BUF frames; discard any previous SHM cache
+                // so a stale SHM window (e.g. Lutris) can never flash on cursor movement.
+                self.last_shm = None;
                 let width = stored.dmabuf.width();
                 let height = stored.dmabuf.height();
                 let drm_fourcc = stored.dmabuf.format().code as u32;
@@ -706,6 +1299,7 @@ impl CompositorStateInner {
             }
             LatestSurfaceFrame::Shm(shm) => {
                 self.last_shm = Some(StoredShm {
+                    surface: shm.surface,
                     pixels: shm.pixels.clone(),
                     width: shm.width,
                     height: shm.height,
@@ -729,7 +1323,7 @@ impl CompositorStateInner {
         self.ensure_focus();
         let time_ms = (now_us() / 1000) as u32;
         let serial = SERIAL_COUNTER.next_serial();
-        let focus_surf = self.active_surface.clone();
+        let focus_target = self.active_focus.clone();
 
         match ev {
             InputEvent::Key {
@@ -737,7 +1331,20 @@ impl CompositorStateInner {
                 pressed,
                 ..
             } => {
+                // Suppress duplicate Pressed (client OS auto-repeat) and unmatched Released so
+                // Wayland/XKB modifier state & standalone game controls never desync; Wayland
+                // clients perform native repeat via `wl_keyboard.repeat_info`.
+                if pressed {
+                    if !self.pressed_keys.insert(evdev_code) {
+                        return;
+                    }
+                } else if !self.pressed_keys.remove(&evdev_code) {
+                    return;
+                }
                 if let Some(kb) = self.seat.get_keyboard() {
+                    if kb.current_focus().is_none() && focus_target.is_some() {
+                        kb.set_focus(self, focus_target, SERIAL_COUNTER.next_serial());
+                    }
                     let state = if pressed {
                         KeyState::Pressed
                     } else {
@@ -751,38 +1358,27 @@ impl CompositorStateInner {
                 }
             }
             InputEvent::MouseMoveRelative { dx, dy } => {
-                if let Some(ptr) = self.seat.get_pointer() {
-                    let locked = focus_surf.as_ref().is_some_and(|surf| {
-                        let mut is_locked = false;
-                        with_pointer_constraint(surf, &ptr, |c| {
-                            if let Some(c) = c {
-                                if !c.is_active() {
-                                    c.activate();
-                                }
-                                is_locked = matches!(
-                                    &*c,
-                                    smithay::wayland::pointer_constraints::PointerConstraint::Locked(_)
-                                );
-                            }
-                        });
-                        is_locked
-                    });
+                self.cursor_has_pointer_activity = true;
+                // Ensure wl_pointer.enter is delivered BEFORE activating pointer constraints.
+                self.ensure_pointer_entered(serial, time_ms);
+                let locked = self.activate_and_check_pointer_locked();
 
-                    self.cursor_has_pointer_activity = true;
-                    let delta = Point::<f64, Logical>::from((dx as f64, dy as f64));
-                    if !locked {
-                        self.pointer_pos.x = (self.pointer_pos.x + delta.x)
-                            .clamp(0.0, (self.output_size.w - 1).max(0) as f64);
-                        self.pointer_pos.y = (self.pointer_pos.y + delta.y)
-                            .clamp(0.0, (self.output_size.h - 1).max(0) as f64);
-                    }
-                    self.sync_cursor_shared();
-                    let focus = focus_surf.map(|s| (s, Point::<f64, Logical>::from((0.0, 0.0))));
+                let delta = Point::<f64, Logical>::from((dx as f64, dy as f64));
+                if !locked {
+                    self.pointer_pos.x = (self.pointer_pos.x + delta.x)
+                        .clamp(0.0, (self.output_size.w - 1).max(0) as f64);
+                    self.pointer_pos.y = (self.pointer_pos.y + delta.y)
+                        .clamp(0.0, (self.output_size.h - 1).max(0) as f64);
+                }
+                self.sync_cursor_shared();
+                let surface_loc = self.output_to_surface_point(self.pointer_pos);
+                let focus = focus_target.map(|t| (t, Point::<f64, Logical>::from((0.0, 0.0))));
+                if let Some(ptr) = self.seat.get_pointer() {
                     ptr.motion(
                         self,
                         focus.clone(),
                         &MotionEvent {
-                            location: self.pointer_pos,
+                            location: surface_loc,
                             serial,
                             time: time_ms,
                         },
@@ -800,20 +1396,26 @@ impl CompositorStateInner {
                 }
             }
             InputEvent::MouseMoveAbsolute { x_norm, y_norm } => {
-                if let Some(ptr) = self.seat.get_pointer() {
-                    self.cursor_has_pointer_activity = true;
-                    let prev = self.pointer_pos;
-                    let x = (x_norm as f64 / 65535.0) * self.output_size.w as f64;
-                    let y = (y_norm as f64 / 65535.0) * self.output_size.h as f64;
+                self.cursor_has_pointer_activity = true;
+                self.ensure_pointer_entered(serial, time_ms);
+                let locked = self.activate_and_check_pointer_locked();
+
+                let prev = self.pointer_pos;
+                let x = (x_norm as f64 / 65535.0) * (self.output_size.w - 1).max(0) as f64;
+                let y = (y_norm as f64 / 65535.0) * (self.output_size.h - 1).max(0) as f64;
+                let delta = Point::<f64, Logical>::from((x - prev.x, y - prev.y));
+                if !locked {
                     self.pointer_pos = Point::from((x, y));
-                    self.sync_cursor_shared();
-                    let delta = Point::<f64, Logical>::from((x - prev.x, y - prev.y));
-                    let focus = focus_surf.map(|s| (s, Point::<f64, Logical>::from((0.0, 0.0))));
+                }
+                self.sync_cursor_shared();
+                let surface_loc = self.output_to_surface_point(self.pointer_pos);
+                let focus = focus_target.map(|t| (t, Point::<f64, Logical>::from((0.0, 0.0))));
+                if let Some(ptr) = self.seat.get_pointer() {
                     ptr.motion(
                         self,
                         focus.clone(),
                         &MotionEvent {
-                            location: self.pointer_pos,
+                            location: surface_loc,
                             serial,
                             time: time_ms,
                         },
@@ -833,6 +1435,9 @@ impl CompositorStateInner {
                 }
             }
             InputEvent::MouseButton { button_mask, .. } => {
+                // Ensure pointer focus is entered on the active game window even if the user
+                // clicked immediately after launch without moving the mouse first.
+                self.ensure_pointer_entered(serial, time_ms);
                 if let Some(ptr) = self.seat.get_pointer() {
                     let diff = button_mask ^ self.mouse_button_mask;
                     let codes = [0x110u32, 0x111, 0x112, 0x113, 0x114]; // BTN_LEFT..BTN_EXTRA
@@ -859,23 +1464,44 @@ impl CompositorStateInner {
                 }
             }
             InputEvent::MouseWheel { delta_x, delta_y } => {
+                self.ensure_pointer_entered(serial, time_ms);
                 if let Some(ptr) = self.seat.get_pointer() {
                     let mut frame = AxisFrame::new(time_ms).source(AxisSource::Wheel);
                     if delta_y != 0 {
+                        // Moonlight/Windows WHEEL_DELTA uses positive = scroll UP;
+                        // Wayland `wl_pointer.axis` uses positive = scroll DOWN.
+                        let wy = -(delta_y as i32);
                         frame = frame
-                            .v120(Axis::Vertical, delta_y as i32)
-                            .value(Axis::Vertical, (delta_y as f64 / 120.0) * 15.0);
+                            .v120(Axis::Vertical, wy)
+                            .value(Axis::Vertical, (wy as f64 / 120.0) * 15.0);
                     }
                     if delta_x != 0 {
+                        let wx = delta_x as i32;
                         frame = frame
-                            .v120(Axis::Horizontal, delta_x as i32)
-                            .value(Axis::Horizontal, (delta_x as f64 / 120.0) * 15.0);
+                            .v120(Axis::Horizontal, wx)
+                            .value(Axis::Horizontal, (wx as f64 / 120.0) * 15.0);
                     }
                     ptr.axis(self, frame);
                     ptr.frame(self);
                 }
             }
             InputEvent::ResetAll => {
+                let held_keys: Vec<u16> = self.pressed_keys.drain().collect();
+                if !held_keys.is_empty()
+                    && let Some(kb) = self.seat.get_keyboard()
+                {
+                    for code in held_keys {
+                        let keycode = Keycode::new(code as u32 + 8);
+                        kb.input::<(), _>(
+                            self,
+                            keycode,
+                            KeyState::Released,
+                            SERIAL_COUNTER.next_serial(),
+                            time_ms,
+                            |_, _, _| FilterResult::Forward,
+                        );
+                    }
+                }
                 if self.mouse_button_mask != 0 {
                     self.handle_input(InputEvent::MouseButton {
                         button_mask: 0,
@@ -903,12 +1529,15 @@ impl CompositorStateInner {
         self.output.set_preferred(new_mode);
         self.output_size = (width as i32, height as i32).into();
         self.output_refresh_mhz = refresh;
+        if let Some(ref mut xwm) = self.xwm {
+            let _ = xwm.set_randr_primary_output(Some(&self.output));
+        }
 
         let geo = Rectangle::new((0, 0).into(), self.output_size);
         for w in &self.window_stack {
             match w {
                 ManagedWindow::Wayland(t) if t.alive() => self.configure_toplevel_fullscreen(t),
-                ManagedWindow::X11(x) if x.alive() => {
+                ManagedWindow::X11(x) if x.alive() && !x.is_override_redirect() => {
                     let _ = x.configure(geo);
                 }
                 _ => {}
@@ -973,17 +1602,20 @@ impl CompositorHandler for CompositorStateInner {
             root = parent;
         }
 
-        // Register active surface if this commit belongs to a mapped toplevel / X11 surface.
+        // Register active surface if this commit belongs to a live window and focus isn't set yet.
         if self.active_surface.is_none() {
-            self.active_surface = Some(root.clone());
+            self.ensure_focus();
+            if self.active_surface.is_none() && self.window_stack.is_empty() && root.alive() {
+                self.active_focus = Some(FocusTarget::Wayland(root.clone()));
+                self.active_surface = Some(root.clone());
+            }
         }
 
-        // Only capture buffers from the active surface tree (or any surface if active hasn't committed yet).
+        // Only capture buffers from the active surface tree.
         let is_target = self
             .active_surface
             .as_ref()
-            .map(|a| *a == root)
-            .unwrap_or(true);
+            .is_some_and(|a| *a == root);
         if !is_target {
             // Release unused background surface buffers immediately so clients don't stall.
             with_states(surface, |states| {
@@ -996,6 +1628,7 @@ impl CompositorHandler for CompositorStateInner {
         }
 
         let committed_us = now_us();
+        let active_root = root.clone();
         let min_subsurface_w = (self.output_size.w.max(256) as u32) / 2;
         let min_subsurface_h = (self.output_size.h.max(256) as u32) / 2;
         let mut best_frame: Option<(u64, LatestSurfaceFrame)> = None;
@@ -1061,6 +1694,7 @@ impl CompositorHandler for CompositorStateInner {
                                 std::slice::from_raw_parts(ptr.add(offset), stride * height)
                             };
                             Some(StoredShm {
+                                surface: active_root.clone(),
                                 pixels: slice.to_vec(),
                                 width: spec.width as u32,
                                 height: spec.height as u32,
@@ -1124,6 +1758,17 @@ impl CompositorHandler for CompositorStateInner {
         }
 
         if let Some((_, new_frame)) = best_frame {
+            self.active_surface_committed = true;
+            match &new_frame {
+                LatestSurfaceFrame::Dmabuf(d) => {
+                    self.active_frame_size = Some((d.dmabuf.width(), d.dmabuf.height()));
+                    // Active surface renders DMA-BUF; drop any stale SHM snapshot immediately.
+                    self.last_shm = None;
+                }
+                LatestSurfaceFrame::Shm(s) => {
+                    self.active_frame_size = Some((s.width, s.height));
+                }
+            }
             // If a previous unconsumed Direct Scanout DMA-BUF is overwritten before tick, release it cleanly!
             if let Some(LatestSurfaceFrame::Dmabuf(old)) = self.latest_frame.replace(new_frame) {
                 InflightDmabufLease {
@@ -1132,6 +1777,7 @@ impl CompositorHandler for CompositorStateInner {
                 }
                 .release();
             }
+            let _ = self.frame_notify_tx.try_send(());
         }
     }
 }
@@ -1246,9 +1892,9 @@ impl XdgDecorationHandler for CompositorStateInner {
 }
 
 impl SeatHandler for CompositorStateInner {
-    type KeyboardFocus = WlSurface;
-    type PointerFocus = WlSurface;
-    type TouchFocus = WlSurface;
+    type KeyboardFocus = FocusTarget;
+    type PointerFocus = FocusTarget;
+    type TouchFocus = FocusTarget;
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seat_state
@@ -1303,17 +1949,67 @@ impl DataDeviceHandler for CompositorStateInner {
     }
 }
 
+impl TabletSeatHandler for CompositorStateInner {}
+
+impl KeyboardShortcutsInhibitHandler for CompositorStateInner {
+    fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut KeyboardShortcutsInhibitState {
+        &mut self.keyboard_shortcuts_inhibit_state
+    }
+
+    fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        // Standalone fullscreen games should receive all keyboard combos (Alt/Meta/Tab/Esc).
+        inhibitor.activate();
+    }
+}
+
+impl XWaylandKeyboardGrabHandler for CompositorStateInner {
+    fn keyboard_focus_for_xsurface(&self, surface: &WlSurface) -> Option<Self::KeyboardFocus> {
+        if let Some(ManagedWindow::X11(x)) = self
+            .window_stack
+            .iter()
+            .rev()
+            .find(|w| matches!(w, ManagedWindow::X11(x) if x.wl_surface().as_ref() == Some(surface)))
+        {
+            return Some(FocusTarget::X11(x.clone()));
+        }
+        Some(FocusTarget::Wayland(surface.clone()))
+    }
+}
+
 impl PointerConstraintsHandler for CompositorStateInner {
     fn new_constraint(
         &mut self,
         surface: &WlSurface,
         pointer: &smithay::input::pointer::PointerHandle<Self>,
     ) {
-        with_pointer_constraint(surface, pointer, |c| {
-            if let Some(c) = c {
-                c.activate();
-            }
-        });
+        // Only activate immediately if pointer focus is already on this surface (or if it is
+        // the active committed surface, enter it first so `wl_pointer.enter` precedes `locked`).
+        let already_focused = pointer
+            .current_focus()
+            .and_then(|f| f.wl_surface_owned())
+            .as_ref()
+            == Some(surface);
+        if !already_focused
+            && self.active_surface_committed
+            && self.active_surface.as_ref() == Some(surface)
+        {
+            let serial = SERIAL_COUNTER.next_serial();
+            let time_ms = (now_us() / 1000) as u32;
+            self.ensure_pointer_entered(serial, time_ms);
+            pointer.frame(self);
+        }
+        if pointer
+            .current_focus()
+            .and_then(|f| f.wl_surface_owned())
+            .as_ref()
+            == Some(surface)
+        {
+            with_pointer_constraint(surface, pointer, |c| {
+                if let Some(c) = c {
+                    c.activate();
+                }
+            });
+        }
         self.sync_cursor_shared();
     }
 
@@ -1323,7 +2019,7 @@ impl PointerConstraintsHandler for CompositorStateInner {
         _pointer: &smithay::input::pointer::PointerHandle<Self>,
         location: Point<f64, Logical>,
     ) {
-        self.pointer_pos = location;
+        self.pointer_pos = self.surface_to_output_point(location);
         self.sync_cursor_shared();
     }
 }
@@ -1354,6 +2050,12 @@ impl XwmHandler for CompositorStateInner {
         self.promote_x11(window);
     }
 
+    fn map_window_notify(&mut self, _xwm: XwmId, window: X11Surface) {
+        if window.is_mapped() {
+            self.promote_x11(window);
+        }
+    }
+
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
         self.promote_x11(window);
     }
@@ -1366,6 +2068,13 @@ impl XwmHandler for CompositorStateInner {
     fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
         self.window_stack.retain(|w| !w.matches_x11(&window));
         self.ensure_focus();
+    }
+
+    fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        let geo = Rectangle::new((0, 0).into(), self.output_size);
+        let _ = window.configure(geo);
+        let _ = window.set_maximized(true);
+        self.promote_x11(window);
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -1385,8 +2094,10 @@ impl XwmHandler for CompositorStateInner {
         _h: Option<u32>,
         _reorder: Option<Reorder>,
     ) {
-        let geo = Rectangle::new((0, 0).into(), self.output_size);
-        let _ = window.configure(geo);
+        if !window.is_override_redirect() {
+            let geo = Rectangle::new((0, 0).into(), self.output_size);
+            let _ = window.configure(geo);
+        }
     }
 
     fn configure_notify(
@@ -1424,6 +2135,9 @@ delegate_seat!(CompositorStateInner);
 delegate_data_device!(CompositorStateInner);
 delegate_relative_pointer!(CompositorStateInner);
 delegate_pointer_constraints!(CompositorStateInner);
+delegate_cursor_shape!(CompositorStateInner);
+delegate_keyboard_shortcuts_inhibit!(CompositorStateInner);
+delegate_xwayland_keyboard_grab!(CompositorStateInner);
 delegate_xwayland_shell!(CompositorStateInner);
 
 /// Returns `true` when an SHM cursor buffer has an alpha channel and every pixel is fully transparent
@@ -1505,6 +2219,7 @@ fn run_compositor_loop(
     ready_tx: CbSender<Result<(String, bool)>>,
     x11_display_shared: Arc<Mutex<Option<String>>>,
     cursor_pos_shared: Arc<AtomicU64>,
+    frame_notify_tx: crossbeam_channel::Sender<()>,
 ) -> Result<()> {
     let mut event_loop: EventLoop<'static, CompositorStateInner> =
         EventLoop::try_new().context("failed to create calloop EventLoop")?;
@@ -1567,6 +2282,10 @@ fn run_compositor_loop(
     let data_device_state = DataDeviceState::new::<CompositorStateInner>(&dh);
     let relative_pointer_state = RelativePointerManagerState::new::<CompositorStateInner>(&dh);
     let pointer_constraints_state = PointerConstraintsState::new::<CompositorStateInner>(&dh);
+    let cursor_shape_state = CursorShapeManagerState::new::<CompositorStateInner>(&dh);
+    let keyboard_shortcuts_inhibit_state =
+        KeyboardShortcutsInhibitState::new::<CompositorStateInner>(&dh);
+    let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<CompositorStateInner>(&dh);
     let xwayland_shell_state = XWaylandShellState::new::<CompositorStateInner>(&dh);
 
     // Initialize linux-dmabuf-v1 + linux-drm-syncobj-v1 bound to RX 9070 GRE render node!
@@ -1634,6 +2353,9 @@ fn run_compositor_loop(
         drm_syncobj_state,
         _relative_pointer_state: relative_pointer_state,
         _pointer_constraints_state: pointer_constraints_state,
+        _cursor_shape_state: cursor_shape_state,
+        keyboard_shortcuts_inhibit_state,
+        _xwayland_keyboard_grab_state: xwayland_keyboard_grab_state,
         xwayland_shell_state,
         xwm: None,
         x11_display_shared,
@@ -1641,6 +2363,8 @@ fn run_compositor_loop(
         output_size: (cfg.width as i32, cfg.height as i32).into(),
         output_refresh_mhz: ((cfg.fps_num as u64 * 1000) / cfg.fps_den.max(1) as u64) as i32,
         presentation_seq: 0,
+        last_pres_time: Duration::ZERO,
+        frame_notify_tx,
         seat,
         pointer_pos: (cfg.width as f64 / 2.0, cfg.height as f64 / 2.0).into(),
         cursor_pos_shared,
@@ -1650,8 +2374,12 @@ fn run_compositor_loop(
         cursor_surface: None,
         cursor_surface_transparent: false,
         mouse_button_mask: 0,
+        pressed_keys: HashSet::new(),
         window_stack: Vec::new(),
+        active_focus: None,
         active_surface: None,
+        active_surface_committed: false,
+        active_frame_size: None,
         latest_frame: None,
         last_shm: None,
         next_lease_token: 1,
@@ -1706,20 +2434,32 @@ fn run_compositor_loop(
                         let mut disp = display_for_cmd.lock().unwrap();
                         let _ = disp.dispatch_clients(state);
                     }
+                    // Prune any disconnected/killed windows before capturing so stale apps never linger.
+                    state.ensure_focus();
                     let captured = state.capture_latest_frame();
-                    state.send_frame_callbacks(presentation_time_ms);
+                    // For DMA-BUF frames, defer `send_frame_callbacks` until `ReleaseDmabuf` (~1ms later)
+                    // so double-buffered clients (e.g. KWin 6) see `wl_buffer.release` before `frame.done`.
+                    if !matches!(captured, Some(CapturedFrame::Dmabuf { .. })) {
+                        state.send_frame_callbacks(presentation_time_ms);
+                    }
                     {
                         let mut disp = display_for_cmd.lock().unwrap();
                         let _ = disp.flush_clients();
                     }
                     let _ = reply.send(captured);
                 }
-                CompositorCmd::ReleaseDmabuf { token } => {
+                CompositorCmd::ReleaseDmabuf {
+                    token,
+                    presentation_time_ms,
+                } => {
                     if let Some(lease) = state.inflight_leases.remove(&token) {
                         lease.release();
-                        let mut disp = display_for_cmd.lock().unwrap();
-                        let _ = disp.flush_clients();
                     }
+                    if let Some(pres_ms) = presentation_time_ms {
+                        state.send_frame_callbacks(pres_ms);
+                    }
+                    let mut disp = display_for_cmd.lock().unwrap();
+                    let _ = disp.flush_clients();
                 }
                 CompositorCmd::InjectInput(ev) => {
                     state.handle_input(ev);
@@ -1733,6 +2473,11 @@ fn run_compositor_loop(
                     fps_den,
                 } => {
                     state.resize_output(width, height, fps_num, fps_den);
+                    let mut disp = display_for_cmd.lock().unwrap();
+                    let _ = disp.flush_clients();
+                }
+                CompositorCmd::ClearFrames => {
+                    state.clear_frames_on_app_switch();
                     let mut disp = display_for_cmd.lock().unwrap();
                     let _ = disp.flush_clients();
                 }
@@ -1766,8 +2511,9 @@ fn run_compositor_loop(
                     } => {
                         let disp_str = format!(":{display_number}");
                         match X11Wm::start_wm(lh.clone(), x11_socket, client.clone()) {
-                            Ok(wm) => {
+                            Ok(mut wm) => {
                                 info!(display = %disp_str, "XWayland ready and X11Wm attached");
+                                let _ = wm.set_randr_primary_output(Some(&state.output));
                                 state.xwm = Some(wm);
                                 *state.x11_display_shared.lock().unwrap() = Some(disp_str);
                             }
@@ -1815,4 +2561,90 @@ fn run_compositor_loop(
     }
 
     Ok(())
+}
+
+/// Maps a pointer coordinate in output/stream pixel space (`dst_w x dst_h`) into the active
+/// game surface's logical coordinate space (`src_w x src_h`), inverting the aspect-fit
+/// letterbox/pillarbox transform applied in `shaders/bgra_to_nv12.comp`.
+fn map_output_to_surface(
+    pos: Point<f64, Logical>,
+    output: (u32, u32),
+    surface: (u32, u32),
+) -> Point<f64, Logical> {
+    let (dst_w, dst_h) = output;
+    let (src_w, src_h) = surface;
+    if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 || (dst_w == src_w && dst_h == src_h) {
+        return pos;
+    }
+    let dst_wf = dst_w as f64;
+    let dst_hf = dst_h as f64;
+    let src_wf = src_w as f64;
+    let src_hf = src_h as f64;
+    let scale = (dst_wf / src_wf).min(dst_hf / src_hf);
+    let fit_w = src_wf * scale;
+    let fit_h = src_hf * scale;
+    let off_x = 0.5 * (dst_wf - fit_w);
+    let off_y = 0.5 * (dst_hf - fit_h);
+    let sx = ((pos.x - off_x) / scale).clamp(0.0, (src_wf - 1.0).max(0.0));
+    let sy = ((pos.y - off_y) / scale).clamp(0.0, (src_hf - 1.0).max(0.0));
+    Point::from((sx, sy))
+}
+
+/// Inverse of `map_output_to_surface`: maps surface-local coordinates (e.g. `cursor_position_hint`)
+/// back into output/stream pixel space for the GPU software cursor.
+fn map_surface_to_output(
+    pos: Point<f64, Logical>,
+    output: (u32, u32),
+    surface: (u32, u32),
+) -> Point<f64, Logical> {
+    let (dst_w, dst_h) = output;
+    let (src_w, src_h) = surface;
+    if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 || (dst_w == src_w && dst_h == src_h) {
+        return pos;
+    }
+    let dst_wf = dst_w as f64;
+    let dst_hf = dst_h as f64;
+    let src_wf = src_w as f64;
+    let src_hf = src_h as f64;
+    let scale = (dst_wf / src_wf).min(dst_hf / src_hf);
+    let fit_w = src_wf * scale;
+    let fit_h = src_hf * scale;
+    let off_x = 0.5 * (dst_wf - fit_w);
+    let off_y = 0.5 * (dst_hf - fit_h);
+    let ox = (off_x + pos.x * scale).clamp(0.0, (dst_wf - 1.0).max(0.0));
+    let oy = (off_y + pos.y * scale).clamp(0.0, (dst_hf - 1.0).max(0.0));
+    Point::from((ox, oy))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_fit_pointer_mapping_matches_shader_letterbox() {
+        // 1920x1080 (16:9) game rendered inside 2560x1664 (16:10) stream:
+        // scale = 2560 / 1920 = 4/3, fit_h = 1440, off_y = (1664 - 1440) / 2 = 112.
+        let out = (2560, 1664);
+        let surf = (1920, 1080);
+
+        let center = map_output_to_surface(Point::from((1280.0, 832.0)), out, surf);
+        assert!((center.x - 960.0).abs() < 0.01);
+        assert!((center.y - 540.0).abs() < 0.01);
+
+        let top_left = map_output_to_surface(Point::from((0.0, 112.0)), out, surf);
+        assert!((top_left.x - 0.0).abs() < 0.01);
+        assert!((top_left.y - 0.0).abs() < 0.01);
+
+        // Round-trip from surface hint back to output space
+        let back = map_surface_to_output(Point::from((960.0, 540.0)), out, surf);
+        assert!((back.x - 1280.0).abs() < 0.01);
+        assert!((back.y - 832.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn aspect_fit_pointer_mapping_is_identity_when_sizes_match() {
+        let p = Point::from((420.5, 910.25));
+        assert_eq!(map_output_to_surface(p, (2560, 1664), (2560, 1664)), p);
+        assert_eq!(map_surface_to_output(p, (2560, 1664), (2560, 1664)), p);
+    }
 }

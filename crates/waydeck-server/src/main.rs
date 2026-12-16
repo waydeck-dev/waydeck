@@ -16,7 +16,10 @@ use waydeck_server::plugins::PluginCatalog;
 use waydeck_server::audio::AudioSourceMode;
 use waydeck_server::encode::{probe_vulkan_devices, EncoderBackend, EncoderConfig, VideoEncoder};
 use waydeck_server::input::InputManagerConfig;
-use waydeck_server::session::{run_server, ServerMode, ServerRuntimeConfig, TransportKind};
+use waydeck_server::session::{
+    run_server, ResolutionPreset, ServerMode, ServerRuntimeConfig, TransportKind,
+};
+use waydeck_sync::RateControlStrategy;
 use tracing::info;
 
 static GLOBAL_RUNNING: AtomicBool = AtomicBool::new(true);
@@ -29,6 +32,55 @@ fn install_signal_handlers() {
     unsafe {
         libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRateControl {
+    /// Fixed bitrate and baseline FEC (no automatic server-side throttling)
+    Fixed,
+    /// Quality-first: conservative backoff on sustained loss, faster recovery
+    Quality,
+    /// Balanced dynamic bitrate (default)
+    Balanced,
+    /// Smoothness-first (aggressive ABR): lowers bitrate/quality aggressively to keep frames smooth
+    Smooth,
+}
+
+impl From<CliRateControl> for RateControlStrategy {
+    fn from(v: CliRateControl) -> Self {
+        match v {
+            CliRateControl::Fixed => Self::Fixed,
+            CliRateControl::Quality => Self::Quality,
+            CliRateControl::Balanced => Self::Balanced,
+            CliRateControl::Smooth => Self::Smooth,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliResolutionPreset {
+    /// Keep client's negotiated native resolution unchanged
+    Native,
+    /// Scale short edge to 1080px preserving client aspect ratio
+    #[value(name = "1080p")]
+    P1080,
+    /// Scale short edge to 860px preserving client aspect ratio
+    #[value(name = "860p")]
+    P860,
+    /// Scale short edge to 720px preserving client aspect ratio
+    #[value(name = "720p")]
+    P720,
+}
+
+impl From<CliResolutionPreset> for ResolutionPreset {
+    fn from(v: CliResolutionPreset) -> Self {
+        match v {
+            CliResolutionPreset::Native => Self::Native,
+            CliResolutionPreset::P1080 => Self::P1080,
+            CliResolutionPreset::P860 => Self::P860,
+            CliResolutionPreset::P720 => Self::P720,
+        }
     }
 }
 
@@ -211,6 +263,12 @@ enum Commands {
         bitrate_kbps: u32,
         #[arg(long, default_value_t = 150_000)]
         max_bitrate_kbps: u32,
+        /// Adaptive rate-control strategy (`fixed`, `quality`, `balanced`, `smooth`)
+        #[arg(long, value_enum, default_value_t = CliRateControl::Balanced)]
+        rate_control: CliRateControl,
+        /// Aspect-ratio-preserving resolution scale preset (`native`, `1080p`, `860p`, `720p`)
+        #[arg(long, value_enum, default_value_t = CliResolutionPreset::Native)]
+        resolution_preset: CliResolutionPreset,
         #[arg(long, default_value_t = 1)]
         base_fec_m: u16,
         #[arg(long, value_enum, default_value_t = CliAudio::Pipewire)]
@@ -545,6 +603,8 @@ fn main() -> Result<()> {
             fps,
             bitrate_kbps,
             max_bitrate_kbps,
+            rate_control,
+            resolution_preset,
             base_fec_m,
             audio,
             audio_sink_name,
@@ -609,6 +669,8 @@ fn main() -> Result<()> {
                 pixel_format: pixel_format.into(),
                 bitrate_kbps,
                 max_bitrate_kbps,
+                rate_control_strategy: rate_control.into(),
+                resolution_preset: resolution_preset.into(),
                 base_fec_m,
                 audio_mode: match audio {
                     CliAudio::Pipewire => AudioSourceMode::PipeWire,

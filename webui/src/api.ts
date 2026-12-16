@@ -12,6 +12,8 @@ export interface ActiveSessionInfo {
   peer: string
   width: number
   height: number
+  negotiated_width: number
+  negotiated_height: number
   fps_num: number
   fps_den: number
   codec: string
@@ -34,9 +36,33 @@ export interface MoonlightPortsInfo {
   web: number
 }
 
+export type RateControlStrategy = 'fixed' | 'quality' | 'balanced' | 'smooth'
+export type ResolutionPreset = 'native' | '1080p' | '860p' | '720p'
+
+export function computeScaledResolution(
+  negotiatedW: number,
+  negotiatedH: number,
+  preset: ResolutionPreset,
+): { width: number; height: number } {
+  const w = Math.max(64, Math.round(negotiatedW))
+  const h = Math.max(64, Math.round(negotiatedH))
+  const target =
+    preset === '1080p' ? 1080 : preset === '860p' ? 860 : preset === '720p' ? 720 : null
+  if (target === null) return { width: w, height: h }
+  const shortEdge = Math.min(w, h)
+  if (shortEdge <= target) return { width: w, height: h }
+  const scale = target / shortEdge
+  const align4 = (v: number) => Math.max(64, Math.round(v / 4) * 4)
+  return w >= h
+    ? { width: align4(w * scale), height: align4(target) }
+    : { width: align4(target), height: align4(h * scale) }
+}
+
 export interface TuningConfig {
   bitrate_kbps: number
   max_bitrate_kbps: number
+  rate_control_strategy: RateControlStrategy
+  resolution_preset: ResolutionPreset
   pacing_fraction: number
   max_pacing_us: number
   fec_percentage: number
@@ -146,6 +172,7 @@ export interface ServerStatusResponse {
   encode_us: number
   bitrate_kbps: number
   fec_m: number
+  active_fec_pct: number
   config: TuningConfig
   history: TelemetryPoint[]
 }

@@ -7,7 +7,9 @@ pub mod pacer;
 pub mod pll;
 
 pub use clock::{ClockSample, ClockSyncEstimator, ClockSyncSnapshot};
-pub use link::{AdaptiveLinkConfig, AdaptiveLinkController, LinkRecommendation};
+pub use link::{
+    AdaptiveLinkConfig, AdaptiveLinkController, LinkRecommendation, RateControlStrategy,
+};
 pub use pacer::{FramePacer, FrameTick, PacingMode};
 pub use pll::{PllConfig, PllState, PllStatus, VirtualVsyncPll};
 
