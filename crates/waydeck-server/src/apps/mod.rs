@@ -278,10 +278,61 @@ fn box_art_cache_key(title: &str, category: &str, description: &str, cover_path:
     h
 }
 
+fn find_system_app_icon(id: &str) -> Option<PathBuf> {
+    let specific: &[&str] = match id {
+        "steam" => &[
+            "/usr/share/icons/hicolor/256x256/apps/steam.png",
+            "/usr/share/icons/hicolor/128x128/apps/steam.png",
+            "/usr/share/icons/Papirus/48x48/apps/steam.svg",
+            "/usr/share/pixmaps/steam.png",
+        ],
+        "lutris" => &[
+            "/usr/share/icons/hicolor/scalable/apps/net.lutris.Lutris.svg",
+            "/usr/share/icons/hicolor/128x128/apps/net.lutris.Lutris.png",
+            "/usr/share/icons/Papirus/48x48/apps/lutris.svg",
+            "/usr/share/pixmaps/lutris.png",
+        ],
+        "kde-desktop" => &[
+            "/usr/share/icons/breeze/places/64/start-here-kde-plasma.svg",
+            "/usr/share/icons/breeze/places/64/start-here-kde.svg",
+        ],
+        "heroic" => &[
+            "/usr/share/icons/hicolor/scalable/apps/com.heroicgameslauncher.hgl.svg",
+            "/usr/share/icons/hicolor/256x256/apps/heroic.png",
+            "/usr/share/icons/hicolor/128x128/apps/heroic.png",
+        ],
+        "retroarch" => &[
+            "/usr/share/icons/hicolor/scalable/apps/com.libretro.RetroArch.svg",
+            "/usr/share/icons/hicolor/256x256/apps/retroarch.png",
+        ],
+        _ => &[],
+    };
+    for p in specific {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let generic = [
+        format!("/usr/share/icons/hicolor/scalable/apps/{id}.svg"),
+        format!("/usr/share/icons/hicolor/256x256/apps/{id}.png"),
+        format!("/usr/share/icons/hicolor/128x128/apps/{id}.png"),
+        format!("/usr/share/icons/Papirus/48x48/apps/{id}.svg"),
+        format!("/usr/share/pixmaps/{id}.png"),
+    ];
+    for p in generic {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
 /// Generate (and cache on disk) a crisp 600x800 PNG box-art cover for Moonlight `/appasset`.
 /// If `cover_path` is provided and points to a valid PNG or SVG file, it is used directly
-/// (SVG rendered via `rsvg-convert`). Otherwise a clean card with `title`, `category`, and
-/// `description` is rendered.
+/// (SVG rendered via `rsvg-convert`). Otherwise a clean card with the real system app logo
+/// (when available), `title`, `category`, and `description` is rendered.
 pub fn render_app_box_art(
     id: &str,
     title: &str,
@@ -300,7 +351,8 @@ pub fn render_app_box_art(
         {
             let assets_dir = default_state_dir().join("assets");
             let _ = std::fs::create_dir_all(&assets_dir);
-            let hash = box_art_cache_key(title, category, description, Some(cp));
+            let svg_bytes = std::fs::read_to_string(cp).unwrap_or_default();
+            let hash = box_art_cache_key(title, category, &svg_bytes, Some(cp));
             let png_path = assets_dir.join(format!("{id}-cover-{hash:016x}.png"));
             if let Ok(bytes) = std::fs::read(&png_path)
                 && bytes.len() > 256
@@ -326,11 +378,13 @@ pub fn render_app_box_art(
         }
     }
 
-    // 2. Fallback: generate a card showing title, category, and app/plugin description.
+    // 2. Fallback: generate a card using the real system app icon (if installed), plus title,
+    // category, and description.
+    let icon_path = find_system_app_icon(id);
     let assets_dir = default_state_dir().join("assets");
     let _ = std::fs::create_dir_all(&assets_dir);
-    let hash = box_art_cache_key(title, category, description, None);
-    let png_path = assets_dir.join(format!("{id}-v2-{hash:016x}.png"));
+    let hash = box_art_cache_key(title, category, description, icon_path.as_deref());
+    let png_path = assets_dir.join(format!("{id}-v3-{hash:016x}.png"));
     if let Ok(bytes) = std::fs::read(&png_path)
         && bytes.len() > 256
     {
@@ -354,6 +408,25 @@ pub fn render_app_box_art(
         "heroic" => ("#f472b6", "#831843", "H"),
         "retroarch" => ("#fb7185", "#881337", "R"),
         _ => ("#38bdf8", "#1e3a5f", fallback_glyph.as_str()),
+    };
+
+    let emblem_svg = if let Some(ref ip) = icon_path {
+        let href = format!("file://{}", ip.display());
+        format!(
+            r##"<circle cx="300" cy="275" r="175" fill="url(#glow)"/>
+  <image href="{}" x="165" y="140" width="270" height="270" preserveAspectRatio="xMidYMid meet"/>"##,
+            xml_escape(&href)
+        )
+    } else if id == "test-pattern" {
+        r##"<circle cx="300" cy="275" r="175" fill="url(#glow)"/>
+  <rect x="172" y="172" width="256" height="206" rx="28" fill="#1e1b4b" fill-opacity="0.72" stroke="#a78bfa" stroke-width="5"/>
+  <path d="M 262 222 L 368 275 L 262 328 Z" fill="#e9d5ff"/>"##
+            .to_owned()
+    } else {
+        format!(
+            r##"<circle cx="300" cy="285" r="142" fill="url(#glow)" stroke="{accent}" stroke-opacity="0.45" stroke-width="3"/>
+  <text x="300" y="331" text-anchor="middle" font-family="Inter, sans-serif" font-size="132" font-weight="800" fill="#f8fafc">{glyph}</text>"##
+        )
     };
 
     let safe_title_lines = wrap_text_chars(title, 15, 2);
@@ -401,15 +474,14 @@ pub fn render_app_box_art(
       <stop offset="55%" stop-color="{accent_dark}"/>
       <stop offset="100%" stop-color="#0b1017"/>
     </linearGradient>
-    <linearGradient id="glow" x1="0" y1="0" x2="0" y2="1">
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
       <stop offset="0%" stop-color="{accent}" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="{accent}" stop-opacity="0.0"/>
-    </linearGradient>
+      <stop offset="100%" stop-color="{accent}" stop-opacity="0"/>
+    </radialGradient>
   </defs>
   <rect width="600" height="800" fill="url(#bg)"/>
   <rect x="0" y="0" width="600" height="10" fill="{accent}"/>
-  <circle cx="300" cy="285" r="142" fill="url(#glow)" stroke="{accent}" stroke-opacity="0.45" stroke-width="3"/>
-  <text x="300" y="331" text-anchor="middle" font-family="Inter, sans-serif" font-size="132" font-weight="800" fill="#f8fafc">{glyph}</text>
+  {emblem_svg}
   <rect x="52" y="492" width="156" height="38" rx="19" fill="{accent}" fill-opacity="0.22" stroke="{accent}" stroke-opacity="0.55" stroke-width="1.5"/>
   <text x="130" y="517" text-anchor="middle" font-family="Inter, sans-serif" font-size="19" font-weight="600" fill="{accent}">{safe_cat}</text>
   {title_svg}
@@ -417,7 +489,7 @@ pub fn render_app_box_art(
 </svg>"##
     );
 
-    let svg_path = assets_dir.join(format!("{id}-v2-{hash:016x}.svg"));
+    let svg_path = assets_dir.join(format!("{id}-v3-{hash:016x}.svg"));
     if std::fs::write(&svg_path, svg).is_err() {
         return None;
     }
