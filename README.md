@@ -10,6 +10,7 @@
   <img src="https://img.shields.io/badge/Moonlight-Compatible-5865F2" alt="Moonlight Compatible">
   <br>
   <a href="https://github.com/waydeck-dev/waydeck/stargazers"><img src="https://img.shields.io/github/stars/waydeck-dev/waydeck.svg" alt="GitHub stars"></a>
+  <img src="https://img.shields.io/badge/QQ%20Group-945039348-12B7F5?logo=tencentqq&logoColor=white" alt="QQ Group: 945039348">
 </div>
 
 ---
