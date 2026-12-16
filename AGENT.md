@@ -45,6 +45,6 @@ Guidance for AI coding agents and contributors working in the `waydeck` reposito
 ## Versioning & Release Workflow
 
 1. Bump `[workspace.package].version` in `Cargo.toml` and `"version"` in `webui/package.json` (and refresh `Cargo.lock`).
-2. Add release notes under `.github/release-notes/v<ver>.md` if desired.
+2. **Always write a dedicated changelog / release-notes document** under `.github/release-notes/v<ver>.md` (e.g. `.github/release-notes/v0.2.0.md`) for every `v0.x` (and future) release — `.github/workflows/release.yml` automatically uses `.github/release-notes/${TAG}.md` as the GitHub Release body. Follow the bilingual format (English first, then Chinese) used in `v0.1.0.md` and `v0.2.0.md`.
 3. Update `pkgver` in `waydeck-aur/waydeck/PKGBUILD`, regenerate `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`), commit and push `waydeck-aur`.
 4. Commit and push `waydeck` `main`, then create and push tag `v<ver>` to trigger `.github/workflows/release.yml` (`.tar.gz`, `.deb`, `.rpm`, `.pkg.tar.zst`).
