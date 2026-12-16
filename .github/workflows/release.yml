@@ -90,7 +90,7 @@ jobs:
           install -m755 target/release/waydeck-probe "$STAGE/"
           install -m644 packaging/systemd/waydeck.service "$STAGE/systemd/"
           install -m644 deploy/apps.example.toml deploy/99-waydeck-uinput.rules "$STAGE/deploy/"
-          install -m755 deploy/start-kde-desktop.sh deploy/start-steam-bigpicture.sh "$STAGE/deploy/"
+          install -m755 deploy/start-steam-bigpicture.sh "$STAGE/deploy/"
           install -m644 README.md README.zh.md "$STAGE/"
           tar -C dist -czf "dist/waydeck-${VERSION}-x86_64-linux.tar.gz" "waydeck-${VERSION}-x86_64-linux"
           rm -rf "$STAGE"
