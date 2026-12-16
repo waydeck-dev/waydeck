@@ -153,6 +153,12 @@ impl MoonlightVideoSender {
         st.first_frame_ts_us = None;
     }
 
+    /// Tune kernel UDP `SO_SNDBUF` for the active link regime so congested WAN uplinks
+    /// cannot build multi-second socket queue bufferbloat behind stale frames.
+    pub fn set_send_buffer_bytes(&self, bytes: i32) {
+        let _ = set_udp_sndbuf(&self.socket, bytes.clamp(64 * 1024, 4 * 1024 * 1024));
+    }
+
     pub fn clear_session(&self) {
         let mut st = self.state.lock().unwrap();
         st.peer = None;
@@ -177,10 +183,10 @@ impl MoonlightVideoSender {
     ) -> VideoStreamParams {
         let mut st = self.state.lock().unwrap();
         if let Some(frac) = pacing_fraction {
-            st.params.pacing_fraction = frac.clamp(0.0, 0.5);
+            st.params.pacing_fraction = frac.clamp(0.0, 0.85);
         }
         if let Some(max_us) = max_pacing_us {
-            st.params.max_pacing_us = max_us.min(8000);
+            st.params.max_pacing_us = max_us.min(16_000);
         }
         if let Some(pct) = fec_percentage {
             st.params.fec_percentage = pct.min(50);
@@ -389,7 +395,13 @@ impl MoonlightVideoSender {
         } else {
             16_667
         };
-        let pacing_window_us = if pkt_count >= 8 {
+        let pacing_window_us = if is_keyframe && pkt_count >= 12 {
+            // Smooth large keyframes across ~55% of a frame period so WAN/VPN TBF queues
+            // are not overwhelmed by a single keyframe micro-burst.
+            let idr_frac = params.pacing_fraction.max(0.55);
+            let idr_cap = 9_000u64.max(params.max_pacing_us);
+            ((frame_period_us as f64 * idr_frac) as u64).min(idr_cap)
+        } else if pkt_count >= 6 {
             ((frame_period_us as f64 * params.pacing_fraction) as u64).min(params.max_pacing_us)
         } else {
             0

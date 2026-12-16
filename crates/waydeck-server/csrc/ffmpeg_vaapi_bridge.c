@@ -47,6 +47,74 @@ static void va_set_av_err(char *buf, size_t len, const char *prefix, int errnum)
     va_set_err(buf, len, "%s: %s (%d)", prefix, avbuf, errnum);
 }
 
+static int va_open_codec(PlVaapiEncoder *enc, char *err_buf, size_t err_buf_len) {
+    const AVCodec *codec = avcodec_find_encoder_by_name(enc->codec_name);
+    if (!codec) {
+        va_set_err(err_buf, err_buf_len, "FFmpeg encoder '%s' not found", enc->codec_name);
+        return -1;
+    }
+
+    AVCodecContext *new_avctx = avcodec_alloc_context3(codec);
+    if (!new_avctx) {
+        va_set_err(err_buf, err_buf_len, "avcodec_alloc_context3(VAAPI) failed");
+        return -1;
+    }
+
+    const PlVaapiEncoderConfig *cfg = &enc->cfg;
+    new_avctx->width = (int)cfg->width;
+    new_avctx->height = (int)cfg->height;
+    new_avctx->pix_fmt = AV_PIX_FMT_VAAPI;
+    new_avctx->time_base = (AVRational){1, 1000000};
+    new_avctx->framerate = (AVRational){(int)cfg->fps_num, (int)cfg->fps_den};
+    new_avctx->max_b_frames = 0;
+    new_avctx->gop_size = 1000000;
+    new_avctx->keyint_min = 1000000;
+
+    int64_t bps = (int64_t)cfg->bitrate_kbps * 1000LL;
+    new_avctx->bit_rate = bps;
+    new_avctx->rc_max_rate = bps;
+    int64_t fps = cfg->fps_num / (cfg->fps_den ? cfg->fps_den : 1);
+    if (fps < 1) fps = 60;
+    int64_t vbv_frames = (cfg->bitrate_kbps <= 20000) ? 6 : 2;
+    new_avctx->rc_buffer_size = (int)((bps / fps) * vbv_frames);
+
+    if (cfg->pixel_format == PL_PIXFMT_NV12_BT601_FULL) {
+        new_avctx->color_range = AVCOL_RANGE_JPEG;
+        new_avctx->colorspace = AVCOL_SPC_BT470BG;
+        new_avctx->color_primaries = AVCOL_PRI_BT470BG;
+        new_avctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+    } else {
+        new_avctx->color_range = AVCOL_RANGE_MPEG;
+        new_avctx->colorspace = AVCOL_SPC_BT709;
+        new_avctx->color_primaries = AVCOL_PRI_BT709;
+        new_avctx->color_trc = AVCOL_TRC_BT709;
+    }
+
+    new_avctx->hw_frames_ctx = av_buffer_ref(enc->hw_frames_ctx);
+
+    AVDictionary *opts = NULL;
+    av_dict_set(&opts, "async_depth", "1", 0);
+    av_dict_set(&opts, "rc_mode", "CBR", 0);
+    av_dict_set(&opts, "idr_interval", "0", 0);
+    if (cfg->codec == PL_CODEC_HEVC) {
+        av_dict_set(&opts, "profile", enc->is_p010 ? "main10" : "main", 0);
+    }
+
+    int ret = avcodec_open2(new_avctx, codec, &opts);
+    av_dict_free(&opts);
+    if (ret < 0) {
+        va_set_av_err(err_buf, err_buf_len, "avcodec_open2(VAAPI) failed", ret);
+        avcodec_free_context(&new_avctx);
+        return -1;
+    }
+
+    if (enc->avctx) {
+        avcodec_free_context(&enc->avctx);
+    }
+    enc->avctx = new_avctx;
+    return 0;
+}
+
 PlVaapiEncoder *pl_vaapi_enc_create(
     const PlVaapiEncoderConfig *cfg,
     char *err_buf,
@@ -102,62 +170,7 @@ PlVaapiEncoder *pl_vaapi_enc_create(
     else if (cfg->codec == PL_CODEC_H264) cname = "h264_vaapi";
     snprintf(enc->codec_name, sizeof(enc->codec_name), "%s", cname);
 
-    const AVCodec *codec = avcodec_find_encoder_by_name(cname);
-    if (!codec) {
-        va_set_err(err_buf, err_buf_len, "FFmpeg encoder '%s' not found", cname);
-        pl_vaapi_enc_destroy(enc);
-        return NULL;
-    }
-
-    enc->avctx = avcodec_alloc_context3(codec);
-    if (!enc->avctx) {
-        va_set_err(err_buf, err_buf_len, "avcodec_alloc_context3(VAAPI) failed");
-        pl_vaapi_enc_destroy(enc);
-        return NULL;
-    }
-
-    enc->avctx->width = (int)cfg->width;
-    enc->avctx->height = (int)cfg->height;
-    enc->avctx->pix_fmt = AV_PIX_FMT_VAAPI;
-    enc->avctx->time_base = (AVRational){1, 1000000};
-    enc->avctx->framerate = (AVRational){(int)cfg->fps_num, (int)cfg->fps_den};
-    enc->avctx->max_b_frames = 0;
-    enc->avctx->gop_size = 1000000;
-    enc->avctx->keyint_min = 1000000;
-
-    int64_t bps = (int64_t)cfg->bitrate_kbps * 1000LL;
-    enc->avctx->bit_rate = bps;
-    enc->avctx->rc_max_rate = bps;
-    int64_t fps = cfg->fps_num / (cfg->fps_den ? cfg->fps_den : 1);
-    if (fps < 1) fps = 60;
-    enc->avctx->rc_buffer_size = (int)((bps / fps) * 2);
-
-    if (cfg->pixel_format == PL_PIXFMT_NV12_BT601_FULL) {
-        enc->avctx->color_range = AVCOL_RANGE_JPEG;
-        enc->avctx->colorspace = AVCOL_SPC_BT470BG;
-        enc->avctx->color_primaries = AVCOL_PRI_BT470BG;
-        enc->avctx->color_trc = AVCOL_TRC_IEC61966_2_1;
-    } else {
-        enc->avctx->color_range = AVCOL_RANGE_MPEG;
-        enc->avctx->colorspace = AVCOL_SPC_BT709;
-        enc->avctx->color_primaries = AVCOL_PRI_BT709;
-        enc->avctx->color_trc = AVCOL_TRC_BT709;
-    }
-
-    enc->avctx->hw_frames_ctx = av_buffer_ref(enc->hw_frames_ctx);
-
-    AVDictionary *opts = NULL;
-    av_dict_set(&opts, "async_depth", "1", 0);
-    av_dict_set(&opts, "rc_mode", "CBR", 0);
-    av_dict_set(&opts, "idr_interval", "0", 0);
-    if (cfg->codec == PL_CODEC_HEVC) {
-        av_dict_set(&opts, "profile", enc->is_p010 ? "main10" : "main", 0);
-    }
-
-    ret = avcodec_open2(enc->avctx, codec, &opts);
-    av_dict_free(&opts);
-    if (ret < 0) {
-        va_set_av_err(err_buf, err_buf_len, "avcodec_open2(VAAPI) failed", ret);
+    if (va_open_codec(enc, err_buf, err_buf_len) < 0) {
         pl_vaapi_enc_destroy(enc);
         return NULL;
     }
@@ -197,10 +210,14 @@ const char *pl_vaapi_enc_codec_name(const PlVaapiEncoder *enc) {
 
 int pl_vaapi_enc_set_bitrate(PlVaapiEncoder *enc, uint32_t bitrate_kbps) {
     if (!enc || !enc->avctx || bitrate_kbps < 500) return -1;
+    if (enc->cfg.bitrate_kbps == bitrate_kbps) return 0;
+    uint32_t prev = enc->cfg.bitrate_kbps;
     enc->cfg.bitrate_kbps = bitrate_kbps;
-    int64_t bps = (int64_t)bitrate_kbps * 1000LL;
-    enc->avctx->bit_rate = bps;
-    enc->avctx->rc_max_rate = bps;
+    char err[256] = {0};
+    if (va_open_codec(enc, err, sizeof(err)) < 0) {
+        enc->cfg.bitrate_kbps = prev;
+        return -1;
+    }
     return 0;
 }
 

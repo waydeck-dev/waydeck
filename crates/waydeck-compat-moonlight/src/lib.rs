@@ -402,6 +402,10 @@ impl MoonlightServer {
         )
     }
 
+    pub fn set_video_send_buffer_bytes(&self, bytes: i32) {
+        self.video.set_send_buffer_bytes(bytes);
+    }
+
     pub fn paired_clients(&self) -> Vec<crate::identity::PairedClientRecord> {
         self.identity.list_paired_clients()
     }

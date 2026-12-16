@@ -519,6 +519,14 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
     let mut need_idr = true;
     let mut ever_got_wayland_frame = false;
 
+    // WAN / low-bitrate adaptive control & IDR storm guard state
+    let mut last_idr_sent_us = 0u64;
+    let mut last_bitrate_apply_us = 0u64;
+    let mut last_applied_bitrate_kbps = cfg.bitrate_kbps;
+    let mut session_base_fec_pct: u8 = 20;
+    let mut last_applied_fec_pct: u8 = 20;
+    let mut last_clean_tick_us = now_us();
+
     let mut last_telemetry_us = now_us();
     let mut last_log_us = now_us();
     let mut window_frames = 0u32;
@@ -647,12 +655,40 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         pacing_mode,
                         PllConfig::default(),
                     );
+                    let session_cap_kbps = sess.bitrate_kbps.min(cfg.max_bitrate_kbps).max(1_500);
                     link_ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig {
-                        initial_bitrate_kbps: sess.bitrate_kbps,
-                        max_bitrate_kbps: cfg.max_bitrate_kbps,
+                        min_bitrate_kbps: 1_500,
+                        initial_bitrate_kbps: session_cap_kbps,
+                        max_bitrate_kbps: session_cap_kbps,
                         base_fec_m: cfg.base_fec_m,
                         ..Default::default()
                     });
+                    last_applied_bitrate_kbps = session_cap_kbps;
+                    last_bitrate_apply_us = now_us();
+                    last_idr_sent_us = 0;
+                    last_clean_tick_us = now_us();
+
+                    // For low-bitrate / WAN sessions (<= 15 Mbps), mildly smooth micro-burst
+                    // pacing and cap kernel SO_SNDBUF to ~192 KB to prevent multi-second
+                    // bufferbloat without inflating small-frame FEC overhead.
+                    if let Some(ref ml) = moonlight_arc {
+                        let cur_params = ml.current_video_params();
+                        session_base_fec_pct = cur_params.fec_percentage.max(15);
+                        last_applied_fec_pct = session_base_fec_pct;
+                        if session_cap_kbps <= 15_000 {
+                            let wan_pacing_frac = cfg.moonlight_pacing_fraction.max(0.35);
+                            let wan_max_pacing_us = cfg.moonlight_max_pacing_us.max(5_000);
+                            ml.update_video_tuning(
+                                Some(wan_pacing_frac),
+                                Some(wan_max_pacing_us),
+                                Some(session_base_fec_pct),
+                                None,
+                            );
+                            ml.set_video_send_buffer_bytes(192 * 1024);
+                        } else {
+                            ml.set_video_send_buffer_bytes(4 * 1024 * 1024);
+                        }
+                    }
 
                     // Ensure session audio pipeline is active (keep persistent PipeWire sink alive!).
                     if sess.audio_enabled && cfg.audio_mode != AudioSourceMode::Disabled {
@@ -740,26 +776,89 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                     missing_slices,
                     request_idr,
                 } => {
+                    let now = now_us();
                     if request_idr {
-                        need_idr = true;
+                        // IDR storm cooldown: on high-RTT / congested WAN links, clients may emit
+                        // rapid duplicate IDR requests while a keyframe is already in flight.
+                        let idr_cooldown_us = if last_applied_bitrate_kbps <= 15_000 {
+                            300_000
+                        } else {
+                            200_000
+                        };
+                        if last_idr_sent_us == 0
+                            || now.saturating_sub(last_idr_sent_us) >= idr_cooldown_us
+                        {
+                            need_idr = true;
+                        } else {
+                            debug!(
+                                nack_fid,
+                                since_last_idr_ms = now.saturating_sub(last_idr_sent_us) / 1000,
+                                "suppressed duplicate IDR request inside cooldown window"
+                            );
+                        }
                     }
-                    if missing_slices > 0 {
-                        let rec = link_ctrl.on_nack(missing_slices, now_us());
+                    if request_idr {
+                        let rec = link_ctrl.on_nack_with_severity(
+                            missing_slices.max(2),
+                            true,
+                            now,
+                        );
+                        let active_fec_pct = if let Some(ref ml) = moonlight_arc {
+                            let desired_fec_pct =
+                                link_ctrl.recommended_moonlight_fec_pct(session_base_fec_pct);
+                            if desired_fec_pct != last_applied_fec_pct {
+                                ml.update_video_tuning(
+                                    None,
+                                    None,
+                                    Some(desired_fec_pct),
+                                    None,
+                                );
+                                last_applied_fec_pct = desired_fec_pct;
+                            }
+                            desired_fec_pct
+                        } else {
+                            session_base_fec_pct
+                        };
+
+                        let target_video_kbps = link_ctrl
+                            .video_bitrate_with_fec_budget(session_base_fec_pct, active_fec_pct);
+                        let delta_pct = if last_applied_bitrate_kbps > 0 {
+                            (last_applied_bitrate_kbps.abs_diff(target_video_kbps) as f64)
+                                / (last_applied_bitrate_kbps as f64)
+                        } else {
+                            1.0
+                        };
+                        let since_apply_us = now.saturating_sub(last_bitrate_apply_us);
+                        // Only reconfigure hardware encoder bitrate on actual bitrate changes
+                        // driven by unrecoverable congestion (never on benign FEC-only reordering).
                         if rec.bitrate_changed
+                            && target_video_kbps != last_applied_bitrate_kbps
+                            && delta_pct >= 0.08
+                            && since_apply_us >= 800_000
                             && let Some(enc) = encoder.as_mut()
                         {
-                            let _ = enc.set_bitrate_kbps(rec.target_bitrate_kbps);
+                            if enc.set_bitrate_kbps(target_video_kbps).is_ok() {
+                                info!(
+                                    from_kbps = last_applied_bitrate_kbps,
+                                    to_kbps = target_video_kbps,
+                                    fec_pct = active_fec_pct,
+                                    "adaptive WAN backoff applied to encoder"
+                                );
+                                last_applied_bitrate_kbps = target_video_kbps;
+                                last_bitrate_apply_us = now;
+                                // Codec reopen starts cleanly on an IDR frame.
+                                need_idr = true;
+                            }
                         }
                         debug!(
                             nack_fid,
                             missing_slices,
                             request_idr,
                             fec_m = rec.fec_m,
-                            bitrate_kbps = rec.target_bitrate_kbps,
+                            fec_pct = active_fec_pct,
+                            bitrate_kbps = target_video_kbps,
                             "handled VideoNack"
                         );
-                    } else {
-                        debug!(nack_fid, request_idr, "handled on-demand IDR request");
                     }
                 }
                 TransportEvent::BitrateHint(hint) => {
@@ -987,6 +1086,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         if encoded.is_keyframe {
                             need_idr = false;
                             idr_count += 1;
+                            last_idr_sent_us = now_us();
                         }
                         frame_id = frame_id.wrapping_add(1);
                         total_frames_sent += 1;
@@ -1010,8 +1110,48 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             }
         }
 
-        // 4. Periodic 5-stage server telemetry (4Hz) & concise status log (0.5Hz).
+        // 4. Periodic 1Hz clean-link recovery tick (gradually relaxes FEC & recovers bitrate)
+        //    plus 4Hz server telemetry & concise status log (0.5Hz).
         let now = now_us();
+        if active_session.is_some() && now.saturating_sub(last_clean_tick_us) >= 1_000_000 {
+            last_clean_tick_us = now;
+            let _rec = link_ctrl.on_clean_tick(now);
+            let active_fec_pct = if let Some(ref ml) = moonlight_arc {
+                let desired_fec_pct =
+                    link_ctrl.recommended_moonlight_fec_pct(session_base_fec_pct);
+                if desired_fec_pct != last_applied_fec_pct {
+                    ml.update_video_tuning(None, None, Some(desired_fec_pct), None);
+                    last_applied_fec_pct = desired_fec_pct;
+                }
+                desired_fec_pct
+            } else {
+                session_base_fec_pct
+            };
+            let target_video_kbps =
+                link_ctrl.video_bitrate_with_fec_budget(session_base_fec_pct, active_fec_pct);
+            let delta_pct = if last_applied_bitrate_kbps > 0 {
+                (last_applied_bitrate_kbps.abs_diff(target_video_kbps) as f64)
+                    / (last_applied_bitrate_kbps as f64)
+            } else {
+                0.0
+            };
+            if target_video_kbps > last_applied_bitrate_kbps
+                && delta_pct >= 0.12
+                && now.saturating_sub(last_bitrate_apply_us) >= 2_500_000
+                && let Some(enc) = encoder.as_mut()
+                && enc.set_bitrate_kbps(target_video_kbps).is_ok()
+            {
+                info!(
+                    from_kbps = last_applied_bitrate_kbps,
+                    to_kbps = target_video_kbps,
+                    fec_pct = active_fec_pct,
+                    "adaptive WAN bitrate recovery applied"
+                );
+                last_applied_bitrate_kbps = target_video_kbps;
+                last_bitrate_apply_us = now;
+                need_idr = true;
+            }
+        }
         if now.saturating_sub(last_telemetry_us) >= 250_000 {
             let elapsed_s = (now - last_telemetry_us) as f64 / 1_000_000.0;
             let fps_x100 = ((window_frames as f64 / elapsed_s.max(0.001)) * 100.0)

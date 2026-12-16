@@ -45,6 +45,92 @@ static void vk_set_av_err(char *buf, size_t len, const char *prefix, int errnum)
     vk_set_err(buf, len, "%s: %s (%d)", prefix, avbuf, errnum);
 }
 
+static int vk_open_codec(PlAvVkContext *ctx, char *err_buf, size_t err_buf_len) {
+    const AVCodec *codec = avcodec_find_encoder_by_name(ctx->codec_name);
+    if (!codec) {
+        vk_set_err(err_buf, err_buf_len, "FFmpeg encoder '%s' not found", ctx->codec_name);
+        return -1;
+    }
+
+    AVCodecContext *new_avctx = avcodec_alloc_context3(codec);
+    if (!new_avctx) {
+        vk_set_err(err_buf, err_buf_len, "avcodec_alloc_context3 failed");
+        return -1;
+    }
+
+    const PlAvVkConfig *cfg = &ctx->cfg;
+    new_avctx->width = (int)cfg->width;
+    new_avctx->height = (int)cfg->height;
+    new_avctx->pix_fmt = AV_PIX_FMT_VULKAN;
+    new_avctx->time_base = (AVRational){1, 1000000};
+    new_avctx->framerate = (AVRational){(int)cfg->fps_num, (int)cfg->fps_den};
+    new_avctx->max_b_frames = 0;
+    /* Keep periodic IDRs disabled for minutes while keeping HEVC log2_max_pic_order_cnt_lsb_minus4 <= 12! */
+    new_avctx->gop_size = 16384;
+    new_avctx->keyint_min = 0;
+    new_avctx->flags |= AV_CODEC_FLAG_CLOSED_GOP;
+
+    int64_t bps = (int64_t)cfg->bitrate_kbps * 1000LL;
+    new_avctx->bit_rate = bps;
+    new_avctx->rc_max_rate = bps;
+    int64_t fps = cfg->fps_num / (cfg->fps_den ? cfg->fps_den : 1);
+    if (fps < 1) fps = 60;
+    /* Use a relaxed 6-frame VBV buffer at low WAN bitrates (<=20 Mbps) to preserve VMAF and
+     * bitrate accuracy, while keeping a tight 2-frame VBV buffer on high-bitrate LAN streams. */
+    int64_t vbv_frames = (cfg->bitrate_kbps <= 20000) ? 6 : 2;
+    new_avctx->rc_buffer_size = (int)((bps / fps) * vbv_frames);
+
+    switch (cfg->pixel_format) {
+        case PL_PIXFMT_NV12_BT601_FULL:
+            /* Phase 1 zero-fork macOS gpui::surface() contract (`420f`, BT.601 Full-Range) */
+            new_avctx->color_range = AVCOL_RANGE_JPEG;
+            new_avctx->colorspace = AVCOL_SPC_BT470BG;
+            new_avctx->color_primaries = AVCOL_PRI_BT470BG;
+            new_avctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+            break;
+        case PL_PIXFMT_NV12_BT709_LIMITED:
+        case PL_PIXFMT_P010_BT709:
+            new_avctx->color_range = AVCOL_RANGE_MPEG;
+            new_avctx->colorspace = AVCOL_SPC_BT709;
+            new_avctx->color_primaries = AVCOL_PRI_BT709;
+            new_avctx->color_trc = AVCOL_TRC_BT709;
+            break;
+        case PL_PIXFMT_P010_BT2020:
+            new_avctx->color_range = AVCOL_RANGE_MPEG;
+            new_avctx->colorspace = AVCOL_SPC_BT2020_NCL;
+            new_avctx->color_primaries = AVCOL_PRI_BT2020;
+            new_avctx->color_trc = AVCOL_TRC_SMPTE2084;
+            break;
+    }
+
+    new_avctx->hw_frames_ctx = av_buffer_ref(ctx->hw_frames_ctx);
+
+    AVDictionary *opts = NULL;
+    av_dict_set(&opts, "async_depth", "1", 0);
+    av_dict_set(&opts, "tune", "ull", 0);
+    av_dict_set(&opts, "usage", "stream", 0);
+    av_dict_set(&opts, "content", "rendered", 0);
+    av_dict_set(&opts, "rc_mode", "cbr", 0);
+    av_dict_set(&opts, "idr_interval", "0", 0);
+    if (cfg->codec == PL_CODEC_HEVC) {
+        av_dict_set(&opts, "profile", ctx->is_p010 ? "main10" : "main", 0);
+    }
+
+    int ret = avcodec_open2(new_avctx, codec, &opts);
+    av_dict_free(&opts);
+    if (ret < 0) {
+        vk_set_av_err(err_buf, err_buf_len, "avcodec_open2(vulkan) failed", ret);
+        avcodec_free_context(&new_avctx);
+        return -1;
+    }
+
+    if (ctx->avctx) {
+        avcodec_free_context(&ctx->avctx);
+    }
+    ctx->avctx = new_avctx;
+    return 0;
+}
+
 PlAvVkContext *pl_avvk_create(const PlAvVkConfig *cfg, char *err_buf, size_t err_buf_len) {
     if (!cfg || cfg->width < 64 || cfg->height < 64) {
         vk_set_err(err_buf, err_buf_len, "invalid encoder dimensions");
@@ -95,78 +181,7 @@ PlAvVkContext *pl_avvk_create(const PlAvVkConfig *cfg, char *err_buf, size_t err
     else if (cfg->codec == PL_CODEC_H264) cname = "h264_vulkan";
     snprintf(ctx->codec_name, sizeof(ctx->codec_name), "%s", cname);
 
-    const AVCodec *codec = avcodec_find_encoder_by_name(cname);
-    if (!codec) {
-        vk_set_err(err_buf, err_buf_len, "FFmpeg encoder '%s' not found", cname);
-        pl_avvk_destroy(ctx);
-        return NULL;
-    }
-
-    ctx->avctx = avcodec_alloc_context3(codec);
-    if (!ctx->avctx) {
-        vk_set_err(err_buf, err_buf_len, "avcodec_alloc_context3 failed");
-        pl_avvk_destroy(ctx);
-        return NULL;
-    }
-
-    ctx->avctx->width = (int)cfg->width;
-    ctx->avctx->height = (int)cfg->height;
-    ctx->avctx->pix_fmt = AV_PIX_FMT_VULKAN;
-    ctx->avctx->time_base = (AVRational){1, 1000000};
-    ctx->avctx->framerate = (AVRational){(int)cfg->fps_num, (int)cfg->fps_den};
-    ctx->avctx->max_b_frames = 0;
-    /* Keep periodic IDRs disabled for minutes while keeping HEVC log2_max_pic_order_cnt_lsb_minus4 <= 12! */
-    ctx->avctx->gop_size = 16384;
-    ctx->avctx->keyint_min = 0;
-    ctx->avctx->flags |= AV_CODEC_FLAG_CLOSED_GOP;
-
-    int64_t bps = (int64_t)cfg->bitrate_kbps * 1000LL;
-    ctx->avctx->bit_rate = bps;
-    ctx->avctx->rc_max_rate = bps;
-    int64_t fps = cfg->fps_num / (cfg->fps_den ? cfg->fps_den : 1);
-    if (fps < 1) fps = 60;
-    ctx->avctx->rc_buffer_size = (int)((bps / fps) * 2);
-
-    switch (cfg->pixel_format) {
-        case PL_PIXFMT_NV12_BT601_FULL:
-            /* Phase 1 zero-fork macOS gpui::surface() contract (`420f`, BT.601 Full-Range) */
-            ctx->avctx->color_range = AVCOL_RANGE_JPEG;
-            ctx->avctx->colorspace = AVCOL_SPC_BT470BG;
-            ctx->avctx->color_primaries = AVCOL_PRI_BT470BG;
-            ctx->avctx->color_trc = AVCOL_TRC_IEC61966_2_1;
-            break;
-        case PL_PIXFMT_NV12_BT709_LIMITED:
-        case PL_PIXFMT_P010_BT709:
-            ctx->avctx->color_range = AVCOL_RANGE_MPEG;
-            ctx->avctx->colorspace = AVCOL_SPC_BT709;
-            ctx->avctx->color_primaries = AVCOL_PRI_BT709;
-            ctx->avctx->color_trc = AVCOL_TRC_BT709;
-            break;
-        case PL_PIXFMT_P010_BT2020:
-            ctx->avctx->color_range = AVCOL_RANGE_MPEG;
-            ctx->avctx->colorspace = AVCOL_SPC_BT2020_NCL;
-            ctx->avctx->color_primaries = AVCOL_PRI_BT2020;
-            ctx->avctx->color_trc = AVCOL_TRC_SMPTE2084;
-            break;
-    }
-
-    ctx->avctx->hw_frames_ctx = av_buffer_ref(ctx->hw_frames_ctx);
-
-    AVDictionary *opts = NULL;
-    av_dict_set(&opts, "async_depth", "1", 0);
-    av_dict_set(&opts, "tune", "ull", 0);
-    av_dict_set(&opts, "usage", "stream", 0);
-    av_dict_set(&opts, "content", "rendered", 0);
-    av_dict_set(&opts, "rc_mode", "cbr", 0);
-    av_dict_set(&opts, "idr_interval", "0", 0);
-    if (cfg->codec == PL_CODEC_HEVC) {
-        av_dict_set(&opts, "profile", ctx->is_p010 ? "main10" : "main", 0);
-    }
-
-    ret = avcodec_open2(ctx->avctx, codec, &opts);
-    av_dict_free(&opts);
-    if (ret < 0) {
-        vk_set_av_err(err_buf, err_buf_len, "avcodec_open2(vulkan) failed", ret);
+    if (vk_open_codec(ctx, err_buf, err_buf_len) < 0) {
         pl_avvk_destroy(ctx);
         return NULL;
     }
@@ -312,13 +327,17 @@ int pl_avvk_encode_frame(
 
 int pl_avvk_set_bitrate(PlAvVkContext *ctx, uint32_t bitrate_kbps) {
     if (!ctx || !ctx->avctx || bitrate_kbps < 500) return -1;
+    if (ctx->cfg.bitrate_kbps == bitrate_kbps) return 0;
+    uint32_t prev = ctx->cfg.bitrate_kbps;
     ctx->cfg.bitrate_kbps = bitrate_kbps;
-    int64_t bps = (int64_t)bitrate_kbps * 1000LL;
-    ctx->avctx->bit_rate = bps;
-    ctx->avctx->rc_max_rate = bps;
-    int64_t fps = ctx->cfg.fps_num / (ctx->cfg.fps_den ? ctx->cfg.fps_den : 1);
-    if (fps < 1) fps = 60;
-    ctx->avctx->rc_buffer_size = (int)((bps / fps) * 2);
+    char err[256] = {0};
+    /* FFmpeg's Vulkan Video encoder caches RC parameters at avcodec_open2(); atomically reopen
+     * the codec context while reusing hw_dev_ctx and hw_frames_ctx so the new bitrate takes
+     * immediate effect in hardware. */
+    if (vk_open_codec(ctx, err, sizeof(err)) < 0) {
+        ctx->cfg.bitrate_kbps = prev;
+        return -1;
+    }
     return 0;
 }
 
