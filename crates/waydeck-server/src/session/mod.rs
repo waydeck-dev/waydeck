@@ -119,13 +119,24 @@ fn host_name() -> String {
     }
 }
 
-fn stable_moonlight_app_id(id: &str) -> u32 {
-    // Deterministic 31-bit positive FNV-1a hash (matches Sunshine convention) so adding,
-    // removing, or reordering apps NEVER shifts existing IDs or scrambles Moonlight's cover cache.
+fn stable_moonlight_app_id(id: &str, box_art_png: Option<&[u8]>) -> u32 {
+    // Deterministic 31-bit positive FNV-1a hash over app ID AND rendered cover PNG bytes.
+    // Adding/removing/reordering other apps never shifts IDs, while changing an app's title,
+    // description, or cover art automatically rotates its ID so Moonlight clients (desktop,
+    // iOS, macOS, Android) immediately invalidate their permanent box-art cache and pull the
+    // new `/appasset`.
     let mut h: u32 = 2166136261;
     for b in id.bytes() {
         h ^= b as u32;
         h = h.wrapping_mul(16777619);
+    }
+    if let Some(png) = box_art_png {
+        h ^= 0xff;
+        h = h.wrapping_mul(16777619);
+        for &b in png {
+            h ^= b as u32;
+            h = h.wrapping_mul(16777619);
+        }
     }
     let masked = h & 0x7fff_ffff;
     if masked == 0 { 1 } else { masked }
@@ -1090,17 +1101,18 @@ fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<Moonl
     let mut ml_apps = Vec::new();
     // Always include the zero-copy GPU diagnostic test pattern first so users can
     // immediately verify smoothness/latency without waiting for a game launcher.
+    let test_art = render_app_box_art(
+        "test-pattern",
+        "Waydeck Test",
+        "Diagnostic",
+        "Frame pacing & encode latency test",
+        None,
+    );
     ml_apps.push(MoonlightAppEntry {
-        numeric_id: stable_moonlight_app_id("test-pattern"),
+        numeric_id: stable_moonlight_app_id("test-pattern", test_art.as_deref()),
         id: "test-pattern".into(),
         title: "Waydeck Test".into(),
-        box_art_png: render_app_box_art(
-            "test-pattern",
-            "Waydeck Test",
-            "Diagnostic",
-            "Frame pacing & encode latency test",
-            None,
-        ),
+        box_art_png: test_art,
     });
     if mode == ServerMode::Compositor {
         let mut published_ids = std::collections::HashSet::new();
@@ -1111,17 +1123,18 @@ fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<Moonl
                 continue;
             }
             let cover = entry.cover.as_deref().map(std::path::Path::new);
+            let art = render_app_box_art(
+                &entry.id,
+                &entry.title,
+                &entry.category,
+                &entry.description,
+                cover,
+            );
             ml_apps.push(MoonlightAppEntry {
-                numeric_id: stable_moonlight_app_id(&entry.id),
+                numeric_id: stable_moonlight_app_id(&entry.id, art.as_deref()),
                 id: entry.id.clone(),
                 title: entry.title.clone(),
-                box_art_png: render_app_box_art(
-                    &entry.id,
-                    &entry.title,
-                    &entry.category,
-                    &entry.description,
-                    cover,
-                ),
+                box_art_png: art,
             });
         }
 
@@ -1129,17 +1142,18 @@ fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<Moonl
             if !plugin.available || !published_ids.insert(plugin.manifest.id.clone()) {
                 continue;
             }
+            let art = render_app_box_art(
+                &plugin.manifest.id,
+                &plugin.manifest.name,
+                &plugin.manifest.category,
+                &plugin.manifest.description,
+                plugin.cover_path.as_deref(),
+            );
             ml_apps.push(MoonlightAppEntry {
-                numeric_id: stable_moonlight_app_id(&plugin.manifest.id),
+                numeric_id: stable_moonlight_app_id(&plugin.manifest.id, art.as_deref()),
                 id: plugin.manifest.id.clone(),
                 title: plugin.manifest.name.clone(),
-                box_art_png: render_app_box_art(
-                    &plugin.manifest.id,
-                    &plugin.manifest.name,
-                    &plugin.manifest.category,
-                    &plugin.manifest.description,
-                    plugin.cover_path.as_deref(),
-                ),
+                box_art_png: art,
             });
         }
     }
