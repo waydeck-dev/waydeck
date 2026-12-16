@@ -52,8 +52,69 @@ export interface AppEntryInfo {
   title: string
   category: string
   command: string
+  args: string[]
+  isolated_dbus: boolean
   available: boolean
   running: boolean
+}
+
+export interface UpsertAppPayload {
+  id: string
+  title: string
+  category: string
+  command: string
+  args: string[]
+  isolated_dbus: boolean
+}
+
+export interface PluginEntryInfo {
+  id: string
+  name: string
+  version: string
+  kind: 'desktop' | 'session' | 'tool' | string
+  category: string
+  description: string
+  entrypoint: string
+  dir: string
+  requires: string[]
+  missing_requires: string[]
+  entrypoint_executable: boolean
+  available: boolean
+  running: boolean
+  user_installed: boolean
+  source_url: string | null
+  is_official: boolean
+  author: string | null
+  homepage: string | null
+}
+
+export interface RegistryPluginInfo {
+  id: string
+  name: string
+  version: string
+  kind: 'desktop' | 'session' | 'tool' | string
+  category: string
+  description: string
+  requires: string[]
+  install_url: string
+  author: string | null
+  homepage: string | null
+  installed: boolean
+  installed_version: string | null
+  update_available: boolean
+}
+
+export interface PluginRegistryResponse {
+  ok: boolean
+  registry_url: string
+  updated_at: string | null
+  plugins: RegistryPluginInfo[]
+}
+
+export interface PluginsResponse {
+  active_plugin_id: string | null
+  search_paths: string[]
+  plugins: PluginEntryInfo[]
 }
 
 export interface PairedClientInfo {
@@ -121,7 +182,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(patch),
     }),
-  getApps: () => requestJson<{ active_app_id: string | null; apps: AppEntryInfo[] }>('/api/apps'),
+  getApps: () =>
+    requestJson<{ active_app_id: string | null; config_path?: string; apps: AppEntryInfo[] }>('/api/apps'),
+  saveApp: (payload: UpsertAppPayload) =>
+    requestJson<{ ok: boolean; message: string }>('/api/apps', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteApp: (appId: string) =>
+    requestJson<{ ok: boolean; message: string }>(`/api/apps/${encodeURIComponent(appId)}`, {
+      method: 'DELETE',
+    }),
   launchApp: (appId: string) =>
     requestJson<{ ok: boolean; message: string }>('/api/apps/launch', {
       method: 'POST',
@@ -130,6 +201,30 @@ export const api = {
   stopApp: () =>
     requestJson<{ ok: boolean; message: string }>('/api/apps/stop', {
       method: 'POST',
+    }),
+  getPlugins: () => requestJson<PluginsResponse>('/api/plugins'),
+  launchPlugin: (pluginId: string) =>
+    requestJson<{ ok: boolean; message: string }>('/api/plugins/launch', {
+      method: 'POST',
+      body: JSON.stringify({ plugin_id: pluginId }),
+    }),
+  stopPlugin: () =>
+    requestJson<{ ok: boolean; message: string }>('/api/plugins/stop', {
+      method: 'POST',
+    }),
+  reloadPlugins: () =>
+    requestJson<{ ok: boolean; count: number; message: string }>('/api/plugins/reload', {
+      method: 'POST',
+    }),
+  getPluginRegistry: () => requestJson<PluginRegistryResponse>('/api/plugins/registry'),
+  installPlugin: (payload: { url: string; id?: string; official?: boolean }) =>
+    requestJson<{ ok: boolean; id: string; version: string; message: string }>('/api/plugins/install', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  uninstallPlugin: (pluginId: string) =>
+    requestJson<{ ok: boolean; message: string }>(`/api/plugins/${encodeURIComponent(pluginId)}`, {
+      method: 'DELETE',
     }),
   forceIdr: () =>
     requestJson<{ ok: boolean; message: string }>('/api/control/idr', {

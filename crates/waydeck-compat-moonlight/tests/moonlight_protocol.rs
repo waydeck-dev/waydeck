@@ -216,6 +216,25 @@ fn full_moonlight_pairing_rtsp_video_and_audio_e2e() {
     let applist = https_get(ports.https, "/applist", &client_cert, &client_key);
     assert!(applist.contains("<AppTitle>Waydeck Test Pattern</AppTitle>"));
 
+    // Hot-reload /applist without restarting MoonlightServer
+    server.update_apps(vec![
+        waydeck_compat_moonlight::MoonlightAppEntry {
+            numeric_id: 1,
+            id: "test-pattern".into(),
+            title: "Waydeck Test Pattern".into(),
+            box_art_png: None,
+        },
+        waydeck_compat_moonlight::MoonlightAppEntry {
+            numeric_id: 42,
+            id: "kde-desktop".into(),
+            title: "KDE Plasma Desktop".into(),
+            box_art_png: None,
+        },
+    ]);
+    let applist_hot = https_get(ports.https, "/applist", &client_cert, &client_key);
+    assert!(applist_hot.contains("<AppTitle>KDE Plasma Desktop</AppTitle>"));
+    assert!(applist_hot.contains("<ID>42</ID>"));
+
     let rikey = [0xAAu8; 16];
     let rikeyid = 0x1234_5678u32;
     let launch = https_get(

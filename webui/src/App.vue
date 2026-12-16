@@ -1,18 +1,36 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
-import { api, type AppEntryInfo, type PairedClientInfo, type ServerStatusResponse, type TuningConfig } from './api'
+import {
+  api,
+  type AppEntryInfo,
+  type PairedClientInfo,
+  type PluginEntryInfo,
+  type RegistryPluginInfo,
+  type ServerStatusResponse,
+  type TuningConfig,
+  type UpsertAppPayload,
+} from './api'
 import OverviewTab from './components/OverviewTab.vue'
 import PairingTab from './components/PairingTab.vue'
 import TuningTab from './components/TuningTab.vue'
 import AppsTab from './components/AppsTab.vue'
+import PluginsTab from './components/PluginsTab.vue'
 
-type TabId = 'overview' | 'pairing' | 'tuning' | 'apps'
+type TabId = 'overview' | 'pairing' | 'tuning' | 'apps' | 'plugins'
 
 const activeTab = ref<TabId>('overview')
 const status = ref<ServerStatusResponse | null>(null)
 const clients = ref<PairedClientInfo[]>([])
 const apps = ref<AppEntryInfo[]>([])
+const appsConfigPath = ref('')
 const activeAppId = ref<string | null>(null)
+const plugins = ref<PluginEntryInfo[]>([])
+const pluginSearchPaths = ref<string[]>([])
+const activePluginId = ref<string | null>(null)
+const registryPlugins = ref<RegistryPluginInfo[]>([])
+const registryUrl = ref('')
+const registryLoading = ref(false)
+const registryError = ref<string | null>(null)
 const busy = ref(false)
 const offlineErr = ref<string | null>(null)
 const toast = ref<{ msg: string; kind: 'ok' | 'err' } | null>(null)
@@ -50,9 +68,35 @@ const refreshApps = async () => {
   try {
     const res = await api.getApps()
     apps.value = res.apps
+    appsConfigPath.value = res.config_path ?? ''
     activeAppId.value = res.active_app_id
   } catch {
     // ignore transient poll error
+  }
+}
+
+const refreshPlugins = async () => {
+  try {
+    const res = await api.getPlugins()
+    plugins.value = res.plugins
+    pluginSearchPaths.value = res.search_paths
+    activePluginId.value = res.active_plugin_id
+  } catch {
+    // ignore transient poll error
+  }
+}
+
+const refreshRegistry = async () => {
+  registryLoading.value = true
+  registryError.value = null
+  try {
+    const res = await api.getPluginRegistry()
+    registryPlugins.value = res.plugins
+    registryUrl.value = res.registry_url
+  } catch (e) {
+    registryError.value = e instanceof Error ? e.message : '拉取官方索引失败'
+  } finally {
+    registryLoading.value = false
   }
 }
 
@@ -61,7 +105,7 @@ const runAction = async (fn: () => Promise<string>) => {
   try {
     const msg = await fn()
     showToast(msg, 'ok')
-    await Promise.all([refreshStatus(), refreshClients(), refreshApps()])
+    await Promise.all([refreshStatus(), refreshClients(), refreshApps(), refreshPlugins()])
   } catch (e) {
     showToast(e instanceof Error ? e.message : '操作失败', 'err')
   } finally {
@@ -99,6 +143,50 @@ const onStopApp = () =>
     return r.message || '已停止当前应用'
   })
 
+const onSaveApp = (payload: UpsertAppPayload) =>
+  runAction(async () => {
+    const r = await api.saveApp(payload)
+    return r.message || `已保存应用 ${payload.id}`
+  })
+
+const onDeleteApp = (appId: string) =>
+  runAction(async () => {
+    const r = await api.deleteApp(appId)
+    return r.message || `已删除应用 ${appId}`
+  })
+
+const onLaunchPlugin = (pluginId: string) =>
+  runAction(async () => {
+    const r = await api.launchPlugin(pluginId)
+    return r.message || `已启动插件 ${pluginId}`
+  })
+
+const onStopPlugin = () =>
+  runAction(async () => {
+    const r = await api.stopPlugin()
+    return r.message || '已停止当前插件'
+  })
+
+const onReloadPlugins = () =>
+  runAction(async () => {
+    const r = await api.reloadPlugins()
+    return r.message || `已扫描到 ${r.count} 个插件`
+  })
+
+const onInstallPlugin = (payload: { url: string; id?: string; official?: boolean }) =>
+  runAction(async () => {
+    const r = await api.installPlugin(payload)
+    await refreshRegistry()
+    return r.message || `已安装插件 ${r.id}`
+  })
+
+const onUninstallPlugin = (pluginId: string) =>
+  runAction(async () => {
+    const r = await api.uninstallPlugin(pluginId)
+    await refreshRegistry()
+    return r.message || `已卸载插件 ${pluginId}`
+  })
+
 const onForceIdr = () =>
   runAction(async () => {
     const r = await api.forceIdr()
@@ -125,11 +213,12 @@ const onCopyHost = async () => {
 }
 
 onMounted(async () => {
-  await Promise.all([refreshStatus(), refreshClients(), refreshApps()])
+  await Promise.all([refreshStatus(), refreshClients(), refreshApps(), refreshPlugins()])
   pollTimer = window.setInterval(() => {
     refreshStatus()
     if (activeTab.value === 'pairing') refreshClients()
     if (activeTab.value === 'apps') refreshApps()
+    if (activeTab.value === 'plugins') refreshPlugins()
   }, 1000)
 })
 
@@ -163,6 +252,12 @@ onUnmounted(() => {
         </button>
         <button class="nav-btn" :class="{ active: activeTab === 'apps' }" @click="activeTab = 'apps'; refreshApps()">
           <span>应用管理</span>
+        </button>
+        <button class="nav-btn" :class="{ active: activeTab === 'plugins' }" @click="activeTab = 'plugins'; refreshPlugins(); refreshRegistry()">
+          <span>插件管理</span>
+          <span v-if="plugins.length > 0" class="nav-badge" style="background: var(--bg-elevated); color: var(--text-secondary)">
+            {{ plugins.length }}
+          </span>
         </button>
       </nav>
 
@@ -239,14 +334,35 @@ onUnmounted(() => {
             @save="onSaveTuning"
           />
           <AppsTab
-            v-else
+            v-else-if="activeTab === 'apps'"
             :apps="apps"
+            :config-path="appsConfigPath"
             :active-app-id="activeAppId"
             :mode="status.mode"
             :busy="busy"
             @launch="onLaunchApp"
             @stop="onStopApp"
             @refresh="refreshApps"
+            @save="onSaveApp"
+            @delete="onDeleteApp"
+          />
+          <PluginsTab
+            v-else
+            :plugins="plugins"
+            :registry-plugins="registryPlugins"
+            :registry-url="registryUrl"
+            :registry-loading="registryLoading"
+            :registry-error="registryError"
+            :search-paths="pluginSearchPaths"
+            :active-plugin-id="activePluginId"
+            :mode="status.mode"
+            :busy="busy"
+            @launch="onLaunchPlugin"
+            @stop="onStopPlugin"
+            @reload="onReloadPlugins"
+            @refresh-registry="refreshRegistry"
+            @install="onInstallPlugin"
+            @uninstall="onUninstallPlugin"
           />
         </template>
         <div v-else class="panel empty-state">

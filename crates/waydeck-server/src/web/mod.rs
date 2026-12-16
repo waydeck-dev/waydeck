@@ -12,7 +12,10 @@ use waydeck_compat_moonlight::MoonlightServer;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use crate::apps::AppCatalog;
+use crate::apps::{AppCatalog, AppEntry};
+use crate::plugins::{
+    fetch_plugin_registry, install_plugin_from_url, uninstall_plugin, PluginCatalog,
+};
 use crate::transport::SessionConfig;
 
 /// Single-file Vue 3 + TypeScript + Vite bundle embedded directly in `waydeck-server`.
@@ -110,8 +113,32 @@ pub struct AppEntryInfo {
     pub title: String,
     pub category: String,
     pub command: String,
+    pub args: Vec<String>,
+    pub isolated_dbus: bool,
     pub available: bool,
     pub running: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginEntryInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub kind: String,
+    pub category: String,
+    pub description: String,
+    pub entrypoint: String,
+    pub dir: String,
+    pub requires: Vec<String>,
+    pub missing_requires: Vec<String>,
+    pub entrypoint_executable: bool,
+    pub available: bool,
+    pub running: bool,
+    pub user_installed: bool,
+    pub source_url: Option<String>,
+    pub is_official: bool,
+    pub author: Option<String>,
+    pub homepage: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,6 +179,8 @@ pub enum WebCommand {
     StopSession,
     LaunchApp { app_id: String },
     StopApp,
+    SyncApps(AppCatalog),
+    SyncPlugins(PluginCatalog),
     UpdateConfig(TuningConfigPatch),
 }
 
@@ -201,7 +230,8 @@ impl WebSnapshot {
 
 struct WebSharedContext {
     snapshot: Arc<Mutex<WebSnapshot>>,
-    catalog: AppCatalog,
+    catalog: Arc<Mutex<AppCatalog>>,
+    plugins: Arc<Mutex<PluginCatalog>>,
     moonlight: Option<Arc<MoonlightServer>>,
     cmd_tx: Sender<WebCommand>,
 }
@@ -220,6 +250,7 @@ impl WebUiServer {
         bind_addr: SocketAddr,
         initial_snapshot: WebSnapshot,
         catalog: AppCatalog,
+        plugins: PluginCatalog,
         moonlight: Option<Arc<MoonlightServer>>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(bind_addr)
@@ -235,7 +266,8 @@ impl WebUiServer {
 
         let ctx = Arc::new(WebSharedContext {
             snapshot: Arc::clone(&snapshot),
-            catalog,
+            catalog: Arc::new(Mutex::new(catalog)),
+            plugins: Arc::new(Mutex::new(plugins)),
             moonlight,
             cmd_tx,
         });
@@ -558,9 +590,9 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
 
         ("GET", "/api/apps") => {
             let active = ctx.snapshot.lock().unwrap().active_app_id.clone();
-            let proto_list = ctx.catalog.to_proto_list(active.as_deref());
-            let apps: Vec<AppEntryInfo> = ctx
-                .catalog
+            let catalog = ctx.catalog.lock().unwrap();
+            let proto_list = catalog.to_proto_list(active.as_deref());
+            let apps: Vec<AppEntryInfo> = catalog
                 .entries()
                 .iter()
                 .zip(proto_list.apps.into_iter())
@@ -569,18 +601,346 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                     title: info.title,
                     category: info.category,
                     command: entry.command.clone(),
+                    args: entry.args.clone(),
+                    isolated_dbus: entry.isolated_dbus,
                     available: info.available,
                     running: info.running,
                 })
                 .collect();
+            let active_app_id = active
+                .as_deref()
+                .filter(|id| catalog.find(id).is_some())
+                .map(str::to_owned);
             (
                 "200 OK",
                 serde_json::json!({
-                    "active_app_id": active,
+                    "active_app_id": active_app_id,
+                    "config_path": catalog.config_path().display().to_string(),
                     "apps": apps
                 })
                 .to_string(),
             )
+        }
+
+        ("POST", "/api/apps") => {
+            #[derive(Deserialize)]
+            struct UpsertAppReq {
+                id: String,
+                title: String,
+                #[serde(default = "default_app_category")]
+                category: String,
+                command: String,
+                #[serde(default)]
+                args: Vec<String>,
+                #[serde(default = "default_app_isolated_dbus")]
+                isolated_dbus: bool,
+            }
+            fn default_app_category() -> String {
+                "Launcher".into()
+            }
+            fn default_app_isolated_dbus() -> bool {
+                true
+            }
+            let Ok(parsed) = serde_json::from_slice::<UpsertAppReq>(&req.body) else {
+                return ("400 Bad Request", json_err("无效的应用 JSON 格式"));
+            };
+            let id = parsed.id.trim().to_owned();
+            let title = parsed.title.trim().to_owned();
+            let command = parsed.command.trim().to_owned();
+            let category = if parsed.category.trim().is_empty() {
+                "Launcher".to_owned()
+            } else {
+                parsed.category.trim().to_owned()
+            };
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return (
+                    "400 Bad Request",
+                    json_err("应用 ID 仅支持字母、数字、- 和 _，且不能为空"),
+                );
+            }
+            if title.is_empty() || command.is_empty() {
+                return ("400 Bad Request", json_err("应用名称和启动命令不能为空"));
+            }
+            let args: Vec<String> = parsed
+                .args
+                .into_iter()
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+                .collect();
+
+            let mut catalog = ctx.catalog.lock().unwrap();
+            let existing = catalog.find(&id).cloned();
+            let entry = AppEntry {
+                id: id.clone(),
+                title,
+                category,
+                command,
+                args,
+                env: existing.as_ref().map(|e| e.env.clone()).unwrap_or_default(),
+                working_dir: existing.and_then(|e| e.working_dir),
+                isolated_dbus: parsed.isolated_dbus,
+            };
+            catalog.upsert(entry);
+            if let Err(e) = catalog.save() {
+                return ("500 Internal Server Error", json_err(&e.to_string()));
+            }
+            let updated = catalog.clone();
+            drop(catalog);
+            let _ = ctx.cmd_tx.send(WebCommand::SyncApps(updated));
+            (
+                "200 OK",
+                serde_json::json!({
+                    "ok": true,
+                    "message": format!("已保存应用 {id}（已热更新 Moonlight 列表）")
+                })
+                .to_string(),
+            )
+        }
+
+        ("DELETE", p) if p.starts_with("/api/apps/") => {
+            let app_id = url_decode(&p["/api/apps/".len()..]);
+            let mut catalog = ctx.catalog.lock().unwrap();
+            if !catalog.remove(&app_id) {
+                return ("404 Not Found", json_err("未找到指定应用 ID"));
+            }
+            if let Err(e) = catalog.save() {
+                return ("500 Internal Server Error", json_err(&e.to_string()));
+            }
+            let updated = catalog.clone();
+            drop(catalog);
+            let _ = ctx.cmd_tx.send(WebCommand::SyncApps(updated));
+            (
+                "200 OK",
+                serde_json::json!({
+                    "ok": true,
+                    "message": format!("已删除应用 {app_id}（已热更新 Moonlight 列表）")
+                })
+                .to_string(),
+            )
+        }
+
+        ("GET", "/api/plugins") => {
+            let active = ctx.snapshot.lock().unwrap().active_app_id.clone();
+            let plugins_cat = ctx.plugins.lock().unwrap();
+            let plugins: Vec<PluginEntryInfo> = plugins_cat
+                .plugins()
+                .iter()
+                .map(|p| PluginEntryInfo {
+                    id: p.manifest.id.clone(),
+                    name: p.manifest.name.clone(),
+                    version: p.manifest.version.clone(),
+                    kind: p.manifest.kind.as_str().to_owned(),
+                    category: p.manifest.category.clone(),
+                    description: p.manifest.description.clone(),
+                    entrypoint: p.entrypoint_path.display().to_string(),
+                    dir: p.dir.display().to_string(),
+                    requires: p.manifest.requires.clone(),
+                    missing_requires: p.missing_requires.clone(),
+                    entrypoint_executable: p.entrypoint_executable,
+                    available: p.available,
+                    running: active.as_deref() == Some(p.manifest.id.as_str()),
+                    user_installed: p.user_installed,
+                    source_url: p.source.as_ref().map(|s| s.url.clone()),
+                    is_official: p.source.as_ref().is_some_and(|s| s.official),
+                    author: p.manifest.author.clone(),
+                    homepage: p.manifest.homepage.clone(),
+                })
+                .collect();
+            let active_plugin_id = active
+                .as_deref()
+                .filter(|id| plugins_cat.find(id).is_some())
+                .map(str::to_owned);
+            let search_paths: Vec<String> = plugins_cat
+                .search_paths()
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            (
+                "200 OK",
+                serde_json::json!({
+                    "active_plugin_id": active_plugin_id,
+                    "search_paths": search_paths,
+                    "plugins": plugins
+                })
+                .to_string(),
+            )
+        }
+
+        ("POST", "/api/plugins/launch") => {
+            #[derive(Deserialize)]
+            struct LaunchPluginReq {
+                plugin_id: String,
+            }
+            let Ok(parsed) = serde_json::from_slice::<LaunchPluginReq>(&req.body) else {
+                return ("400 Bad Request", json_err("expected {\"plugin_id\":\"...\"}"));
+            };
+            let plugins_cat = ctx.plugins.lock().unwrap();
+            let Some(plugin) = plugins_cat.find(&parsed.plugin_id) else {
+                return ("404 Not Found", json_err("未找到指定插件 ID"));
+            };
+            if !plugin.available {
+                let reason = if !plugin.entrypoint_executable {
+                    format!("插件入口不可执行: {}", plugin.entrypoint_path.display())
+                } else {
+                    format!("缺少系统依赖: {}", plugin.missing_requires.join(", "))
+                };
+                return ("400 Bad Request", json_err(&reason));
+            }
+            let plugin_name = plugin.manifest.name.clone();
+            drop(plugins_cat);
+            let _ = ctx.cmd_tx.send(WebCommand::LaunchApp {
+                app_id: parsed.plugin_id.clone(),
+            });
+            (
+                "200 OK",
+                serde_json::json!({
+                    "ok": true,
+                    "message": format!("正在启动插件 {plugin_name}")
+                })
+                .to_string(),
+            )
+        }
+
+        ("POST", "/api/plugins/stop") => {
+            let _ = ctx.cmd_tx.send(WebCommand::StopApp);
+            ("200 OK", r#"{"ok":true,"message":"已发送停止插件指令"}"#.into())
+        }
+
+        ("POST", "/api/plugins/reload") => {
+            let refreshed = PluginCatalog::load();
+            let count = refreshed.plugins().len();
+            *ctx.plugins.lock().unwrap() = refreshed.clone();
+            let _ = ctx.cmd_tx.send(WebCommand::SyncPlugins(refreshed));
+            (
+                "200 OK",
+                serde_json::json!({
+                    "ok": true,
+                    "count": count,
+                    "message": format!("已重新扫描插件，共发现 {count} 个（已热更新 Moonlight 列表）")
+                })
+                .to_string(),
+            )
+        }
+
+        ("GET", "/api/plugins/registry") => {
+            let override_url = req.query.get("url").map(String::as_str);
+            match fetch_plugin_registry(override_url) {
+                Ok((registry_url, reg)) => {
+                    let installed_cat = ctx.plugins.lock().unwrap();
+                    let entries: Vec<serde_json::Value> = reg
+                        .plugins
+                        .into_iter()
+                        .map(|p| {
+                            let existing = installed_cat.find(&p.id);
+                            let installed_version =
+                                existing.map(|e| e.manifest.version.clone());
+                            let update_available = installed_version
+                                .as_deref()
+                                .is_some_and(|v| v != p.version);
+                            serde_json::json!({
+                                "id": p.id,
+                                "name": p.name,
+                                "version": p.version,
+                                "kind": p.kind.as_str(),
+                                "category": p.category,
+                                "description": p.description,
+                                "requires": p.requires,
+                                "install_url": p.install_url,
+                                "author": p.author,
+                                "homepage": p.homepage,
+                                "installed": existing.is_some(),
+                                "installed_version": installed_version,
+                                "update_available": update_available,
+                            })
+                        })
+                        .collect();
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "ok": true,
+                            "registry_url": registry_url,
+                            "updated_at": reg.updated_at,
+                            "plugins": entries
+                        })
+                        .to_string(),
+                    )
+                }
+                Err(e) => ("502 Bad Gateway", json_err(&e.to_string())),
+            }
+        }
+
+        ("POST", "/api/plugins/install") => {
+            #[derive(Deserialize)]
+            struct InstallPluginReq {
+                url: String,
+                #[serde(default)]
+                id: Option<String>,
+                #[serde(default)]
+                official: bool,
+            }
+            let Ok(parsed) = serde_json::from_slice::<InstallPluginReq>(&req.body) else {
+                return ("400 Bad Request", json_err("无效的插件安装请求 JSON"));
+            };
+            match install_plugin_from_url(&parsed.url, parsed.id.as_deref(), parsed.official) {
+                Ok(installed) => {
+                    let refreshed = PluginCatalog::load();
+                    *ctx.plugins.lock().unwrap() = refreshed.clone();
+                    let _ = ctx.cmd_tx.send(WebCommand::SyncPlugins(refreshed));
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "ok": true,
+                            "id": installed.manifest.id,
+                            "version": installed.manifest.version,
+                            "message": format!(
+                                "已安装插件 {} v{}（已热更新 Moonlight 列表）",
+                                installed.manifest.name, installed.manifest.version
+                            )
+                        })
+                        .to_string(),
+                    )
+                }
+                Err(e) => ("400 Bad Request", json_err(&e.to_string())),
+            }
+        }
+
+        ("DELETE", p) if p.starts_with("/api/plugins/") => {
+            let plugin_id = url_decode(&p["/api/plugins/".len()..]);
+            let active = ctx.snapshot.lock().unwrap().active_app_id.clone();
+            if active.as_deref() == Some(plugin_id.as_str()) {
+                return ("409 Conflict", json_err("请先停止该插件后再卸载"));
+            }
+            {
+                let plugins_cat = ctx.plugins.lock().unwrap();
+                if let Some(existing) = plugins_cat.find(&plugin_id)
+                    && !existing.user_installed
+                {
+                    return (
+                        "403 Forbidden",
+                        json_err("系统级插件请通过系统包管理器卸载"),
+                    );
+                }
+            }
+            match uninstall_plugin(&plugin_id) {
+                Ok(()) => {
+                    let refreshed = PluginCatalog::load();
+                    *ctx.plugins.lock().unwrap() = refreshed.clone();
+                    let _ = ctx.cmd_tx.send(WebCommand::SyncPlugins(refreshed));
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "ok": true,
+                            "message": format!("已卸载插件 {plugin_id}（已热更新 Moonlight 列表）")
+                        })
+                        .to_string(),
+                    )
+                }
+                Err(e) => ("400 Bad Request", json_err(&e.to_string())),
+            }
         }
 
         ("POST", "/api/apps/launch") => {

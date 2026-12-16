@@ -18,7 +18,10 @@ use waydeck_sync::{
 };
 use tracing::{debug, info, warn};
 
-use crate::apps::{is_executable_available, render_app_box_art, AppCatalog, AppManager};
+use crate::apps::{
+    is_executable_available, render_app_box_art, AppCatalog, AppManager, SessionLaunchContext,
+};
+use crate::plugins::PluginCatalog;
 
 use crate::audio::{
     enforce_isolated_audio_sink, wait_for_pulse_sink, AudioPipeline, AudioSourceMode,
@@ -223,10 +226,12 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
     };
 
     let catalog = AppCatalog::load(cfg.apps_config.as_deref())?;
-    let mut app_manager = AppManager::new(catalog);
+    let plugins = PluginCatalog::load();
+    let mut app_manager = AppManager::new(catalog, plugins);
     info!(
         apps = app_manager.catalog().entries().len(),
-        "loaded Waydeck headless app catalog"
+        plugins = app_manager.plugins().plugins().len(),
+        "loaded Waydeck headless app catalog and plugin catalog"
     );
 
     let (transport_dyn, discovery, moonlight_arc): (
@@ -236,36 +241,11 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
     ) =
         match cfg.transport {
             TransportKind::Moonlight => {
-                let mut ml_apps = Vec::new();
-                // Always include the zero-copy GPU diagnostic test pattern first so users can
-                // immediately verify smoothness/latency without waiting for a game launcher.
-                ml_apps.push(MoonlightAppEntry {
-                    numeric_id: stable_moonlight_app_id("test-pattern"),
-                    id: "test-pattern".into(),
-                    title: "Waydeck Test".into(),
-                    box_art_png: render_app_box_art("test-pattern", "Waydeck Test", "Diagnostic"),
-                });
-                if cfg.mode == ServerMode::Compositor {
-                    for entry in app_manager.catalog().entries() {
-                        if !is_executable_available(&entry.command) {
-                            continue;
-                        }
-                        ml_apps.push(MoonlightAppEntry {
-                            numeric_id: stable_moonlight_app_id(&entry.id),
-                            id: entry.id.clone(),
-                            title: entry.title.clone(),
-                            box_art_png: render_app_box_art(
-                                &entry.id,
-                                &entry.title,
-                                &entry.category,
-                            ),
-                        });
-                    }
-                }
+                let ml_apps = build_moonlight_apps(cfg.mode, &app_manager);
                 info!(
                     count = ml_apps.len(),
                     apps = ?ml_apps.iter().map(|a| format!("{}({})", a.title, a.numeric_id)).collect::<Vec<_>>(),
-                    "published Moonlight app list (stable hashed IDs, filtered to installed executables)"
+                    "published Moonlight app list (stable hashed IDs, filtered to installed executables & ready plugins)"
                 );
 
                 let ml_transport = Arc::new(MoonlightTransport::start(
@@ -373,6 +353,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             web_addr,
             initial_snap,
             app_manager.catalog().clone(),
+            app_manager.plugins().clone(),
             moonlight_arc.clone(),
         ) {
             Ok(w) => Some(w),
@@ -560,6 +541,22 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                     }
                     WebCommand::StopApp => {
                         pending_events.push(TransportEvent::StopApp);
+                    }
+                    WebCommand::SyncApps(new_catalog) => {
+                        let count = new_catalog.entries().len();
+                        app_manager.replace_catalog(new_catalog);
+                        if let Some(ref ml) = moonlight_arc {
+                            ml.update_apps(build_moonlight_apps(cfg.mode, &app_manager));
+                        }
+                        info!(count, "Web UI updated app catalog (Moonlight applist hot-reloaded)");
+                    }
+                    WebCommand::SyncPlugins(new_plugins) => {
+                        let count = new_plugins.plugins().len();
+                        app_manager.replace_plugins(new_plugins);
+                        if let Some(ref ml) = moonlight_arc {
+                            ml.update_apps(build_moonlight_apps(cfg.mode, &app_manager));
+                        }
+                        info!(count, "Web UI reloaded plugins (Moonlight applist hot-reloaded)");
                     }
                     WebCommand::UpdateConfig(patch) => {
                         if let Some(bps) = patch.bitrate_kbps {
@@ -799,11 +796,21 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                                 (cfg.audio_mode == AudioSourceMode::PipeWire)
                                     .then_some(cfg.audio_sink_name.as_str())
                             });
+                        let session_ctx = SessionLaunchContext {
+                            width: active_session.as_ref().map(|s| s.width).or(Some(cfg.width)),
+                            height: active_session.as_ref().map(|s| s.height).or(Some(cfg.height)),
+                            fps: active_session
+                                .as_ref()
+                                .map(|s| s.fps_num / s.fps_den.max(1))
+                                .or(Some(cfg.fps_num / cfg.fps_den.max(1))),
+                            web_port: web_ui.as_ref().map(|w| w.local_addr().port()),
+                        };
                         let status = match app_manager.launch(
                             &app_id,
                             comp.wayland_display(),
                             comp.x11_display().as_deref(),
                             sink_name,
+                            &session_ctx,
                         ) {
                             Ok(st) => {
                                 jail_root_pid.store(
@@ -1077,4 +1084,49 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
     let _ = input_thread.join();
     drop(compositor);
     Ok(())
+}
+
+fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<MoonlightAppEntry> {
+    let mut ml_apps = Vec::new();
+    // Always include the zero-copy GPU diagnostic test pattern first so users can
+    // immediately verify smoothness/latency without waiting for a game launcher.
+    ml_apps.push(MoonlightAppEntry {
+        numeric_id: stable_moonlight_app_id("test-pattern"),
+        id: "test-pattern".into(),
+        title: "Waydeck Test".into(),
+        box_art_png: render_app_box_art("test-pattern", "Waydeck Test", "Diagnostic"),
+    });
+    if mode == ServerMode::Compositor {
+        let mut published_ids = std::collections::HashSet::new();
+        published_ids.insert("test-pattern".to_owned());
+
+        for entry in app_manager.catalog().entries() {
+            if !is_executable_available(&entry.command) || !published_ids.insert(entry.id.clone()) {
+                continue;
+            }
+            ml_apps.push(MoonlightAppEntry {
+                numeric_id: stable_moonlight_app_id(&entry.id),
+                id: entry.id.clone(),
+                title: entry.title.clone(),
+                box_art_png: render_app_box_art(&entry.id, &entry.title, &entry.category),
+            });
+        }
+
+        for plugin in app_manager.plugins().plugins() {
+            if !plugin.available || !published_ids.insert(plugin.manifest.id.clone()) {
+                continue;
+            }
+            ml_apps.push(MoonlightAppEntry {
+                numeric_id: stable_moonlight_app_id(&plugin.manifest.id),
+                id: plugin.manifest.id.clone(),
+                title: plugin.manifest.name.clone(),
+                box_art_png: render_app_box_art(
+                    &plugin.manifest.id,
+                    &plugin.manifest.name,
+                    &plugin.manifest.category,
+                ),
+            });
+        }
+    }
+    ml_apps
 }

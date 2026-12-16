@@ -34,10 +34,6 @@ contents:
     dst: /usr/share/waydeck/99-waydeck-uinput.rules
     file_info:
       mode: 0644
-  - src: deploy/start-kde-desktop.sh
-    dst: /usr/share/waydeck/start-kde-desktop.sh
-    file_info:
-      mode: 0755
   - src: deploy/start-steam-bigpicture.sh
     dst: /usr/share/waydeck/start-steam-bigpicture.sh
     file_info:

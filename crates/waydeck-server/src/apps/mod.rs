@@ -12,6 +12,16 @@ use waydeck_proto::{AppInfo, AppLifecycleState, AppList, AppStatus};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::plugins::PluginCatalog;
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionLaunchContext {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<u32>,
+    pub web_port: Option<u16>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppEntry {
     pub id: String,
@@ -48,23 +58,25 @@ struct AppsTomlFile {
 #[derive(Debug, Clone)]
 pub struct AppCatalog {
     entries: Vec<AppEntry>,
+    config_path: PathBuf,
 }
 
 impl AppCatalog {
     /// Load app catalog from explicit path, `$XDG_CONFIG_HOME/waydeck/apps.toml`,
-    /// `~/.config/waydeck/apps.toml`, or built-in Arch Linux launcher defaults.
+    /// `~/.config/waydeck/apps.toml`, or built-in defaults (`lutris` and `steam`).
     pub fn load(explicit_path: Option<&Path>) -> Result<Self> {
         if let Some(p) = explicit_path {
             return Self::load_file(p);
         }
-        if let Some(default_path) = default_config_path()
-            && default_path.exists()
-        {
-            info!(path = %default_path.display(), "loading Waydeck app catalog");
-            return Self::load_file(&default_path);
+        let target = default_config_path()
+            .unwrap_or_else(|| default_state_dir().join("apps.toml"));
+        if target.exists() {
+            info!(path = %target.display(), "loading Waydeck app catalog");
+            return Self::load_file(&target);
         }
         Ok(Self {
             entries: builtin_default_apps(),
+            config_path: target,
         })
     }
 
@@ -77,11 +89,17 @@ impl AppCatalog {
             warn!(path = %path.display(), "apps config has no [[apps]] entries; falling back to defaults");
             return Ok(Self {
                 entries: builtin_default_apps(),
+                config_path: path.to_path_buf(),
             });
         }
         Ok(Self {
             entries: parsed.apps,
+            config_path: path.to_path_buf(),
         })
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
     }
 
     pub fn entries(&self) -> &[AppEntry] {
@@ -90,6 +108,41 @@ impl AppCatalog {
 
     pub fn find(&self, id: &str) -> Option<&AppEntry> {
         self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Insert a new app entry or replace an existing entry with the same `id`.
+    pub fn upsert(&mut self, entry: AppEntry) {
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.id == entry.id) {
+            *existing = entry;
+        } else {
+            self.entries.push(entry);
+        }
+    }
+
+    /// Remove an app entry by `id`. Returns `true` if removed.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.id != id);
+        self.entries.len() != before
+    }
+
+    /// Persist the catalog back to `self.config_path` as TOML.
+    pub fn save(&self) -> Result<()> {
+        if let Some(parent) = self.config_path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed creating config dir {}", parent.display())
+            })?;
+        }
+        let payload = AppsTomlFile {
+            apps: self.entries.clone(),
+        };
+        let toml_text = toml::to_string_pretty(&payload)
+            .context("failed serializing Waydeck apps catalog to TOML")?;
+        std::fs::write(&self.config_path, toml_text).with_context(|| {
+            format!("failed writing apps config {}", self.config_path.display())
+        })?;
+        info!(path = %self.config_path.display(), count = self.entries.len(), "saved Waydeck app catalog");
+        Ok(())
     }
 
     pub fn to_proto_list(&self, active_app_id: Option<&str>) -> AppList {
@@ -275,10 +328,6 @@ fn resolve_helper_script(name: &str, repo_fallback: &str) -> String {
 }
 
 fn builtin_default_apps() -> Vec<AppEntry> {
-    let kde_script = resolve_helper_script(
-        "start-kde-desktop.sh",
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/start-kde-desktop.sh"),
-    );
     let steam_script = resolve_helper_script(
         "start-steam-bigpicture.sh",
         concat!(
@@ -287,16 +336,6 @@ fn builtin_default_apps() -> Vec<AppEntry> {
         ),
     );
     vec![
-        AppEntry {
-            id: "kde-desktop".into(),
-            title: "KDE Plasma Desktop".into(),
-            category: "Desktop".into(),
-            command: kde_script.into(),
-            args: vec![],
-            env: BTreeMap::new(),
-            working_dir: None,
-            isolated_dbus: true,
-        },
         AppEntry {
             id: "lutris".into(),
             title: "Lutris".into(),
@@ -311,64 +350,18 @@ fn builtin_default_apps() -> Vec<AppEntry> {
             id: "steam".into(),
             title: "Steam Big Picture".into(),
             category: "Launcher".into(),
-            command: steam_script.into(),
+            command: steam_script,
             args: vec![],
             env: BTreeMap::new(),
             working_dir: None,
             isolated_dbus: true,
-        },
-        AppEntry {
-            id: "heroic".into(),
-            title: "Heroic Games Launcher".into(),
-            category: "Launcher".into(),
-            command: "heroic".into(),
-            args: vec![],
-            env: BTreeMap::new(),
-            working_dir: None,
-            isolated_dbus: true,
-        },
-        AppEntry {
-            id: "bottles".into(),
-            title: "Bottles".into(),
-            category: "Launcher".into(),
-            command: "bottles".into(),
-            args: vec![],
-            env: BTreeMap::new(),
-            working_dir: None,
-            isolated_dbus: true,
-        },
-        AppEntry {
-            id: "retroarch".into(),
-            title: "RetroArch".into(),
-            category: "Emulator".into(),
-            command: "retroarch".into(),
-            args: vec![],
-            env: BTreeMap::new(),
-            working_dir: None,
-            isolated_dbus: false,
-        },
-        AppEntry {
-            id: "vkcube".into(),
-            title: "Vulkan 3D Cube (Test)".into(),
-            category: "Diagnostic".into(),
-            command: "vkcube".into(),
-            args: vec![
-                "--wsi".into(),
-                "wayland".into(),
-                "--present_mode".into(),
-                "2".into(),
-                "--gpu_number".into(),
-                "0".into(),
-            ],
-            env: BTreeMap::new(),
-            working_dir: None,
-            isolated_dbus: false,
         },
     ]
 }
 
 struct RunningApp {
     id: String,
+    is_plugin: bool,
     child: Child,
 }
 
@@ -596,16 +589,18 @@ pub fn discover_host_gamepad_isolation() -> HostGamepadIsolation {
 }
 
 /// Manages headless launching & process-group teardown of Wolf-style launchers/games
-/// inside Waydeck's isolated Smithay Wayland + XWayland + PipeWire session (no host desktop required).
+/// and Waydeck plugins inside Waydeck's isolated Smithay Wayland + XWayland + PipeWire session.
 pub struct AppManager {
     catalog: AppCatalog,
+    plugins: PluginCatalog,
     running: Option<RunningApp>,
 }
 
 impl AppManager {
-    pub fn new(catalog: AppCatalog) -> Self {
+    pub fn new(catalog: AppCatalog, plugins: PluginCatalog) -> Self {
         Self {
             catalog,
+            plugins,
             running: None,
         }
     }
@@ -614,8 +609,24 @@ impl AppManager {
         &self.catalog
     }
 
+    pub fn plugins(&self) -> &PluginCatalog {
+        &self.plugins
+    }
+
+    pub fn replace_catalog(&mut self, catalog: AppCatalog) {
+        self.catalog = catalog;
+    }
+
+    pub fn replace_plugins(&mut self, plugins: PluginCatalog) {
+        self.plugins = plugins;
+    }
+
     pub fn active_app_id(&self) -> Option<&str> {
         self.running.as_ref().map(|r| r.id.as_str())
+    }
+
+    pub fn active_is_plugin(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.is_plugin)
     }
 
     pub fn active_pid(&self) -> Option<u32> {
@@ -623,22 +634,53 @@ impl AppManager {
     }
 
     pub fn app_list(&self) -> AppList {
-        self.catalog.to_proto_list(self.active_app_id())
+        let active = self.active_app_id();
+        let mut list = self.catalog.to_proto_list(active);
+        for p in self.plugins.plugins() {
+            if list.apps.iter().any(|a| a.id == p.manifest.id) {
+                continue;
+            }
+            list.apps.push(AppInfo {
+                id: p.manifest.id.clone(),
+                title: p.manifest.name.clone(),
+                category: p.manifest.category.clone(),
+                available: p.available,
+                running: active == Some(p.manifest.id.as_str()),
+            });
+        }
+        list
     }
 
-    /// Launch an app from the catalog inside the isolated headless Wayland + XWayland + PipeWire session.
+    /// Launch an app or plugin by ID inside the isolated headless Wayland + XWayland + PipeWire session.
     pub fn launch(
         &mut self,
         app_id: &str,
         wayland_display: &str,
         x11_display: Option<&str>,
         pipewire_sink: Option<&str>,
+        session_ctx: &SessionLaunchContext,
     ) -> Result<AppStatus> {
-        let entry = self
-            .catalog
-            .find(app_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("unknown app id `{app_id}`"))?;
+        let (entry, is_plugin) = if let Some(e) = self.catalog.find(app_id) {
+            (e.clone(), false)
+        } else if let Some(p) = self.plugins.find(app_id) {
+            if !p.entrypoint_executable {
+                bail!(
+                    "plugin `{}` entrypoint `{}` is missing or not executable",
+                    p.manifest.id,
+                    p.entrypoint_path.display()
+                );
+            }
+            if !p.missing_requires.is_empty() {
+                bail!(
+                    "plugin `{}` is missing required executables: {}",
+                    p.manifest.id,
+                    p.missing_requires.join(", ")
+                );
+            }
+            (p.to_app_entry(), true)
+        } else {
+            bail!("unknown app or plugin id `{app_id}`");
+        };
 
         if !is_executable_available(&entry.command) {
             bail!("executable `{}` is not installed on this host", entry.command);
@@ -776,6 +818,19 @@ impl AppManager {
         // Avoid desktop-specific portal hangs when running completely headless without a desktop shell.
         cmd.env("GTK_USE_PORTAL", "0");
 
+        if let Some(w) = session_ctx.width {
+            cmd.env("WAYDECK_SESSION_WIDTH", w.to_string());
+        }
+        if let Some(h) = session_ctx.height {
+            cmd.env("WAYDECK_SESSION_HEIGHT", h.to_string());
+        }
+        if let Some(fps) = session_ctx.fps {
+            cmd.env("WAYDECK_SESSION_FPS", fps.to_string());
+        }
+        if let Some(port) = session_ctx.web_port {
+            cmd.env("WAYDECK_WEB_PORT", port.to_string());
+        }
+
         for (k, v) in &entry.env {
             cmd.env(k, v);
         }
@@ -796,15 +851,17 @@ impl AppManager {
         info!(
             app_id = %entry.id,
             title = %entry.title,
+            is_plugin,
             pid,
             wayland_display,
             x11_display = x11_display.unwrap_or(""),
             pipewire_sink = pipewire_sink.unwrap_or(""),
-            "launched headless app in isolated Waydeck session"
+            "launched headless target in isolated Waydeck session"
         );
 
         self.running = Some(RunningApp {
             id: entry.id.clone(),
+            is_plugin,
             child,
         });
 
@@ -882,9 +939,11 @@ mod tests {
     fn default_catalog_contains_lutris_and_steam() {
         let cat = AppCatalog {
             entries: builtin_default_apps(),
+            config_path: PathBuf::from("/tmp/waydeck-test-apps.toml"),
         };
         assert!(cat.find("lutris").is_some());
         assert!(cat.find("steam").is_some());
+        assert!(cat.find("kde-desktop").is_none());
         let list = cat.to_proto_list(Some("lutris"));
         assert_eq!(list.active_app_id.as_deref(), Some("lutris"));
         assert!(list.apps.iter().any(|a| a.id == "lutris" && a.running));

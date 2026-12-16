@@ -12,7 +12,7 @@ pub mod video;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender};
@@ -286,7 +286,7 @@ impl MoonlightServer {
             default_fps: cfg.default_fps,
             identity: Arc::clone(&identity),
             pairing: Arc::clone(&pairing),
-            apps: cfg.apps.clone(),
+            apps: RwLock::new(cfg.apps.clone()),
             current_game_id: AtomicU32::new(0),
             pending_launch,
             on_launch_app: Arc::new(move |app_id| {
@@ -374,6 +374,13 @@ impl MoonlightServer {
         self.current_game_id
             .current_game_id
             .store(0, Ordering::Relaxed);
+    }
+
+    /// Hot-reload the published Moonlight `/applist` and `/appasset` entries without restarting.
+    pub fn update_apps(&self, apps: Vec<MoonlightAppEntry>) {
+        let count = apps.len();
+        *self.current_game_id.apps.write().unwrap() = apps;
+        info!(count, "hot-reloaded Moonlight published app list");
     }
 
     pub fn current_video_params(&self) -> VideoStreamParams {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ pub struct HttpSharedState {
     pub default_fps: u32,
     pub identity: Arc<ServerIdentity>,
     pub pairing: Arc<PairingManager>,
-    pub apps: Vec<MoonlightAppEntry>,
+    pub apps: RwLock<Vec<MoonlightAppEntry>>,
     pub current_game_id: AtomicU32,
     pub pending_launch: Arc<Mutex<Option<PendingLaunchParams>>>,
     pub on_launch_app: Arc<dyn Fn(String) + Send + Sync>,
@@ -291,11 +291,14 @@ fn handle_https(
         }
         "/appasset" => {
             let app_num = req.query.get("appid").and_then(|s| s.parse::<u32>().ok());
-            let png = app_num
-                .and_then(|id| shared.apps.iter().find(|a| a.numeric_id == id))
-                .and_then(|a| a.box_art_png.as_ref());
+            let png = app_num.and_then(|id| {
+                let apps = shared.apps.read().unwrap();
+                apps.iter()
+                    .find(|a| a.numeric_id == id)
+                    .and_then(|a| a.box_art_png.clone())
+            });
             if let Some(bytes) = png {
-                ("200 OK", "image/png", bytes.clone())
+                ("200 OK", "image/png", bytes)
             } else {
                 // Return 404 when no custom box art is available so Moonlight renders its
                 // native fallback tile WITH the app title visible (instead of stretching a 1x1 pixel).
@@ -412,15 +415,14 @@ fn handle_launch_or_resume(
             if cur != 0 { cur } else { 1 }
         });
 
-    let app_entry = shared
-        .apps
-        .iter()
-        .find(|a| a.numeric_id == app_num)
-        .or_else(|| shared.apps.first());
-
-    let app_id = app_entry
-        .map(|a| a.id.clone())
-        .unwrap_or_else(|| "default".into());
+    let app_id = {
+        let apps = shared.apps.read().unwrap();
+        apps.iter()
+            .find(|a| a.numeric_id == app_num)
+            .or_else(|| apps.first())
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| "default".into())
+    };
 
     let (mut width, mut height, mut fps) = (
         shared.default_width,
@@ -558,7 +560,8 @@ fn build_serverinfo_xml(
 
 fn build_applist_xml(shared: &HttpSharedState) -> String {
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\">");
-    for app in &shared.apps {
+    let apps = shared.apps.read().unwrap();
+    for app in apps.iter() {
         xml.push_str(&format!(
             "<App><IsHdrSupported>1</IsHdrSupported><AppTitle>{}</AppTitle><ID>{}</ID></App>",
             xml_escape(&app.title),

@@ -12,6 +12,7 @@ use waydeck_proto::{
     PixelFormat, VideoCodec, DEFAULT_DISCOVERY_PORT, DEFAULT_SERVER_PORT,
 };
 use waydeck_server::apps::AppCatalog;
+use waydeck_server::plugins::PluginCatalog;
 use waydeck_server::audio::AudioSourceMode;
 use waydeck_server::encode::{probe_vulkan_devices, EncoderBackend, EncoderConfig, VideoEncoder};
 use waydeck_server::input::InputManagerConfig;
@@ -118,6 +119,8 @@ enum Commands {
         #[arg(long)]
         apps_config: Option<PathBuf>,
     },
+    /// List installed Waydeck plugins (e.g. headless desktop environments) and dependency readiness.
+    ListPlugins,
 
     /// Run a real zero-copy GPU Compute + hardware encode throughput & latency benchmark.
     Benchmark {
@@ -444,6 +447,36 @@ fn main() -> Result<()> {
             for app in list.apps {
                 let status = if app.available { "READY" } else { "not installed" };
                 println!("  {:<12} {:<24} [{:<10}] {}", app.id, app.title, app.category, status);
+            }
+            Ok(())
+        }
+        Commands::ListPlugins => {
+            let cat = PluginCatalog::load();
+            println!("Waydeck Plugin Search Paths:");
+            for p in cat.search_paths() {
+                println!("  - {}", p.display());
+            }
+            println!(
+                "\nDiscovered Waydeck Plugins ({} entries):",
+                cat.plugins().len()
+            );
+            for p in cat.plugins() {
+                let status = if p.available {
+                    "READY".to_owned()
+                } else if !p.entrypoint_executable {
+                    format!("entrypoint not executable ({})", p.entrypoint_path.display())
+                } else {
+                    format!("missing: {}", p.missing_requires.join(", "))
+                };
+                println!(
+                    "  {:<16} {:<24} v{:<8} [{:<8}] {}",
+                    p.manifest.id,
+                    p.manifest.name,
+                    p.manifest.version,
+                    p.manifest.kind.as_str(),
+                    status
+                );
+                println!("    dir: {}", p.dir.display());
             }
             Ok(())
         }
