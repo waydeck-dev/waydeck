@@ -34,12 +34,14 @@
 
 ## Features
 
-- **No Monitor Required** — Stream directly from a Linux host without connecting a physical display or dummy plug. Your host desktop stays completely undisturbed.
-- **Native Resolution & Refresh Rate** — Automatically adapts to any client device — Mac, iPhone, Android phone, or tablet — rendering and streaming at the screen's native resolution and refresh rate.
-- **Optimized for Gaming** — Built for smooth frame pacing, crisp visuals, responsive keyboard/mouse/controller input (including vibration), and low-latency audio.
-- **Works with Moonlight** — Connect right away using Moonlight on macOS, Windows, Linux, iOS, Android, and TV.
-- **Simple Web Management & Pairing** — Pair new devices, check status, and launch apps or full desktop sessions easily from a built-in web interface.
-- **Ready for Big Picture & Desktop** — Switch smoothly between Steam Big Picture, individual games, and a full Linux desktop session.
+- **No Monitor Required** — Headless Smithay Wayland + XWayland compositor with zero-copy DMA-BUF (`linux-dmabuf-v1` / `linux-drm-syncobj-v1`) and isolated host desktop.
+- **HDR10 & Color Management** — Wayland `wp_color_manager_v1` (SDR, HDR10 PQ, Windows scRGB, HLG) with 10-bit P010 GPU encoding and live Moonlight `PTYPE_HDR_INFO` metadata signaling.
+- **Native Resolution & Adaptive Streaming** — Matches client resolution and refresh rate (or tuning presets), with Vulkan/VAAPI hardware encoding, adaptive bitrate (ABR), and WAN congestion guards.
+- **Moonlight Compatible** — Works out of the box with Moonlight on macOS, Windows, Linux, iOS, Android, and TV, complete with custom box-art covers.
+- **Isolated Audio & Input** — Dedicated PipeWire + Opus virtual sink, virtual Xbox 360 gamepad with `FF_RUMBLE`, `bwrap` host gamepad isolation, and automatic cursor hiding.
+- **Embedded WebUI & Plugins** — Built-in Vue 3 console (`http://127.0.0.1:47990/`) for PIN pairing, tuning, hot-reloadable apps, and plugin management.
+
+For full technical details, see **[docs/FEATURES.md](docs/FEATURES.md)**.
 
 ## Quick Start
 

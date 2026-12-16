@@ -1,10 +1,13 @@
 use std::net::UdpSocket;
+use std::sync::Mutex;
 use std::time::Duration;
+
+static VULKAN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use waydeck_proto::{
     AudioFrameDuration, Channel, ClientCapabilities, ClockPing, ControlMessage, DiscoveryRequest,
-    DiscoveryResponse, HeaderFlags, Hello, InputEvent, InputPacket, PacketHeader, PixelFormat,
-    ServerCapabilities, VideoCodec, VideoFrameFlags, VideoPacket, VideoReassembler,
+    DiscoveryResponse, HeaderFlags, HdrMetadata, Hello, InputEvent, InputPacket, PacketHeader,
+    PixelFormat, ServerCapabilities, VideoCodec, VideoFrameFlags, VideoPacket, VideoReassembler,
     COMMON_HEADER_LEN, DEFAULT_LAN_MTU,
 };
 use waydeck_server::audio::{OpusDecoder, OpusEncoder};
@@ -56,6 +59,7 @@ fn opus_2_5ms_and_5ms_roundtrip_preserves_signal() {
 
 #[test]
 fn vulkan_zero_copy_test_pattern_shm_and_ondemand_idr() {
+    let _guard = VULKAN_TEST_LOCK.lock().unwrap();
     let devs = probe_vulkan_devices().expect("probe vulkan devices");
     assert!(
         devs.iter().any(|d| d.has_video_encode_h265),
@@ -113,6 +117,120 @@ fn vulkan_zero_copy_test_pattern_shm_and_ondemand_idr() {
         .expect("expected SHM packet");
     assert!(shm_pkt.is_keyframe);
     assert!(shm_pkt.data.len() > 64);
+}
+
+#[test]
+fn vulkan_hdr10_p010_bt2020_hevc_and_av1_encode() {
+    let _guard = VULKAN_TEST_LOCK.lock().unwrap();
+    let devs = probe_vulkan_devices().expect("probe vulkan devices");
+    assert!(
+        devs.iter().any(|d| d.has_video_encode_h265),
+        "expected GPU with VK_KHR_video_encode_h265"
+    );
+
+    // 1. HEVC Main10 HDR10 (P010 BT.2020 PQ + Mastering Display / CLL SEI)
+    let mut hevc_enc = VideoEncoder::new(EncoderConfig {
+        backend: EncoderBackend::Vulkan,
+        width: 1280,
+        height: 720,
+        fps_num: 60,
+        fps_den: 1,
+        bitrate_kbps: 25_000,
+        codec: VideoCodec::Hevc,
+        pixel_format: PixelFormat::P010Bt2020,
+        ..Default::default()
+    })
+    .expect("create Vulkan HEVC Main10 HDR10 encoder");
+
+    hevc_enc.set_hdr_metadata(Some(HdrMetadata::default_bt2020_1000nit()));
+
+    let mut raw_hevc = Vec::new();
+    for fid in 0..4u32 {
+        let frame = hevc_enc
+            .encode_test_pattern(fid, fid as u64 * 16_667, fid == 0)
+            .expect("encode HDR10 HEVC test pattern")
+            .expect("expected immediate HDR10 HEVC packet");
+        assert!(frame.frame_flags.contains(VideoFrameFlags::P010_10BIT));
+        assert!(frame.data.len() > 64);
+        if fid == 0 {
+            assert!(frame.is_keyframe);
+        }
+        raw_hevc.extend_from_slice(&frame.data);
+    }
+
+    // Exercise SDR SHM -> BT.2020 PQ compute shader path
+    let bgra = vec![180u8; 640 * 360 * 4];
+    let drm_xrgb8888 = u32::from_le_bytes(*b"XR24");
+    let shm_hdr = hevc_enc
+        .encode_shm(4, &bgra, 640, 360, 640 * 4, drm_xrgb8888, 4 * 16_667, true)
+        .expect("encode SDR->HDR10 SHM")
+        .expect("expected HDR10 SHM packet");
+    assert!(shm_hdr.is_keyframe);
+    assert!(shm_hdr.frame_flags.contains(VideoFrameFlags::P010_10BIT));
+    raw_hevc.extend_from_slice(&shm_hdr.data);
+
+    // Verify bitstream VUI color metadata with ffprobe if installed
+    if let Ok(status) = std::process::Command::new("ffprobe").arg("-version").status()
+        && status.success()
+    {
+        let tmp_path = std::env::temp_dir().join("waydeck_hdr10_test.h265");
+        std::fs::write(&tmp_path, &raw_hevc).expect("write temp hevc");
+        let out = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_streams",
+                "-show_frames",
+                "-read_intervals",
+                "%+#1",
+                tmp_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run ffprobe");
+        let _ = std::fs::remove_file(&tmp_path);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("pix_fmt=yuv420p10le"),
+            "expected 10-bit yuv420p10le in ffprobe output:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("color_space=bt2020nc"),
+            "expected color_space=bt2020nc in ffprobe output:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("color_primaries=bt2020"),
+            "expected color_primaries=bt2020 in ffprobe output:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("color_transfer=smpte2084"),
+            "expected color_transfer=smpte2084 (PQ) in ffprobe output:\n{stdout}"
+        );
+    }
+
+    // 2. AV1 10-bit HDR10 if GPU supports VK_KHR_video_encode_av1
+    if devs.iter().any(|d| d.has_video_encode_av1) {
+        let mut av1_enc = VideoEncoder::new(EncoderConfig {
+            backend: EncoderBackend::Vulkan,
+            width: 1280,
+            height: 720,
+            fps_num: 60,
+            fps_den: 1,
+            bitrate_kbps: 25_000,
+            codec: VideoCodec::Av1,
+            pixel_format: PixelFormat::P010Bt2020,
+            ..Default::default()
+        })
+        .expect("create Vulkan AV1 10-bit HDR10 encoder");
+        av1_enc.set_hdr_metadata(Some(HdrMetadata::default_bt2020_1000nit()));
+        let frame = av1_enc
+            .encode_test_pattern(0, 0, true)
+            .expect("encode HDR10 AV1 test pattern")
+            .expect("expected immediate HDR10 AV1 packet");
+        assert!(frame.is_keyframe);
+        assert!(frame.frame_flags.contains(VideoFrameFlags::P010_10BIT));
+        assert!(frame.frame_flags.contains(VideoFrameFlags::CODEC_AV1));
+        assert!(frame.data.len() > 64);
+    }
 }
 
 #[test]

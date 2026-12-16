@@ -11,7 +11,7 @@ pub use audio::{AudioPacket, AudioPacketHeader};
 pub use control::{
     AppInfo, AppLifecycleState, AppList, AppStatus, AudioFrameDuration, BitrateHint,
     ClientCapabilities, ClockPing, ClockPong, ControlAck, ControlMessage, DisconnectReason,
-    DiscoveryRequest, DiscoveryResponse, Hello, HelloAck, LaunchApp, PixelFormat,
+    DiscoveryRequest, DiscoveryResponse, HdrMetadata, Hello, HelloAck, LaunchApp, PixelFormat,
     ServerCapabilities, ServerTelemetry, VideoCodec, VideoNack, VsyncFeedback,
 };
 pub use fec::{encode_fec_shards, reconstruct_data_shards, FecError};

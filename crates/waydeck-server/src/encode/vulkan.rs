@@ -6,6 +6,7 @@ use ash::vk;
 use waydeck_proto::{PixelFormat, VideoCodec};
 use tracing::debug;
 
+use crate::compositor::SurfaceColorSpace;
 use crate::encode::{ffi, DmabufDescriptor, EncoderConfig, VulkanDeviceInfo};
 
 const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
@@ -16,6 +17,8 @@ const DRM_FORMAT_ABGR2101010: u32 = u32::from_le_bytes(*b"AB30");
 const DRM_FORMAT_XBGR2101010: u32 = u32::from_le_bytes(*b"XB30");
 const DRM_FORMAT_ARGB2101010: u32 = u32::from_le_bytes(*b"AR30");
 const DRM_FORMAT_XRGB2101010: u32 = u32::from_le_bytes(*b"XR30");
+const DRM_FORMAT_ABGR16161616F: u32 = u32::from_le_bytes(*b"AB4H");
+const DRM_FORMAT_XBGR16161616F: u32 = u32::from_le_bytes(*b"XB4H");
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /* ---- Exact FFmpeg libavutil 61 (n9.1) `hwcontext_vulkan.h` C ABI structs ---- */
@@ -99,6 +102,24 @@ struct BgraToYuvPush {
     swizzle_mode: u32,
     cursor_x: i32,
     cursor_y: i32,
+    src_transfer: u32,
+}
+
+fn select_src_transfer(dst_fmt: PixelFormat, src_cs: SurfaceColorSpace) -> u32 {
+    if dst_fmt.is_hdr() {
+        match src_cs {
+            SurfaceColorSpace::Hdr10Pq => 0,     // already BT.2020 PQ
+            SurfaceColorSpace::Sdr => 1,         // sRGB -> BT.2020 PQ (203 nits)
+            SurfaceColorSpace::ScRgbLinear => 2, // scRGB (80 nits) -> BT.2020 PQ
+            SurfaceColorSpace::HdrHlg => 3,      // HLG -> BT.2020 PQ
+        }
+    } else {
+        match src_cs {
+            SurfaceColorSpace::Sdr => 0,
+            SurfaceColorSpace::Hdr10Pq | SurfaceColorSpace::HdrHlg => 4, // PQ -> SDR tone-map
+            SurfaceColorSpace::ScRgbLinear => 5,                         // scRGB -> SDR tone-map
+        }
+    }
 }
 
 fn as_u8_slice<T: Copy>(val: &T) -> &[u8] {
@@ -114,6 +135,9 @@ fn map_drm_fourcc(fourcc: u32) -> (vk::Format, u32) {
         }
         DRM_FORMAT_ARGB2101010 | DRM_FORMAT_XRGB2101010 => {
             (vk::Format::A2R10G10B10_UNORM_PACK32, 0)
+        }
+        DRM_FORMAT_ABGR16161616F | DRM_FORMAT_XBGR16161616F => {
+            (vk::Format::R16G16B16A16_SFLOAT, 0)
         }
         _ => (vk::Format::B8G8R8A8_UNORM, 0),
     }
@@ -366,7 +390,8 @@ impl VulkanZeroCopyEncoder {
         let is_p010 = cfg.pixel_format.is_10bit();
         let color_mode = match cfg.pixel_format {
             PixelFormat::Nv12FullBt601 => 0,
-            PixelFormat::Nv12LimitedBt709 | PixelFormat::P010Bt709 | PixelFormat::P010Bt2020 => 1,
+            PixelFormat::Nv12LimitedBt709 | PixelFormat::P010Bt709 => 1,
+            PixelFormat::P010Bt2020 => 3,
         };
 
         let c_cfg = ffi::PlAvVkConfig {
@@ -680,6 +705,13 @@ impl VulkanZeroCopyEncoder {
         }
         self.cfg.bitrate_kbps = bitrate_kbps;
         Ok(())
+    }
+
+    pub fn set_hdr_metadata(&mut self, meta: Option<ffi::PlHdrMetadata>) {
+        match meta {
+            Some(m) => unsafe { ffi::pl_avvk_set_hdr_metadata(self.avvk_ctx, &m) },
+            None => unsafe { ffi::pl_avvk_set_hdr_metadata(self.avvk_ctx, std::ptr::null()) },
+        }
     }
 
     fn find_memory_type(&self, type_bits: u32, req_flags: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -1265,6 +1297,10 @@ impl VulkanZeroCopyEncoder {
                         swizzle_mode,
                         cursor_x: self.cursor_pos.0,
                         cursor_y: self.cursor_pos.1,
+                        src_transfer: select_src_transfer(
+                            self.cfg.pixel_format,
+                            dmabuf.color_space,
+                        ),
                     };
                     self.device.cmd_push_constants(
                         self.cmd_buf,
@@ -1646,6 +1682,10 @@ impl VulkanZeroCopyEncoder {
                     swizzle_mode,
                     cursor_x: self.cursor_pos.0,
                     cursor_y: self.cursor_pos.1,
+                    src_transfer: select_src_transfer(
+                        self.cfg.pixel_format,
+                        SurfaceColorSpace::Sdr,
+                    ),
                 };
                 self.device.cmd_push_constants(
                     self.cmd_buf,

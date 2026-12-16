@@ -17,17 +17,143 @@ layout(push_constant) uniform PushConstants {
     uint src_h;
     uint dst_w;
     uint dst_h;
-    uint color_mode;   // 0 = BT.601 Full-Range (420f), 1 = BT.709 Limited, 2 = BT.709 Full
+    uint color_mode;   // 0 = BT.601 Full, 1 = BT.709 Limited, 2 = BT.709 Full, 3 = BT.2020 NCL Limited (PQ)
     uint swizzle_mode; // 0 = RGB (as sampled), 1 = swap R<->B (if raw RGBA view over BGRA)
     int cursor_x;      // < 0 hides software cursor
     int cursor_y;
+    uint src_transfer; // 0 = passthrough, 1 = sRGB->BT2020 PQ, 2 = scRGB(80nit)->BT2020 PQ, 3 = HLG->BT2020 PQ, 4 = PQ->sRGB, 5 = scRGB->sRGB
 } pc;
 
+const float PQ_M1 = 0.1593017578125;
+const float PQ_M2 = 78.84375;
+const float PQ_C1 = 0.8359375;
+const float PQ_C2 = 18.8515625;
+const float PQ_C3 = 18.6875;
+
+// ITU-R BT.2408 SDR reference white (203 nits) in PQ normalized space (203 / 10000).
+const float SDR_WHITE_PQ = 0.580688881;
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, greaterThan(c, vec3(0.04045)));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, greaterThan(c, vec3(0.0031308)));
+}
+
+// ITU-R BT.2087 exact BT.709/sRGB linear -> BT.2020 linear matrix.
+vec3 bt709_to_bt2020(vec3 c) {
+    return vec3(
+        0.627404 * c.r + 0.329283 * c.g + 0.043313 * c.b,
+        0.069097 * c.r + 0.919540 * c.g + 0.011362 * c.b,
+        0.016391 * c.r + 0.088013 * c.g + 0.895595 * c.b
+    );
+}
+
+// BT.2020 linear -> BT.709 linear matrix (for PQ -> SDR fallback tone-mapping).
+vec3 bt2020_to_bt709(vec3 c) {
+    return vec3(
+         1.660491 * c.r - 0.587641 * c.g - 0.072850 * c.b,
+        -0.124550 * c.r + 1.132900 * c.g - 0.008349 * c.b,
+        -0.018151 * c.r - 0.100579 * c.g + 1.118730 * c.b
+    );
+}
+
+vec3 linear_to_pq(vec3 lin_norm_10k) {
+    vec3 y = clamp(lin_norm_10k, 0.0, 1.0);
+    vec3 ym = pow(y, vec3(PQ_M1));
+    vec3 num = PQ_C1 + PQ_C2 * ym;
+    vec3 den = 1.0 + PQ_C3 * ym;
+    return pow(max(num / den, vec3(0.0)), vec3(PQ_M2));
+}
+
+vec3 pq_to_linear(vec3 pq) {
+    vec3 p = pow(clamp(pq, 0.0, 1.0), vec3(1.0 / PQ_M2));
+    vec3 num = max(p - PQ_C1, vec3(0.0));
+    vec3 den = max(PQ_C2 - PQ_C3 * p, vec3(1e-6));
+    return pow(num / den, vec3(1.0 / PQ_M1));
+}
+
+vec3 hlg_to_linear_bt2020_1000nit(vec3 e) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    e = clamp(e, 0.0, 1.0);
+    vec3 lo = (e * e) / 3.0;
+    vec3 hi = (exp((e - c) / a) + b) / 12.0;
+    vec3 scene = mix(lo, hi, greaterThan(e, vec3(0.5)));
+    // BT.2100 HLG OOTF for 1000-nit reference display (gamma = 1.2)
+    float ys = max(0.2627 * scene.r + 0.6780 * scene.g + 0.0593 * scene.b, 1e-6);
+    float gain = pow(ys, 0.2);
+    return scene * gain * (1000.0 / 10000.0);
+}
+
+vec3 convert_transfer(vec3 rgb) {
+    if (pc.src_transfer == 0u) {
+        return clamp(rgb, 0.0, 1.0);
+    } else if (pc.src_transfer == 1u) {
+        // SDR (sRGB/BT.709) -> HDR10 (BT.2020 PQ) at 203-nit reference white
+        vec3 lin709 = srgb_to_linear(clamp(rgb, 0.0, 1.0));
+        vec3 lin2020 = max(bt709_to_bt2020(lin709), vec3(0.0));
+        return linear_to_pq(lin2020 * (203.0 / 10000.0));
+    } else if (pc.src_transfer == 2u) {
+        // Windows scRGB (BT.709 linear, 1.0 = 80 nits) -> HDR10 (BT.2020 PQ)
+        vec3 lin2020 = max(bt709_to_bt2020(rgb), vec3(0.0));
+        return linear_to_pq(lin2020 * (80.0 / 10000.0));
+    } else if (pc.src_transfer == 3u) {
+        // HLG (BT.2020) -> HDR10 (BT.2020 PQ)
+        vec3 lin2020 = hlg_to_linear_bt2020_1000nit(rgb);
+        return linear_to_pq(lin2020);
+    } else if (pc.src_transfer == 4u) {
+        // HDR10 PQ -> SDR (Reinhard tone-map anchored at 203 nits)
+        vec3 lin2020 = pq_to_linear(rgb) * (10000.0 / 203.0);
+        vec3 lin709 = max(bt2020_to_bt709(lin2020), vec3(0.0));
+        vec3 mapped = lin709 / (1.0 + lin709);
+        return linear_to_srgb(mapped);
+    } else if (pc.src_transfer == 5u) {
+        // scRGB (80 nits) -> SDR (Reinhard tone-map)
+        vec3 lin709 = max(rgb * (80.0 / 203.0), vec3(0.0));
+        vec3 mapped = lin709 / (1.0 + lin709);
+        return linear_to_srgb(mapped);
+    }
+    return clamp(rgb, 0.0, 1.0);
+}
+
 vec3 rgb_to_yuv(vec3 rgb) {
-    if (pc.color_mode == 1u) {
-        float y  = (16.0 / 255.0) + (219.0 / 255.0) * (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b);
-        float cb = 0.5 + (224.0 / 255.0) * (-0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b);
-        float cr = 0.5 + (224.0 / 255.0) * ( 0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b);
+    if (pc.color_mode == 3u) {
+        // ITU-R BT.2020 Non-Constant Luminance (Limited / Studio Range)
+        float y_raw  =  0.262700 * rgb.r + 0.678000 * rgb.g + 0.059300 * rgb.b;
+        float cb_raw = -0.139630 * rgb.r - 0.360370 * rgb.g + 0.500000 * rgb.b;
+        float cr_raw =  0.500000 * rgb.r - 0.459786 * rgb.g - 0.040214 * rgb.b;
+#ifdef FMT_P010
+        // Exact 10-bit P010 studio swing: Y in [64..940]<<6, UV in [64..960]<<6 (mid 512<<6)
+        float y  = (4096.0 / 65535.0) + (56064.0 / 65535.0) * y_raw;
+        float cb = (32768.0 / 65535.0) + (57344.0 / 65535.0) * cb_raw;
+        float cr = (32768.0 / 65535.0) + (57344.0 / 65535.0) * cr_raw;
+#else
+        float y  = (16.0 / 255.0) + (219.0 / 255.0) * y_raw;
+        float cb = 0.5 + (224.0 / 255.0) * cb_raw;
+        float cr = 0.5 + (224.0 / 255.0) * cr_raw;
+#endif
+        return clamp(vec3(y, cb, cr), 0.0, 1.0);
+    } else if (pc.color_mode == 1u) {
+        float y_raw  =  0.212600 * rgb.r + 0.715200 * rgb.g + 0.072200 * rgb.b;
+        float cb_raw = -0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b;
+        float cr_raw =  0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b;
+#ifdef FMT_P010
+        float y  = (4096.0 / 65535.0) + (56064.0 / 65535.0) * y_raw;
+        float cb = (32768.0 / 65535.0) + (57344.0 / 65535.0) * cb_raw;
+        float cr = (32768.0 / 65535.0) + (57344.0 / 65535.0) * cr_raw;
+#else
+        float y  = (16.0 / 255.0) + (219.0 / 255.0) * y_raw;
+        float cb = 0.5 + (224.0 / 255.0) * cb_raw;
+        float cr = 0.5 + (224.0 / 255.0) * cr_raw;
+#endif
         return clamp(vec3(y, cb, cr), 0.0, 1.0);
     } else if (pc.color_mode == 2u) {
         float y  = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
@@ -53,14 +179,10 @@ vec3 apply_cursor(vec3 rgb, uint x, uint y) {
     if (dx < -1 || dx > 20 || dy < -1 || dy > 26) {
         return rgb;
     }
-    // Crisp arrow silhouette:
-    //   body: dy in [0..22], 0 <= dx <= dy * 0.72, and cut-out notch on bottom right
-    //   tail: dy in [16..24], narrow diagonal stem
     bool inside_head = (dy >= 0 && dy <= 18 && dx >= 0 && float(dx) <= float(dy) * 0.78 && (dy <= 14 || float(dx) <= 13.0 - float(dy - 14) * 1.4));
     bool inside_tail = (dy >= 13 && dy <= 23 && float(dx) >= float(dy) * 0.30 + 0.5 && float(dx) <= float(dy) * 0.30 + 4.0);
     bool fill = inside_head || inside_tail;
 
-    // 1px dark outline around arrow for high contrast on both light and dark UIs
     bool outline = false;
     if (!fill) {
         int odx[4] = int[4](-1, 1, 0, 0);
@@ -76,13 +198,17 @@ vec3 apply_cursor(vec3 rgb, uint x, uint y) {
             }
         }
     }
-    if (fill) return vec3(1.0, 1.0, 1.0);
-    if (outline) return vec3(0.05, 0.05, 0.08);
+    if (fill) {
+        // In HDR10 PQ output, draw cursor at 203-nit reference white instead of 10,000-nit peak.
+        return pc.color_mode == 3u ? vec3(SDR_WHITE_PQ) : vec3(1.0, 1.0, 1.0);
+    }
+    if (outline) {
+        return pc.color_mode == 3u ? vec3(0.05) : vec3(0.05, 0.05, 0.08);
+    }
     return rgb;
 }
 
 vec3 fetch_rgb(uint x, uint y) {
-    // Aspect-preserving fit inside dst_w x dst_h (letterbox/pillarbox black if ratios differ).
     float dst_wf = float(pc.dst_w);
     float dst_hf = float(pc.dst_h);
     float src_wf = float(pc.src_w);
@@ -105,6 +231,7 @@ vec3 fetch_rgb(uint x, uint y) {
     if (pc.swizzle_mode == 1u) {
         rgb = rgb.bgr;
     }
+    rgb = convert_transfer(rgb);
     return apply_cursor(rgb, x, y);
 }
 

@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender};
-use waydeck_proto::{AudioFrameDuration, DisconnectReason, HapticFeedback, InputEvent, PixelFormat, VideoCodec};
+use waydeck_proto::{
+    AudioFrameDuration, DisconnectReason, HapticFeedback, HdrMetadata, InputEvent, PixelFormat,
+    VideoCodec,
+};
 use tracing::info;
 
 use crate::audio::{AudioSessionCrypto, MoonlightAudioSender};
@@ -444,6 +447,10 @@ impl MoonlightServer {
 
     pub fn send_haptic_feedback(&self, feedback: HapticFeedback) {
         self.control.send_rumble(feedback);
+    }
+
+    pub fn send_hdr_mode(&self, enabled: bool, metadata: HdrMetadata) {
+        self.control.send_hdr_mode(enabled, metadata);
     }
 
     pub fn poll_events(&self) -> Vec<MoonlightEvent> {

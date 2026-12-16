@@ -2,7 +2,9 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use std::os::fd::RawFd;
 
 use anyhow::{anyhow, bail, Result};
-use waydeck_proto::{PixelFormat, VideoCodec, VideoFrameFlags};
+use waydeck_proto::{HdrMetadata, PixelFormat, VideoCodec, VideoFrameFlags};
+
+use crate::compositor::SurfaceColorSpace;
 
 mod ffi;
 mod vulkan;
@@ -87,6 +89,7 @@ pub struct DmabufDescriptor {
     pub offsets: [u32; 4],
     pub strides: [u32; 4],
     pub sync_fd: Option<RawFd>,
+    pub color_space: SurfaceColorSpace,
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +228,34 @@ impl VideoEncoder {
         }
         self.cfg.bitrate_kbps = bitrate_kbps;
         Ok(())
+    }
+
+    pub fn set_hdr_metadata(&mut self, meta: Option<HdrMetadata>) {
+        let c_meta = meta.map(|m| ffi::PlHdrMetadata {
+            primaries_x: [
+                m.display_primaries[0].0,
+                m.display_primaries[1].0,
+                m.display_primaries[2].0,
+            ],
+            primaries_y: [
+                m.display_primaries[0].1,
+                m.display_primaries[1].1,
+                m.display_primaries[2].1,
+            ],
+            white_point_x: m.white_point.0,
+            white_point_y: m.white_point.1,
+            max_display_luminance: m.max_display_luminance,
+            min_display_luminance: m.min_display_luminance,
+            max_content_light_level: m.max_content_light_level,
+            max_frame_average_light_level: m.max_frame_average_light_level,
+        });
+        match &mut self.inner {
+            InnerEncoder::Vulkan(vk) => vk.set_hdr_metadata(c_meta),
+            InnerEncoder::Vaapi(ptr) => match c_meta {
+                Some(m) => unsafe { ffi::pl_vaapi_enc_set_hdr_metadata(*ptr, &m) },
+                None => unsafe { ffi::pl_vaapi_enc_set_hdr_metadata(*ptr, std::ptr::null()) },
+            },
+        }
     }
 
     fn base_frame_flags(&self, is_keyframe: bool) -> VideoFrameFlags {

@@ -344,3 +344,35 @@ fn full_moonlight_pairing_rtsp_video_and_audio_e2e() {
     server.shutdown();
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[test]
+fn moonlight_hdr_info_payload_layout() {
+    use waydeck_compat_moonlight::control::encode_hdr_info_payload;
+    use waydeck_proto::HdrMetadata;
+
+    let meta = HdrMetadata::default_bt2020_1000nit();
+    let enabled_bytes = encode_hdr_info_payload(true, meta);
+    assert_eq!(enabled_bytes.len(), 27);
+    assert_eq!(enabled_bytes[0], 1);
+    // R primary: (35400, 14600)
+    assert_eq!(u16::from_le_bytes([enabled_bytes[1], enabled_bytes[2]]), 35400);
+    assert_eq!(u16::from_le_bytes([enabled_bytes[3], enabled_bytes[4]]), 14600);
+    // G primary: (8500, 39850)
+    assert_eq!(u16::from_le_bytes([enabled_bytes[5], enabled_bytes[6]]), 8500);
+    assert_eq!(u16::from_le_bytes([enabled_bytes[7], enabled_bytes[8]]), 39850);
+    // B primary: (6550, 2300)
+    assert_eq!(u16::from_le_bytes([enabled_bytes[9], enabled_bytes[10]]), 6550);
+    assert_eq!(u16::from_le_bytes([enabled_bytes[11], enabled_bytes[12]]), 2300);
+    // D65 white point: (15635, 16450)
+    assert_eq!(u16::from_le_bytes([enabled_bytes[13], enabled_bytes[14]]), 15635);
+    assert_eq!(u16::from_le_bytes([enabled_bytes[15], enabled_bytes[16]]), 16450);
+    // Mastering luminance + CLL/FALL
+    assert_eq!(u16::from_le_bytes([enabled_bytes[17], enabled_bytes[18]]), 1000);
+    assert_eq!(u16::from_le_bytes([enabled_bytes[19], enabled_bytes[20]]), 50);
+    assert_eq!(u16::from_le_bytes([enabled_bytes[21], enabled_bytes[22]]), 1000);
+    assert_eq!(u16::from_le_bytes([enabled_bytes[23], enabled_bytes[24]]), 400);
+    assert_eq!(u16::from_le_bytes([enabled_bytes[25], enabled_bytes[26]]), 400);
+
+    let disabled_bytes = encode_hdr_info_payload(false, meta);
+    assert_eq!(disabled_bytes, [0u8; 27]);
+}

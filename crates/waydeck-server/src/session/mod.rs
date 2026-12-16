@@ -10,7 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use waydeck_compat_moonlight::{MoonlightAppEntry, MoonlightConfig, MoonlightPorts};
 use waydeck_proto::{
-    AppLifecycleState, AppStatus, PixelFormat, ServerCapabilities, ServerTelemetry, VideoCodec,
+    AppLifecycleState, AppStatus, HdrMetadata, PixelFormat, ServerCapabilities, ServerTelemetry,
+    VideoCodec,
 };
 use waydeck_sync::{
     now_us, AdaptiveLinkConfig, AdaptiveLinkController, FramePacer, PacingMode, PllConfig,
@@ -593,6 +594,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
     let mut need_idr = true;
     let mut ever_got_wayland_frame = false;
     let mut compositor_waiting_commit = false;
+    let mut active_hdr_metadata: Option<HdrMetadata> = None;
 
     // WAN / low-bitrate adaptive control & IDR storm guard state
     let mut last_idr_sent_us = 0u64;
@@ -622,6 +624,10 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         if let Some(sess) = active_session.take() {
                             info!(session_id = sess.session_id, "Web UI stopped active session");
                             encoder = None;
+                            active_hdr_metadata = None;
+                            if let Some(ref comp) = compositor {
+                                comp.set_hdr_mode(false);
+                            }
                             if cfg.audio_mode != AudioSourceMode::PipeWire {
                                 audio_pipeline = None;
                             }
@@ -724,7 +730,8 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                                         pixel_format: sess.pixel_format,
                                     };
                                     match VideoEncoder::new(enc_cfg) {
-                                        Ok(new_enc) => {
+                                        Ok(mut new_enc) => {
+                                            new_enc.set_hdr_metadata(active_hdr_metadata);
                                             if let Some(ref comp) = compositor {
                                                 comp.resize_output(
                                                     new_w,
@@ -787,6 +794,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             match ev {
                 TransportEvent::SessionStarted(sess) => {
                     let (eff_w, eff_h) = active_resolution_preset.resolve(sess.width, sess.height);
+                    let is_hdr = sess.pixel_format.is_hdr();
                     info!(
                         session_id = sess.session_id,
                         client = %sess.client_name,
@@ -794,6 +802,9 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         effective_res = format!("{eff_w}x{eff_h}"),
                         resolution_preset = active_resolution_preset.as_str(),
                         fps = format!("{}/{}", sess.fps_num, sess.fps_den),
+                        codec = ?sess.codec,
+                        pixel_format = ?sess.pixel_format,
+                        hdr = is_hdr,
                         bitrate_kbps = sess.bitrate_kbps,
                         pll_enabled = sess.capabilities.vsync_phase_feedback && !cfg.force_fixed_pacing,
                         "activating streaming pipeline for session"
@@ -801,6 +812,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
 
                     if let Some(ref comp) = compositor {
                         comp.resize_output(eff_w, eff_h, sess.fps_num, sess.fps_den);
+                        comp.set_hdr_mode(is_hdr);
                     }
 
                     let enc_cfg = EncoderConfig {
@@ -816,7 +828,16 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         pixel_format: sess.pixel_format,
                     };
                     match VideoEncoder::new(enc_cfg) {
-                        Ok(enc) => {
+                        Ok(mut enc) => {
+                            if is_hdr {
+                                let default_meta = HdrMetadata::default_bt2020_1000nit();
+                                enc.set_hdr_metadata(Some(default_meta));
+                                let _ = transport_dyn.send_hdr_mode(true, default_meta);
+                                active_hdr_metadata = Some(default_meta);
+                            } else {
+                                enc.set_hdr_metadata(None);
+                                active_hdr_metadata = None;
+                            }
                             if let Some(ref disc) = discovery {
                                 let gname = enc.gpu_name().to_owned();
                                 let cname = enc.codec_name().to_owned();
@@ -952,6 +973,10 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         info!(session_id, ?reason, "tearing down session pipeline");
                         active_session = None;
                         encoder = None;
+                        active_hdr_metadata = None;
+                        if let Some(ref comp) = compositor {
+                            comp.set_hdr_mode(false);
+                        }
                         // Keep PipeWire virtual sink alive if in PipeWire mode so any running game
                         // never fails over to the host desktop speakers!
                         if cfg.audio_mode != AudioSourceMode::PipeWire {
@@ -1253,6 +1278,26 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         ever_got_wayland_frame = true;
                         compositor_waiting_commit = false;
                         comp.drain_frame_notify();
+                        if active_session
+                            .as_ref()
+                            .is_some_and(|s| s.pixel_format.is_hdr())
+                        {
+                            let desired_meta = captured
+                                .hdr_metadata()
+                                .unwrap_or_else(HdrMetadata::default_bt2020_1000nit);
+                            if active_hdr_metadata != Some(desired_meta) {
+                                enc.set_hdr_metadata(Some(desired_meta));
+                                let _ = transport_dyn.send_hdr_mode(true, desired_meta);
+                                active_hdr_metadata = Some(desired_meta);
+                                info!(
+                                    color_space = ?captured.color_space(),
+                                    max_nits = desired_meta.max_display_luminance,
+                                    max_cll = desired_meta.max_content_light_level,
+                                    max_fall = desired_meta.max_frame_average_light_level,
+                                    "updated live HDR10 mastering metadata"
+                                );
+                            }
+                        }
                         let committed_us = captured.committed_us();
                         match captured {
                             CapturedFrame::Dmabuf { release_token, .. } => {
@@ -1276,6 +1321,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                                 stride,
                                 drm_fourcc,
                                 committed_us,
+                                ..
                             } => match enc.encode_shm(
                                 frame_id,
                                 &pixels,

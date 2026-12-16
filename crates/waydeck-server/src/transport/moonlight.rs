@@ -7,8 +7,8 @@ use waydeck_compat_moonlight::{
     MoonlightConfig, MoonlightEvent, MoonlightServer,
 };
 use waydeck_proto::{
-    AppLifecycleState, AppList, AppStatus, HapticFeedback, InputEvent, ServerCapabilities,
-    ServerTelemetry,
+    AppLifecycleState, AppList, AppStatus, HapticFeedback, HdrMetadata, InputEvent,
+    ServerCapabilities, ServerTelemetry,
 };
 
 use crate::encode::EncodedVideoFrame;
@@ -91,6 +91,11 @@ impl SessionTransport for MoonlightTransport {
 
     fn send_haptic_feedback(&self, feedback: HapticFeedback) -> Result<()> {
         self.server.send_haptic_feedback(feedback);
+        Ok(())
+    }
+
+    fn send_hdr_mode(&self, enabled: bool, metadata: HdrMetadata) -> Result<()> {
+        self.server.send_hdr_mode(enabled, metadata);
         Ok(())
     }
 

@@ -41,6 +41,17 @@ typedef struct {
     uint64_t encode_us;
 } PlEncodedPacket;
 
+typedef struct {
+    uint16_t primaries_x[3]; /* RGB order, normalized to 50,000 */
+    uint16_t primaries_y[3];
+    uint16_t white_point_x;
+    uint16_t white_point_y;
+    uint16_t max_display_luminance; /* nits */
+    uint16_t min_display_luminance; /* 1/10000th nit */
+    uint16_t max_content_light_level; /* nits */
+    uint16_t max_frame_average_light_level; /* nits */
+} PlHdrMetadata;
+
 typedef struct PlAvVkContext PlAvVkContext;
 
 /* Pure FFmpeg Vulkan HWDevice/HWFrames/AVCodecContext wrapper (no vulkan-headers needed).
@@ -77,6 +88,7 @@ int pl_avvk_encode_frame(
 );
 
 int pl_avvk_set_bitrate(PlAvVkContext *ctx, uint32_t bitrate_kbps);
+void pl_avvk_set_hdr_metadata(PlAvVkContext *ctx, const PlHdrMetadata *meta);
 void pl_encoded_packet_free(PlEncodedPacket *pkt);
 
 #ifdef __cplusplus

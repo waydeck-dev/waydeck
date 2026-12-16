@@ -34,12 +34,14 @@
 
 ## 核心特性
 
-- **无需显示器** — 服务端无需连接物理屏幕或显卡欺骗器即可直接启动并串流，同时不影响宿主机日常使用。
-- **适配任意设备分辨率与刷新率** — 无论是 Mac、iPhone，还是安卓手机、平板，都能自动按客户端的原生分辨率和刷新率进行渲染与串流，画面清晰流畅。
-- **高性能、低延迟** — 专注优化游戏体验，提供顺滑的画面节奏、跟手的键鼠与手柄操作（支持震动反馈）以及低延迟音频。
-- **兼容 Moonlight 客户端** — 直接支持 macOS、Windows、Linux、iOS、Android 与电视端 Moonlight 接入，开箱即用。
-- **内置网页配对与管理** — 可通过浏览器轻松完成设备配对、查看运行状态以及管理可启动的应用。
-- **游戏与桌面按需切换** — 支持直接进入 Steam Big Picture 大屏模式、单个游戏，或完整的 Linux 桌面会话。
+- **无需显示器** — 基于 Smithay 的无头 Wayland + XWayland 合成器，支持零拷贝 DMA-BUF（`linux-dmabuf-v1` / `linux-drm-syncobj-v1`），完全隔离且不干扰宿主机桌面。
+- **端到端 HDR10 与色彩管理** — 完整实现 Wayland `wp_color_manager_v1`（SDR、HDR10 PQ、Windows scRGB、HLG），配合 10-bit P010 GPU 硬编与实时 Moonlight HDR 元数据信令。
+- **自适应分辨率与弱网优化** — 自动适配任意设备原生分辨率与刷新率（或调优预设），支持 Vulkan / VAAPI 硬件编码、自适应码率（ABR）与 WAN 抗抖动保护。
+- **兼容 Moonlight 客户端** — 开箱即用支持 macOS、Windows、Linux、iOS、Android 与电视端 Moonlight，支持自定义封面与系统图标生成。
+- **音频与外设隔离** — 独立 PipeWire + Opus 虚拟音频、支持 `FF_RUMBLE` 震动的虚拟 Xbox 360 手柄、`bwrap` 宿主机手柄隔离以及软件光标自动隐藏。
+- **内置 WebUI 与插件体系** — 内嵌 Vue 3 管理后台（`http://127.0.0.1:47990/`），支持 PIN 配对、参数调优、应用热加载与插件在线安装管理。
+
+完整特性与技术细节请参阅 **[docs/FEATURES.zh.md](docs/FEATURES.zh.md)**。
 
 ## 快速上手
 

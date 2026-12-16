@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender};
-use waydeck_proto::{GamepadButtons, GamepadState, HapticFeedback, InputEvent, KeyModifiers};
+use waydeck_proto::{
+    GamepadButtons, GamepadState, HapticFeedback, HdrMetadata, InputEvent, KeyModifiers,
+};
 use rusty_enet::{Event, Host, HostSettings, Packet, PacketKind, PeerID};
 use tracing::{debug, info, warn};
 
@@ -17,6 +19,7 @@ use crate::keymap::{ascii_char_to_evdev, vk_to_evdev};
 const PTYPE_ENCRYPTED_V2: u16 = 0x0001;
 const PTYPE_RUMBLE_DATA: u16 = 0x010b;
 const PTYPE_TERMINATION: u16 = 0x0109;
+const PTYPE_HDR_INFO: u16 = 0x010e;
 const PTYPE_PERIODIC_PING: u16 = 0x0200;
 const PTYPE_INPUT_DATA: u16 = 0x0206;
 const PTYPE_RFI_REQUEST: u16 = 0x0301;
@@ -60,13 +63,42 @@ pub struct ControlCryptoConfig {
 
 enum OutgoingControlMsg {
     Rumble(HapticFeedback),
+    HdrInfo {
+        enabled: bool,
+        metadata: HdrMetadata,
+    },
     Terminate,
+}
+
+/// Encodes the 27-byte Sunshine/Moonlight `PTYPE_HDR_INFO` (`0x010e`) payload:
+/// `[enabled: u8, displayPrimaries[3]: 6*u16 LE, whitePoint: 2*u16 LE, maxDisplayLum: u16 LE,
+///   minDisplayLum: u16 LE, maxCLL: u16 LE, maxFALL: u16 LE, maxFullFrameLum: u16 LE]`.
+pub fn encode_hdr_info_payload(enabled: bool, meta: HdrMetadata) -> [u8; 27] {
+    let mut payload = [0u8; 27];
+    payload[0] = u8::from(enabled);
+    if enabled {
+        payload[1..3].copy_from_slice(&meta.display_primaries[0].0.to_le_bytes());
+        payload[3..5].copy_from_slice(&meta.display_primaries[0].1.to_le_bytes());
+        payload[5..7].copy_from_slice(&meta.display_primaries[1].0.to_le_bytes());
+        payload[7..9].copy_from_slice(&meta.display_primaries[1].1.to_le_bytes());
+        payload[9..11].copy_from_slice(&meta.display_primaries[2].0.to_le_bytes());
+        payload[11..13].copy_from_slice(&meta.display_primaries[2].1.to_le_bytes());
+        payload[13..15].copy_from_slice(&meta.white_point.0.to_le_bytes());
+        payload[15..17].copy_from_slice(&meta.white_point.1.to_le_bytes());
+        payload[17..19].copy_from_slice(&meta.max_display_luminance.to_le_bytes());
+        payload[19..21].copy_from_slice(&meta.min_display_luminance.to_le_bytes());
+        payload[21..23].copy_from_slice(&meta.max_content_light_level.to_le_bytes());
+        payload[23..25].copy_from_slice(&meta.max_frame_average_light_level.to_le_bytes());
+        payload[25..27].copy_from_slice(&meta.max_full_frame_luminance.to_le_bytes());
+    }
+    payload
 }
 
 /// ENet UDP Control & Input server (default port 47999).
 pub struct MoonlightControlServer {
     local_addr: SocketAddr,
     crypto: Arc<Mutex<Option<ControlCryptoConfig>>>,
+    pending_hdr: Arc<Mutex<Option<(bool, HdrMetadata)>>>,
     out_tx: Sender<OutgoingControlMsg>,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -84,10 +116,12 @@ impl MoonlightControlServer {
         socket.set_nonblocking(true)?;
 
         let crypto = Arc::new(Mutex::new(None));
+        let pending_hdr = Arc::new(Mutex::new(None));
         let (out_tx, out_rx) = crossbeam_channel::unbounded::<OutgoingControlMsg>();
         let running = Arc::new(AtomicBool::new(true));
 
         let loop_crypto = Arc::clone(&crypto);
+        let loop_hdr = Arc::clone(&pending_hdr);
         let loop_running = Arc::clone(&running);
 
         let thread = thread::Builder::new()
@@ -96,6 +130,7 @@ impl MoonlightControlServer {
                 control_enet_loop(
                     socket,
                     loop_crypto,
+                    loop_hdr,
                     out_rx,
                     input_tx,
                     signal_tx,
@@ -106,6 +141,7 @@ impl MoonlightControlServer {
         Ok(Self {
             local_addr,
             crypto,
+            pending_hdr,
             out_tx,
             running,
             thread: Some(thread),
@@ -123,10 +159,18 @@ impl MoonlightControlServer {
     pub fn clear_session(&self) {
         let _ = self.out_tx.send(OutgoingControlMsg::Terminate);
         *self.crypto.lock().unwrap() = None;
+        *self.pending_hdr.lock().unwrap() = None;
     }
 
     pub fn send_rumble(&self, feedback: HapticFeedback) {
         let _ = self.out_tx.send(OutgoingControlMsg::Rumble(feedback));
+    }
+
+    pub fn send_hdr_mode(&self, enabled: bool, metadata: HdrMetadata) {
+        *self.pending_hdr.lock().unwrap() = Some((enabled, metadata));
+        let _ = self
+            .out_tx
+            .send(OutgoingControlMsg::HdrInfo { enabled, metadata });
     }
 
     pub fn shutdown(&self) {
@@ -146,6 +190,7 @@ impl Drop for MoonlightControlServer {
 fn control_enet_loop(
     socket: UdpSocket,
     crypto: Arc<Mutex<Option<ControlCryptoConfig>>>,
+    pending_hdr: Arc<Mutex<Option<(bool, HdrMetadata)>>>,
     out_rx: Receiver<OutgoingControlMsg>,
     input_tx: Sender<Vec<InputEvent>>,
     signal_tx: Sender<ControlSignal>,
@@ -194,6 +239,21 @@ fn control_enet_loop(
                         let _ = peer.send(0, &Packet::new(wire, PacketKind::Reliable));
                     }
                 }
+                OutgoingControlMsg::HdrInfo { enabled, metadata } => {
+                    let payload = encode_hdr_info_payload(enabled, metadata);
+                    if let Some(wire) =
+                        encode_control_packet(PTYPE_HDR_INFO, &payload, crypto_opt, &mut tx_seq)
+                    {
+                        let peer = host.peer_mut(peer_id);
+                        let _ = peer.send(0, &Packet::new(wire, PacketKind::Reliable));
+                        debug!(
+                            enabled,
+                            max_nits = metadata.max_display_luminance,
+                            max_cll = metadata.max_content_light_level,
+                            "sent Moonlight PTYPE_HDR_INFO"
+                        );
+                    }
+                }
                 OutgoingControlMsg::Terminate => {
                     // Graceful termination HRESULT 0x80030023 (big-endian)
                     let payload = 0x8003_0023u32.to_be_bytes();
@@ -230,6 +290,24 @@ fn control_enet_loop(
                             logged_inputs = 0;
                             if let Some(a) = addr {
                                 let _ = signal_tx.send(ControlSignal::ClientConnected(a));
+                            }
+                            // Immediately push cached HDR state if the session negotiated HDR before ENet connected.
+                            if let Some((enabled, metadata)) = *pending_hdr.lock().unwrap() {
+                                let crypto_opt = *crypto.lock().unwrap();
+                                let payload = encode_hdr_info_payload(enabled, metadata);
+                                if let Some(wire) = encode_control_packet(
+                                    PTYPE_HDR_INFO,
+                                    &payload,
+                                    crypto_opt,
+                                    &mut tx_seq,
+                                ) {
+                                    let _ = peer.send(0, &Packet::new(wire, PacketKind::Reliable));
+                                    info!(
+                                        enabled,
+                                        max_nits = metadata.max_display_luminance,
+                                        "sent initial Moonlight PTYPE_HDR_INFO on control connect"
+                                    );
+                                }
                             }
                         }
                         Event::Disconnect { peer, .. } => {

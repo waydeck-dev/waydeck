@@ -3,7 +3,8 @@ use std::net::SocketAddr;
 use anyhow::Result;
 use waydeck_proto::{
     AppList, AppStatus, AudioFrameDuration, BitrateHint, DisconnectReason, HapticFeedback,
-    InputEvent, PixelFormat, ServerCapabilities, ServerTelemetry, VideoCodec, VsyncFeedback,
+    HdrMetadata, InputEvent, PixelFormat, ServerCapabilities, ServerTelemetry, VideoCodec,
+    VsyncFeedback,
 };
 
 use crate::encode::EncodedVideoFrame;
@@ -115,6 +116,9 @@ pub trait SessionTransport: Send + Sync {
     fn send_video_frame(&self, frame: &EncodedVideoFrame, fec_m: u16) -> Result<SendVideoStats>;
     fn send_audio_packet(&self, packet: &EncodedAudioPacket) -> Result<()>;
     fn send_haptic_feedback(&self, feedback: HapticFeedback) -> Result<()>;
+    fn send_hdr_mode(&self, _enabled: bool, _metadata: HdrMetadata) -> Result<()> {
+        Ok(())
+    }
     fn send_telemetry(&self, telemetry: ServerTelemetry) -> Result<()>;
     fn send_app_list(&self, peer: SocketAddr, session_id: u16, list: AppList) -> Result<()>;
     fn send_app_status(&self, status: AppStatus) -> Result<()>;

@@ -29,6 +29,7 @@ void pl_vaapi_enc_destroy(PlVaapiEncoder *enc);
 
 const char *pl_vaapi_enc_codec_name(const PlVaapiEncoder *enc);
 int pl_vaapi_enc_set_bitrate(PlVaapiEncoder *enc, uint32_t bitrate_kbps);
+void pl_vaapi_enc_set_hdr_metadata(PlVaapiEncoder *enc, const PlHdrMetadata *meta);
 
 int pl_vaapi_enc_encode_test_pattern(
     PlVaapiEncoder *enc,

@@ -25,6 +25,19 @@ pub struct PlVaapiEncoderConfig {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone)]
+pub struct PlHdrMetadata {
+    pub primaries_x: [u16; 3],
+    pub primaries_y: [u16; 3],
+    pub white_point_x: u16,
+    pub white_point_y: u16,
+    pub max_display_luminance: u16,
+    pub min_display_luminance: u16,
+    pub max_content_light_level: u16,
+    pub max_frame_average_light_level: u16,
+}
+
+#[repr(C)]
 #[derive(Default)]
 pub struct PlEncodedPacket {
     pub data: *mut u8,
@@ -66,6 +79,7 @@ unsafe extern "C" {
         err_buf_len: usize,
     ) -> c_int;
     pub fn pl_avvk_set_bitrate(ctx: *mut c_void, bitrate_kbps: u32) -> c_int;
+    pub fn pl_avvk_set_hdr_metadata(ctx: *mut c_void, meta: *const PlHdrMetadata);
     pub fn pl_encoded_packet_free(pkt: *mut PlEncodedPacket);
 
     pub fn pl_vaapi_enc_create(
@@ -76,6 +90,7 @@ unsafe extern "C" {
     pub fn pl_vaapi_enc_destroy(enc: *mut c_void);
     pub fn pl_vaapi_enc_codec_name(enc: *const c_void) -> *const c_char;
     pub fn pl_vaapi_enc_set_bitrate(enc: *mut c_void, bitrate_kbps: u32) -> c_int;
+    pub fn pl_vaapi_enc_set_hdr_metadata(enc: *mut c_void, meta: *const PlHdrMetadata);
     pub fn pl_vaapi_enc_encode_test_pattern(
         enc: *mut c_void,
         frame_id: u32,

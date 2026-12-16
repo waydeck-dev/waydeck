@@ -49,6 +49,8 @@ pub struct ActiveSessionInfo {
     pub fps_num: u32,
     pub fps_den: u32,
     pub codec: String,
+    pub pixel_format: String,
+    pub hdr: bool,
     pub bitrate_kbps: u32,
 }
 
@@ -65,6 +67,8 @@ impl ActiveSessionInfo {
             fps_num: s.fps_num,
             fps_den: s.fps_den,
             codec: format!("{:?}", s.codec),
+            pixel_format: format!("{:?}", s.pixel_format),
+            hdr: s.pixel_format.is_hdr(),
             bitrate_kbps: s.bitrate_kbps,
         }
     }

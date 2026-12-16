@@ -14,18 +14,61 @@
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixfmt.h>
 
 struct PlVaapiEncoder {
     PlVaapiEncoderConfig cfg;
     char codec_name[64];
     int is_p010;
+    int has_hdr_meta;
+    PlHdrMetadata hdr_meta;
     AVBufferRef *hw_dev_ctx;
     AVBufferRef *hw_frames_ctx;
     AVCodecContext *avctx;
     AVPacket *avpkt;
     AVFrame *sw_frame;
 };
+
+static PlHdrMetadata va_default_hdr_meta(void) {
+    PlHdrMetadata m;
+    m.primaries_x[0] = 35400; m.primaries_y[0] = 14600;
+    m.primaries_x[1] = 8500;  m.primaries_y[1] = 39850;
+    m.primaries_x[2] = 6550;  m.primaries_y[2] = 2300;
+    m.white_point_x = 15635;  m.white_point_y = 16450;
+    m.max_display_luminance = 1000;
+    m.min_display_luminance = 50;
+    m.max_content_light_level = 1000;
+    m.max_frame_average_light_level = 400;
+    return m;
+}
+
+static void va_attach_hdr_side_data(AVFrame *frame, const PlHdrMetadata *meta) {
+    av_frame_remove_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    av_frame_remove_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+
+    AVMasteringDisplayMetadata *mdm = av_mastering_display_metadata_create_side_data(frame);
+    if (mdm) {
+        for (int i = 0; i < 3; i++) {
+            mdm->display_primaries[i][0] = av_make_q(meta->primaries_x[i], 50000);
+            mdm->display_primaries[i][1] = av_make_q(meta->primaries_y[i], 50000);
+        }
+        mdm->white_point[0] = av_make_q(meta->white_point_x, 50000);
+        mdm->white_point[1] = av_make_q(meta->white_point_y, 50000);
+        mdm->max_luminance = av_make_q(meta->max_display_luminance, 1);
+        mdm->min_luminance = av_make_q(meta->min_display_luminance, 10000);
+        mdm->has_primaries = 1;
+        mdm->has_luminance = 1;
+    }
+
+    if (meta->max_content_light_level > 0 || meta->max_frame_average_light_level > 0) {
+        AVContentLightMetadata *cll = av_content_light_metadata_create_side_data(frame);
+        if (cll) {
+            cll->MaxCLL = meta->max_content_light_level;
+            cll->MaxFALL = meta->max_frame_average_light_level;
+        }
+    }
+}
 
 static uint64_t va_mono_us(void) {
     struct timespec ts;
@@ -83,6 +126,11 @@ static int va_open_codec(PlVaapiEncoder *enc, char *err_buf, size_t err_buf_len)
         new_avctx->colorspace = AVCOL_SPC_BT470BG;
         new_avctx->color_primaries = AVCOL_PRI_BT470BG;
         new_avctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+    } else if (cfg->pixel_format == PL_PIXFMT_P010_BT2020) {
+        new_avctx->color_range = AVCOL_RANGE_MPEG;
+        new_avctx->colorspace = AVCOL_SPC_BT2020_NCL;
+        new_avctx->color_primaries = AVCOL_PRI_BT2020;
+        new_avctx->color_trc = AVCOL_TRC_SMPTE2084;
     } else {
         new_avctx->color_range = AVCOL_RANGE_MPEG;
         new_avctx->colorspace = AVCOL_SPC_BT709;
@@ -133,6 +181,10 @@ PlVaapiEncoder *pl_vaapi_enc_create(
     enc->cfg = *cfg;
     enc->is_p010 = (cfg->pixel_format == PL_PIXFMT_P010_BT709 ||
                     cfg->pixel_format == PL_PIXFMT_P010_BT2020);
+    if (cfg->pixel_format == PL_PIXFMT_P010_BT2020) {
+        enc->has_hdr_meta = 1;
+        enc->hdr_meta = va_default_hdr_meta();
+    }
 
     const char *dev_path = (cfg->drm_device && cfg->drm_device[0])
         ? cfg->drm_device
@@ -253,6 +305,9 @@ static int upload_and_encode_sw(
     hw->colorspace = enc->avctx->colorspace;
     hw->color_primaries = enc->avctx->color_primaries;
     hw->color_trc = enc->avctx->color_trc;
+    if (enc->has_hdr_meta) {
+        va_attach_hdr_side_data(hw, &enc->hdr_meta);
+    }
     if (force_idr) {
         hw->pict_type = AV_PICTURE_TYPE_I;
         hw->flags |= AV_FRAME_FLAG_KEY;
@@ -399,4 +454,14 @@ int pl_vaapi_enc_encode_shm(
     }
     uint64_t prep_us = va_mono_us() - t0;
     return upload_and_encode_sw(enc, pts_us, force_idr, prep_us, out_pkt, err_buf, err_buf_len);
+}
+
+void pl_vaapi_enc_set_hdr_metadata(PlVaapiEncoder *enc, const PlHdrMetadata *meta) {
+    if (!enc) return;
+    if (meta) {
+        enc->hdr_meta = *meta;
+        enc->has_hdr_meta = 1;
+    } else {
+        enc->has_hdr_meta = 0;
+    }
 }

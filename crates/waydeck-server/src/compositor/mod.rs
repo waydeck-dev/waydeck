@@ -1,3 +1,5 @@
+pub mod color_management;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -10,8 +12,10 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::Sender as CbSender;
-use waydeck_proto::InputEvent;
+use waydeck_proto::{HdrMetadata, InputEvent};
 use waydeck_sync::now_us;
+
+pub use color_management::{ColorManagementHandler, ColorManagementState, SurfaceColorSpace, SurfaceColorState};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer as AllocBuffer, Format as DrmFormat, Fourcc, Modifier};
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
@@ -125,6 +129,8 @@ pub enum CapturedFrame {
         offsets: [u32; 4],
         strides: [u32; 4],
         sync_fd: Option<OwnedFd>,
+        color_space: SurfaceColorSpace,
+        hdr_metadata: Option<HdrMetadata>,
         committed_us: u64,
         release_token: u64,
     },
@@ -134,6 +140,8 @@ pub enum CapturedFrame {
         height: u32,
         stride: u32,
         drm_fourcc: u32,
+        color_space: SurfaceColorSpace,
+        hdr_metadata: Option<HdrMetadata>,
         committed_us: u64,
     },
 }
@@ -142,6 +150,18 @@ impl CapturedFrame {
     pub fn committed_us(&self) -> u64 {
         match self {
             Self::Dmabuf { committed_us, .. } | Self::Shm { committed_us, .. } => *committed_us,
+        }
+    }
+
+    pub fn color_space(&self) -> SurfaceColorSpace {
+        match self {
+            Self::Dmabuf { color_space, .. } | Self::Shm { color_space, .. } => *color_space,
+        }
+    }
+
+    pub fn hdr_metadata(&self) -> Option<HdrMetadata> {
+        match self {
+            Self::Dmabuf { hdr_metadata, .. } | Self::Shm { hdr_metadata, .. } => *hdr_metadata,
         }
     }
 
@@ -156,6 +176,7 @@ impl CapturedFrame {
                 offsets,
                 strides,
                 sync_fd,
+                color_space,
                 ..
             } => {
                 let mut raw_fds = [-1; 4];
@@ -172,6 +193,7 @@ impl CapturedFrame {
                     offsets: *offsets,
                     strides: *strides,
                     sync_fd: sync_fd.as_ref().map(|f| f.as_raw_fd()),
+                    color_space: *color_space,
                 })
             }
             Self::Shm { .. } => None,
@@ -195,6 +217,7 @@ enum CompositorCmd {
         fps_num: u32,
         fps_den: u32,
     },
+    SetHdrMode(bool),
     ClearFrames,
     Shutdown,
 }
@@ -319,6 +342,12 @@ impl HeadlessCompositorHandle {
         });
     }
 
+    /// Toggles HDR10 capability on the virtual Wayland output (`wp_color_manager_v1`),
+    /// notifying clients via `image_description_changed` and `preferred_changed`.
+    pub fn set_hdr_mode(&self, enabled: bool) {
+        let _ = self.cmd_tx.send(CompositorCmd::SetHdrMode(enabled));
+    }
+
     /// Releases the DMA-BUF lease and immediately fires `wl_surface.frame` + presentation
     /// callbacks in the same Wayland socket flush so double-buffered compositors (KWin 6)
     /// always have a free swapchain buffer ready when they wake up.
@@ -379,6 +408,8 @@ struct StoredDmabuf {
     buffer: WlBuffer,
     acquire_point: Option<DrmSyncPoint>,
     release_point: Option<DrmSyncPoint>,
+    color_space: SurfaceColorSpace,
+    hdr_metadata: Option<HdrMetadata>,
     committed_us: u64,
 }
 
@@ -389,6 +420,8 @@ struct StoredShm {
     height: u32,
     stride: u32,
     drm_fourcc: u32,
+    color_space: SurfaceColorSpace,
+    hdr_metadata: Option<HdrMetadata>,
     committed_us: u64,
 }
 
@@ -825,6 +858,7 @@ struct CompositorStateInner {
     _viewporter_state: ViewporterState,
     _single_pixel_buffer_state: SinglePixelBufferState,
     _presentation_state: PresentationState,
+    color_management_state: ColorManagementState,
     _output_manager_state: OutputManagerState,
     seat_state: SeatState<Self>,
     data_device_state: DataDeviceState,
@@ -1225,6 +1259,8 @@ impl CompositorStateInner {
                         height: shm.height,
                         stride: shm.stride,
                         drm_fourcc: shm.drm_fourcc,
+                        color_space: shm.color_space,
+                        hdr_metadata: shm.hdr_metadata,
                         committed_us: now_us(),
                     });
                 }
@@ -1293,6 +1329,8 @@ impl CompositorStateInner {
                     offsets,
                     strides,
                     sync_fd,
+                    color_space: stored.color_space,
+                    hdr_metadata: stored.hdr_metadata,
                     committed_us: stored.committed_us,
                     release_token: token,
                 })
@@ -1305,6 +1343,8 @@ impl CompositorStateInner {
                     height: shm.height,
                     stride: shm.stride,
                     drm_fourcc: shm.drm_fourcc,
+                    color_space: shm.color_space,
+                    hdr_metadata: shm.hdr_metadata,
                     committed_us: shm.committed_us,
                 });
                 Some(CapturedFrame::Shm {
@@ -1313,6 +1353,8 @@ impl CompositorStateInner {
                     height: shm.height,
                     stride: shm.stride,
                     drm_fourcc: shm.drm_fourcc,
+                    color_space: shm.color_space,
+                    hdr_metadata: shm.hdr_metadata,
                     committed_us: shm.committed_us,
                 })
             }
@@ -1570,6 +1612,8 @@ impl CompositorHandler for CompositorStateInner {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.color_management_state.on_surface_commit(surface);
+
         // Track cursor surface commits so XWayland/Wine/SDL blank (all-alpha-0) cursor pixmaps
         // hide our GPU software cursor cleanly during fullscreen gameplay.
         if self.cursor_surface.as_ref() == Some(surface) {
@@ -1629,12 +1673,22 @@ impl CompositorHandler for CompositorStateInner {
 
         let committed_us = now_us();
         let active_root = root.clone();
+        let root_color_state = self.color_management_state.surface_color_state(&active_root);
+        let cm_state_ref = &self.color_management_state;
         let min_subsurface_w = (self.output_size.w.max(256) as u32) / 2;
         let min_subsurface_h = (self.output_size.h.max(256) as u32) / 2;
         let mut best_frame: Option<(u64, LatestSurfaceFrame)> = None;
 
         let mut inspect_surface = |surf: &WlSurface, is_root_surf: bool| {
             let mut extracted: Option<(u64, LatestSurfaceFrame)> = None;
+            let surf_color = cm_state_ref.surface_color_state(surf);
+            let color_state = if surf_color.color_space != SurfaceColorSpace::Sdr
+                || surf_color.hdr_metadata.is_some()
+            {
+                surf_color
+            } else {
+                root_color_state
+            };
             with_states(surf, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let Some(BufferAssignment::NewBuffer(buf)) = attrs.current().buffer.take() else {
@@ -1667,6 +1721,8 @@ impl CompositorHandler for CompositorStateInner {
                             buffer: buf,
                             acquire_point,
                             release_point,
+                            color_space: color_state.color_space,
+                            hdr_metadata: color_state.hdr_metadata,
                             committed_us,
                         }),
                     ));
@@ -1700,6 +1756,8 @@ impl CompositorHandler for CompositorStateInner {
                                 height: spec.height as u32,
                                 stride: spec.stride as u32,
                                 drm_fourcc,
+                                color_space: color_state.color_space,
+                                hdr_metadata: color_state.hdr_metadata,
                                 committed_us,
                             })
                         } else {
@@ -2121,6 +2179,12 @@ impl XwmHandler for CompositorStateInner {
     fn move_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32) {}
 }
 
+impl ColorManagementHandler for CompositorStateInner {
+    fn color_management_state(&mut self) -> &mut ColorManagementState {
+        &mut self.color_management_state
+    }
+}
+
 delegate_compositor!(CompositorStateInner);
 delegate_shm!(CompositorStateInner);
 delegate_output!(CompositorStateInner);
@@ -2131,6 +2195,7 @@ delegate_xdg_decoration!(CompositorStateInner);
 delegate_viewporter!(CompositorStateInner);
 delegate_single_pixel_buffer!(CompositorStateInner);
 delegate_presentation!(CompositorStateInner);
+crate::delegate_color_management!(CompositorStateInner);
 delegate_seat!(CompositorStateInner);
 delegate_data_device!(CompositorStateInner);
 delegate_relative_pointer!(CompositorStateInner);
@@ -2184,6 +2249,8 @@ fn build_dmabuf_formats(vk_device_index: Option<i32>) -> Vec<DrmFormat> {
         Fourcc::Abgr8888,
         Fourcc::Abgr2101010,
         Fourcc::Xbgr2101010,
+        Fourcc::Abgr16161616f,
+        Fourcc::Xbgr16161616f,
     ];
     let mut formats = Vec::new();
     for code in fourccs {
@@ -2278,6 +2345,7 @@ fn run_compositor_loop(
     let single_pixel_buffer_state = SinglePixelBufferState::new::<CompositorStateInner>(&dh);
     let presentation_state =
         PresentationState::new::<CompositorStateInner>(&dh, libc::CLOCK_MONOTONIC as u32);
+    let color_management_state = ColorManagementState::new::<CompositorStateInner>(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<CompositorStateInner>(&dh);
     let data_device_state = DataDeviceState::new::<CompositorStateInner>(&dh);
     let relative_pointer_state = RelativePointerManagerState::new::<CompositorStateInner>(&dh);
@@ -2345,6 +2413,7 @@ fn run_compositor_loop(
         _viewporter_state: viewporter_state,
         _single_pixel_buffer_state: single_pixel_buffer_state,
         _presentation_state: presentation_state,
+        color_management_state,
         _output_manager_state: output_manager_state,
         seat_state,
         data_device_state,
@@ -2473,6 +2542,11 @@ fn run_compositor_loop(
                     fps_den,
                 } => {
                     state.resize_output(width, height, fps_num, fps_den);
+                    let mut disp = display_for_cmd.lock().unwrap();
+                    let _ = disp.flush_clients();
+                }
+                CompositorCmd::SetHdrMode(enabled) => {
+                    state.color_management_state.set_hdr_mode(enabled);
                     let mut disp = display_for_cmd.lock().unwrap();
                     let _ = disp.flush_clients();
                 }

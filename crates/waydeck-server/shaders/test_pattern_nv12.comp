@@ -15,8 +15,29 @@ layout(push_constant) uniform PushConstants {
     uint height;
     uint frame_id;
     uint fps;
-    uint color_mode; // 0 = BT.601 Full-Range (420f), 1 = BT.709 Limited, 2 = BT.709 Full
+    uint color_mode; // 0 = BT.601 Full-Range (420f), 1 = BT.709 Limited, 2 = BT.709 Full, 3 = BT.2020 NCL Limited (PQ)
 } pc;
+
+const float PQ_M1 = 0.1593017578125;
+const float PQ_M2 = 78.84375;
+const float PQ_C1 = 0.8359375;
+const float PQ_C2 = 18.8515625;
+const float PQ_C3 = 18.6875;
+
+vec3 srgb_to_bt2020_pq(vec3 c, float peak_nits) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    vec3 lin709 = mix(lo, hi, greaterThan(c, vec3(0.04045)));
+    vec3 lin2020 = max(vec3(
+        0.627404 * lin709.r + 0.329283 * lin709.g + 0.043313 * lin709.b,
+        0.069097 * lin709.r + 0.919540 * lin709.g + 0.011362 * lin709.b,
+        0.016391 * lin709.r + 0.088013 * lin709.g + 0.895595 * lin709.b
+    ), vec3(0.0));
+    vec3 y = clamp(lin2020 * (peak_nits / 10000.0), 0.0, 1.0);
+    vec3 ym = pow(y, vec3(PQ_M1));
+    return pow(max((PQ_C1 + PQ_C2 * ym) / (1.0 + PQ_C3 * ym), vec3(0.0)), vec3(PQ_M2));
+}
 
 // Global 5x7 bitmap font for digits 0..9: rows 0..3 packed in .x (bits 0..19), rows 4..6 in .y (bits 0..14).
 const uvec2 DIGIT_FONT[10] = uvec2[10](
@@ -51,11 +72,36 @@ uint digit_row(uint d, uint row) {
 }
 
 vec3 rgb_to_yuv(vec3 rgb) {
-    if (pc.color_mode == 1u) {
+    if (pc.color_mode == 3u) {
+        // Convert test-pattern sRGB to BT.2020 PQ (203-nit reference white) and encode BT.2020 NCL
+        vec3 pq = srgb_to_bt2020_pq(rgb, 203.0);
+        float y_raw  =  0.262700 * pq.r + 0.678000 * pq.g + 0.059300 * pq.b;
+        float cb_raw = -0.139630 * pq.r - 0.360370 * pq.g + 0.500000 * pq.b;
+        float cr_raw =  0.500000 * pq.r - 0.459786 * pq.g - 0.040214 * pq.b;
+#ifdef FMT_P010
+        float y  = (4096.0 / 65535.0) + (56064.0 / 65535.0) * y_raw;
+        float cb = (32768.0 / 65535.0) + (57344.0 / 65535.0) * cb_raw;
+        float cr = (32768.0 / 65535.0) + (57344.0 / 65535.0) * cr_raw;
+#else
+        float y  = (16.0 / 255.0) + (219.0 / 255.0) * y_raw;
+        float cb = 0.5 + (224.0 / 255.0) * cb_raw;
+        float cr = 0.5 + (224.0 / 255.0) * cr_raw;
+#endif
+        return clamp(vec3(y, cb, cr), 0.0, 1.0);
+    } else if (pc.color_mode == 1u) {
         // BT.709 Limited Range (Y: 16..235, UV: 16..240)
-        float y  = (16.0 / 255.0) + (219.0 / 255.0) * (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b);
-        float cb = 0.5 + (224.0 / 255.0) * (-0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b);
-        float cr = 0.5 + (224.0 / 255.0) * ( 0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b);
+        float y_raw  =  0.212600 * rgb.r + 0.715200 * rgb.g + 0.072200 * rgb.b;
+        float cb_raw = -0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b;
+        float cr_raw =  0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b;
+#ifdef FMT_P010
+        float y  = (4096.0 / 65535.0) + (56064.0 / 65535.0) * y_raw;
+        float cb = (32768.0 / 65535.0) + (57344.0 / 65535.0) * cb_raw;
+        float cr = (32768.0 / 65535.0) + (57344.0 / 65535.0) * cr_raw;
+#else
+        float y  = (16.0 / 255.0) + (219.0 / 255.0) * y_raw;
+        float cb = 0.5 + (224.0 / 255.0) * cb_raw;
+        float cr = 0.5 + (224.0 / 255.0) * cr_raw;
+#endif
         return clamp(vec3(y, cb, cr), 0.0, 1.0);
     } else if (pc.color_mode == 2u) {
         // BT.709 Full Range

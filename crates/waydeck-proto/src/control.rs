@@ -51,6 +51,57 @@ impl PixelFormat {
     pub fn is_10bit(self) -> bool {
         matches!(self, Self::P010Bt709 | Self::P010Bt2020)
     }
+
+    pub fn is_hdr(self) -> bool {
+        matches!(self, Self::P010Bt2020)
+    }
+}
+
+/// Static HDR10 mastering display & content light-level metadata.
+///
+/// Units match SMPTE ST 2086 / CTA-861.3 / Moonlight `SS_HDR_METADATA`:
+/// - `display_primaries`: `[(x, y); 3]` in **RGB** order, normalized to 50,000 (0.00002 units)
+/// - `white_point`: `(x, y)`, normalized to 50,000
+/// - `max_display_luminance`: peak mastering luminance in nits (cd/m²)
+/// - `min_display_luminance`: minimum mastering luminance in 0.0001 nits (1/10,000th nit)
+/// - `max_content_light_level`: MaxCLL in nits
+/// - `max_frame_average_light_level`: MaxFALL in nits
+/// - `max_full_frame_luminance`: max sustained full-frame luminance in nits
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HdrMetadata {
+    pub display_primaries: [(u16, u16); 3],
+    pub white_point: (u16, u16),
+    pub max_display_luminance: u16,
+    pub min_display_luminance: u16,
+    pub max_content_light_level: u16,
+    pub max_frame_average_light_level: u16,
+    pub max_full_frame_luminance: u16,
+}
+
+impl HdrMetadata {
+    /// Standard BT.2020 / D65 / 1000-nit HDR10 mastering metadata.
+    pub const fn default_bt2020_1000nit() -> Self {
+        Self {
+            // ITU-R BT.2020 primaries (R, G, B) scaled by 50,000
+            display_primaries: [
+                (35400, 14600), // R (0.708, 0.292)
+                (8500, 39850),  // G (0.170, 0.797)
+                (6550, 2300),   // B (0.131, 0.046)
+            ],
+            white_point: (15635, 16450), // D65 (0.3127, 0.3290)
+            max_display_luminance: 1000,
+            min_display_luminance: 50, // 0.005 nits
+            max_content_light_level: 1000,
+            max_frame_average_light_level: 400,
+            max_full_frame_luminance: 400,
+        }
+    }
+}
+
+impl Default for HdrMetadata {
+    fn default() -> Self {
+        Self::default_bt2020_1000nit()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
