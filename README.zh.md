@@ -30,6 +30,8 @@
 
 **waydeck** 是一款面向 Linux 宿主机的游戏串流服务端，专注优化游戏场景。名称融合 `droiddeck` 与 `waydroid`，意为基于 Wayland 协议的掌机/客厅游戏串流服务端，让你在手机、平板、笔记本和电视上随时随地流畅开玩。
 
+**联系我们**：QQ 交流群 `945039348` · [GitHub Issues](https://github.com/waydeck-dev/waydeck/issues)
+
 ## 核心特性
 
 - **无需显示器** — 服务端无需连接物理屏幕或显卡欺骗器即可直接启动并串流，同时不影响宿主机日常使用。

@@ -30,6 +30,8 @@
 
 **waydeck** is a game streaming server designed for Linux hosts that turns your PC into a ready-to-play gaming host for any screen. Blending the spirit of *droiddeck* and *waydroid*, it runs on Wayland so your games stream smoothly to phones, tablets, laptops, and TVs with zero monitor setup.
 
+**Contact**: QQ Group `945039348` · [GitHub Issues](https://github.com/waydeck-dev/waydeck/issues)
+
 ## Features
 
 - **No Monitor Required** — Stream directly from a Linux host without connecting a physical display or dummy plug. Your host desktop stays completely undisturbed.
