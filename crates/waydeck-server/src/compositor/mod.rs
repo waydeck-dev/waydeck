@@ -16,7 +16,9 @@ use smithay::backend::allocator::{Buffer as AllocBuffer, Format as DrmFormat, Fo
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
 use smithay::input::keyboard::{FilterResult, Keycode, XkbConfig};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, RelativeMotionEvent,
+};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::channel as calloop_channel;
@@ -174,6 +176,8 @@ enum CompositorCmd {
     Shutdown,
 }
 
+const CURSOR_HIDDEN_SENTINEL: u64 = u64::MAX;
+
 /// Handle to the isolated headless Smithay Wayland (+ optional XWayland) compositor thread.
 pub struct HeadlessCompositorHandle {
     wayland_display: String,
@@ -190,9 +194,8 @@ impl HeadlessCompositorHandle {
         let (cmd_tx, cmd_rx) = calloop_channel::channel::<CompositorCmd>();
         let x11_display = Arc::new(Mutex::new(None));
         let x11_display_bg = Arc::clone(&x11_display);
-        let init_x = (cfg.width / 2) as u64;
-        let init_y = (cfg.height / 2) as u64;
-        let cursor_pos_packed = Arc::new(AtomicU64::new((init_x << 32) | init_y));
+        // Start hidden until pointer activity arrives (avoids a stray arrow in gamepad-only games).
+        let cursor_pos_packed = Arc::new(AtomicU64::new(CURSOR_HIDDEN_SENTINEL));
         let cursor_pos_bg = Arc::clone(&cursor_pos_packed);
 
         let thread = thread::Builder::new()
@@ -230,9 +233,14 @@ impl HeadlessCompositorHandle {
         })
     }
 
-    pub fn cursor_pos(&self) -> (i32, i32) {
+    pub fn cursor_pos(&self) -> Option<(i32, i32)> {
         let v = self.cursor_pos_packed.load(Ordering::Relaxed);
-        ((v >> 32) as i32, (v & 0xffff_ffff) as i32)
+        if v == CURSOR_HIDDEN_SENTINEL {
+            return None;
+        }
+        let x = (v >> 32) as i32;
+        let y = (v & 0xffff_ffff) as i32;
+        (x >= 0 && y >= 0).then_some((x, y))
     }
 
     pub fn wayland_display(&self) -> &str {
@@ -403,6 +411,10 @@ struct CompositorStateInner {
     pointer_pos: Point<f64, Logical>,
     cursor_pos_shared: Arc<AtomicU64>,
     cursor_dirty: bool,
+    cursor_has_pointer_activity: bool,
+    cursor_client_visible: bool,
+    cursor_surface: Option<WlSurface>,
+    cursor_surface_transparent: bool,
     mouse_button_mask: u8,
 
     /// Unified MRU stack of Wayland & XWayland windows (top = active fullscreen game or launcher).
@@ -462,6 +474,10 @@ impl CompositorStateInner {
             }
 
             self.active_surface = target.clone();
+            self.cursor_client_visible = true;
+            self.cursor_surface = None;
+            self.cursor_surface_transparent = false;
+            self.sync_cursor_shared();
             // Prompt the newly active top window (e.g. Lutris after a game exits) to repaint immediately!
             if let Some(top) = self.window_stack.last() {
                 match top {
@@ -496,6 +512,43 @@ impl CompositorStateInner {
                 );
                 ptr.frame(self);
             }
+        }
+    }
+
+    fn is_active_pointer_locked(&self) -> bool {
+        let Some(ref surf) = self.active_surface else {
+            return false;
+        };
+        let Some(ptr) = self.seat.get_pointer() else {
+            return false;
+        };
+        let mut locked = false;
+        with_pointer_constraint(surf, &ptr, |c| {
+            if let Some(c) = c {
+                locked = matches!(
+                    &*c,
+                    smithay::wayland::pointer_constraints::PointerConstraint::Locked(_)
+                );
+            }
+        });
+        locked
+    }
+
+    fn sync_cursor_shared(&mut self) {
+        let visible = self.cursor_has_pointer_activity
+            && self.cursor_client_visible
+            && !self.cursor_surface_transparent
+            && !self.is_active_pointer_locked();
+        let next = if visible {
+            let x = self.pointer_pos.x.round().max(0.0) as u32 as u64;
+            let y = self.pointer_pos.y.round().max(0.0) as u32 as u64;
+            (x << 32) | y
+        } else {
+            CURSOR_HIDDEN_SENTINEL
+        };
+        let prev = self.cursor_pos_shared.swap(next, Ordering::Relaxed);
+        if prev != next {
+            self.cursor_dirty = true;
         }
     }
 
@@ -573,6 +626,8 @@ impl CompositorStateInner {
     }
 
     fn capture_latest_frame(&mut self) -> Option<CapturedFrame> {
+        // Re-evaluate pointer constraint state every frame so unlocking a pointer restores cursor visibility immediately.
+        self.sync_cursor_shared();
         let frame = match self.latest_frame.take() {
             Some(f) => f,
             None => {
@@ -713,17 +768,15 @@ impl CompositorStateInner {
                         is_locked
                     });
 
+                    self.cursor_has_pointer_activity = true;
                     let delta = Point::<f64, Logical>::from((dx as f64, dy as f64));
                     if !locked {
                         self.pointer_pos.x = (self.pointer_pos.x + delta.x)
                             .clamp(0.0, (self.output_size.w - 1).max(0) as f64);
                         self.pointer_pos.y = (self.pointer_pos.y + delta.y)
                             .clamp(0.0, (self.output_size.h - 1).max(0) as f64);
-                        let packed = ((self.pointer_pos.x.round() as u32 as u64) << 32)
-                            | (self.pointer_pos.y.round() as u32 as u64);
-                        self.cursor_pos_shared.store(packed, Ordering::Relaxed);
-                        self.cursor_dirty = true;
                     }
+                    self.sync_cursor_shared();
                     let focus = focus_surf.map(|s| (s, Point::<f64, Logical>::from((0.0, 0.0))));
                     ptr.motion(
                         self,
@@ -748,14 +801,12 @@ impl CompositorStateInner {
             }
             InputEvent::MouseMoveAbsolute { x_norm, y_norm } => {
                 if let Some(ptr) = self.seat.get_pointer() {
+                    self.cursor_has_pointer_activity = true;
                     let prev = self.pointer_pos;
                     let x = (x_norm as f64 / 65535.0) * self.output_size.w as f64;
                     let y = (y_norm as f64 / 65535.0) * self.output_size.h as f64;
                     self.pointer_pos = Point::from((x, y));
-                    let packed = ((x.round().max(0.0) as u32 as u64) << 32)
-                        | (y.round().max(0.0) as u32 as u64);
-                    self.cursor_pos_shared.store(packed, Ordering::Relaxed);
-                    self.cursor_dirty = true;
+                    self.sync_cursor_shared();
                     let delta = Point::<f64, Logical>::from((x - prev.x, y - prev.y));
                     let focus = focus_surf.map(|s| (s, Point::<f64, Logical>::from((0.0, 0.0))));
                     ptr.motion(
@@ -890,6 +941,30 @@ impl CompositorHandler for CompositorStateInner {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        // Track cursor surface commits so XWayland/Wine/SDL blank (all-alpha-0) cursor pixmaps
+        // hide our GPU software cursor cleanly during fullscreen gameplay.
+        if self.cursor_surface.as_ref() == Some(surface) {
+            let mut updated_transparent = None;
+            with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                match attrs.current().buffer.take() {
+                    Some(BufferAssignment::Removed) => {
+                        updated_transparent = Some(true);
+                    }
+                    Some(BufferAssignment::NewBuffer(buf)) => {
+                        updated_transparent = Some(is_cursor_buffer_transparent(&buf));
+                        buf.release();
+                    }
+                    None => {}
+                }
+            });
+            if let Some(transparent) = updated_transparent {
+                self.cursor_surface_transparent = transparent;
+                self.sync_cursor_shared();
+            }
+            return;
+        }
+
         // Walk up any wl_subsurface parent chain so nested compositors like KWin 6
         // (which attach a 1x1 single_pixel_buffer on the root xdg_toplevel and commit
         // their full-screen OpenGL DMA-BUF onto a child wl_subsurface) are captured cleanly.
@@ -1178,6 +1253,40 @@ impl SeatHandler for CompositorStateInner {
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seat_state
     }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        match image {
+            CursorImageStatus::Hidden => {
+                debug!("client hid pointer cursor");
+                self.cursor_client_visible = false;
+                self.cursor_surface = None;
+                self.cursor_surface_transparent = false;
+            }
+            CursorImageStatus::Named(_) => {
+                self.cursor_client_visible = true;
+                self.cursor_surface = None;
+                self.cursor_surface_transparent = false;
+            }
+            CursorImageStatus::Surface(surf) => {
+                self.cursor_client_visible = true;
+                let mut transparent = false;
+                with_states(&surf, |states| {
+                    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                    match attrs.current().buffer.take() {
+                        Some(BufferAssignment::Removed) => transparent = true,
+                        Some(BufferAssignment::NewBuffer(buf)) => {
+                            transparent = is_cursor_buffer_transparent(&buf);
+                            buf.release();
+                        }
+                        None => {}
+                    }
+                });
+                self.cursor_surface = Some(surf);
+                self.cursor_surface_transparent = transparent;
+            }
+        }
+        self.sync_cursor_shared();
+    }
 }
 
 impl SelectionHandler for CompositorStateInner {
@@ -1205,6 +1314,7 @@ impl PointerConstraintsHandler for CompositorStateInner {
                 c.activate();
             }
         });
+        self.sync_cursor_shared();
     }
 
     fn cursor_position_hint(
@@ -1214,6 +1324,7 @@ impl PointerConstraintsHandler for CompositorStateInner {
         location: Point<f64, Logical>,
     ) {
         self.pointer_pos = location;
+        self.sync_cursor_shared();
     }
 }
 
@@ -1314,6 +1425,42 @@ delegate_data_device!(CompositorStateInner);
 delegate_relative_pointer!(CompositorStateInner);
 delegate_pointer_constraints!(CompositorStateInner);
 delegate_xwayland_shell!(CompositorStateInner);
+
+/// Returns `true` when an SHM cursor buffer has an alpha channel and every pixel is fully transparent
+/// (the standard XWayland / Wine / SDL blank-cursor trick for hiding the pointer in fullscreen games).
+fn is_cursor_buffer_transparent(buf: &WlBuffer) -> bool {
+    let res = with_buffer_contents(buf, |ptr, len, spec| {
+        if spec.width <= 0 || spec.height <= 0 {
+            return true;
+        }
+        let has_alpha = matches!(
+            spec.format,
+            wl_shm::Format::Argb8888 | wl_shm::Format::Abgr8888
+        );
+        if !has_alpha {
+            return false;
+        }
+        let offset = spec.offset.max(0) as usize;
+        let stride = spec.stride.max(0) as usize;
+        let width = spec.width as usize;
+        let height = spec.height as usize;
+        let need = offset.saturating_add(stride.saturating_mul(height));
+        if need > len || stride < width.saturating_mul(4) {
+            return false;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), stride * height) };
+        for row in 0..height {
+            let row_slice = &bytes[row * stride..row * stride + width * 4];
+            for px in row_slice.chunks_exact(4) {
+                if px[3] != 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    res.unwrap_or(false)
+}
 
 fn build_dmabuf_formats(vk_device_index: Option<i32>) -> Vec<DrmFormat> {
     let fourccs = [
@@ -1498,6 +1645,10 @@ fn run_compositor_loop(
         pointer_pos: (cfg.width as f64 / 2.0, cfg.height as f64 / 2.0).into(),
         cursor_pos_shared,
         cursor_dirty: false,
+        cursor_has_pointer_activity: false,
+        cursor_client_visible: true,
+        cursor_surface: None,
+        cursor_surface_transparent: false,
         mouse_button_mask: 0,
         window_stack: Vec::new(),
         active_surface: None,

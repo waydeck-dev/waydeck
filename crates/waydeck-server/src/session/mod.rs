@@ -893,7 +893,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             }
             ServerMode::Compositor => {
                 let comp = compositor.as_ref().unwrap();
-                enc.set_cursor_pos(Some(comp.cursor_pos()));
+                enc.set_cursor_pos(comp.cursor_pos());
                 let pres_ms = (tick.actual_us / 1000) as u32;
                 match comp.tick_and_capture(pres_ms) {
                     Ok(Some(captured)) => {

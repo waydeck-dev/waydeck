@@ -77,6 +77,25 @@ waydeck/
 └── docs/                         # 效果展示图与设计文档
 ```
 
+## 致谢
+
+waydeck 的设计与实现得益于以下开源项目与核心组件：
+
+- **[Wolf](https://github.com/games-on-whales/wolf)**（MIT）— 为无显示器 Wayland 串流架构、虚拟 seat 管理与会话隔离提供了重要设计启发。
+- **[Sunshine](https://github.com/LizardByte/Sunshine)**（GPL-3.0）— 为 Moonlight / GameStream 配对流程、RTSP、ENet 控制通道及音视频兼容提供了协议参考。
+- **[Moonlight](https://github.com/moonlight-stream)** — 优秀的开源客户端生态与协议文档。
+- **核心 Rust 与原生依赖库**：
+  - **[Smithay](https://github.com/Smithay/smithay)**（MIT）— 驱动无头 Wayland 合成器与 XWayland 的核心 Rust 合成器框架。
+  - **[ash](https://github.com/ash-rs/ash)**（MIT OR Apache-2.0）— 用于零拷贝 GPU 计算与视频编码的 Vulkan 绑定。
+  - **[evdev](https://github.com/emberian/evdev)**（Apache-2.0 OR MIT）— 驱动 `/dev/uinput` 虚拟 Xbox 360 手柄与 `FF_RUMBLE` 力反馈回传。
+  - **[rusty_enet](https://github.com/jakobhellermann/rusty_enet)**（MIT）— 纯 Rust ENet 实现，用于 Moonlight 控制与输入通道。
+  - **[reed-solomon-erasure](https://github.com/rust-rse/reed-solomon-erasure)**（MIT）— 视频 UDP 分片的前向纠错（FEC）。
+  - **[calloop](https://github.com/Smithay/calloop)**、**[wayland-rs](https://github.com/Smithay/wayland-rs)**、**[openssl](https://github.com/sfackler/rust-openssl)**、**[tracing](https://github.com/tokio-rs/tracing)**、**[clap](https://github.com/clap-rs/clap)**、**[serde](https://github.com/serde-rs/serde)**。
+  - 动态链接的系统库：**[FFmpeg](https://ffmpeg.org/)**（`libavcodec`、`libavutil`）、**[PipeWire](https://pipewire.org/)**、**[Opus](https://opus-codec.org/)**、**[libva](https://github.com/intel/libva)**、**[libdrm](https://gitlab.freedesktop.org/mesa/drm)**。
+  - 管理界面：**[Vue 3](https://vuejs.org/)** 与 **[Vite](https://vite.dev/)**。
+
 ## License
 
-采用 `MIT OR Apache-2.0` 双协议开源。
+waydeck 采用 `MIT OR Apache-2.0` 双协议开源。
+
+本项目全部直接与传递 Rust 依赖均采用宽松许可证并与 `MIT OR Apache-2.0` 兼容（`MIT`、`Apache-2.0`、`BSD-3-Clause` 以及三选一许可 `MIT OR Apache-2.0 OR LGPL-2.1-or-later`）。原生 C 库（FFmpeg、PipeWire、Opus、libva、libdrm）均通过动态链接使用宿主机系统库。Wolf 与 Sunshine 仅作为架构设计与协议参考致谢，本仓库不包含复制自 Sunshine 的 GPL 源码。

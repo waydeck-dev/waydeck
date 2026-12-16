@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -34,6 +34,7 @@ impl Default for InputManagerConfig {
     }
 }
 
+#[derive(Clone, Copy)]
 struct RumbleEffect {
     strong: u16,
     weak: u16,
@@ -75,12 +76,10 @@ impl VirtualXboxGamepad {
         let trigger_info = AbsInfo::new(0, 0, 255, 0, 0, 0);
         let hat_info = AbsInfo::new(0, -1, 1, 0, 0, 0);
 
+        // Advertise only FF_RUMBLE (matching real Linux xpad Xbox 360 driver) so Wine/Proton/SDL
+        // always upload standard dual-motor FF_RUMBLE effects instead of unsupported periodic effects.
         let mut ff = AttributeSet::<FFEffectCode>::new();
         ff.insert(FFEffectCode::FF_RUMBLE);
-        ff.insert(FFEffectCode::FF_PERIODIC);
-        ff.insert(FFEffectCode::FF_SQUARE);
-        ff.insert(FFEffectCode::FF_TRIANGLE);
-        ff.insert(FFEffectCode::FF_SINE);
 
         let dev = VirtualDevice::builder()
             .context("failed to open /dev/uinput")?
@@ -228,6 +227,8 @@ fn ff_rumble_loop(
 ) {
     // SAFETY: `fd` is a duplicated uinput file descriptor owned exclusively by this thread.
     let mut effects: HashMap<i16, RumbleEffect> = HashMap::new();
+    let mut playing: HashSet<i16> = HashSet::new();
+    let mut logged_rumbles: u32 = 0;
     let mut pollfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -236,6 +237,16 @@ fn ff_rumble_loop(
 
     const UI_FF_UPLOAD: u16 = 1;
     const UI_FF_ERASE: u16 = 2;
+
+    let mut emit_feedback = |fb: HapticFeedback| {
+        if logged_rumbles < 8 {
+            logged_rumbles += 1;
+            info!(?fb, "forwarding uinput FF_RUMBLE feedback to client");
+        } else {
+            debug!(?fb, "forwarding uinput FF_RUMBLE feedback to client");
+        }
+        let _ = transport.send_haptic_feedback(fb);
+    };
 
     while running.load(Ordering::Relaxed) {
         let ready = unsafe { libc::poll(&mut pollfd, 1, 50) };
@@ -264,23 +275,35 @@ fn ff_rumble_loop(
                 const UI_END_FF_UPLOAD: libc::c_ulong = 0x4068_55c9;
                 if unsafe { libc::ioctl(fd, UI_BEGIN_FF_UPLOAD as _, &mut upload) } == 0 {
                     let eff = upload.effect;
+                    let mut live_update: Option<HapticFeedback> = None;
                     if eff.type_ == FFEffectCode::FF_RUMBLE.0 {
                         // SAFETY: kernel populates `u.rumble` when type_ == FF_RUMBLE
                         let (strong, weak) = unsafe {
                             let ptr = eff.u.as_ptr() as *const u16;
                             (*ptr, *ptr.add(1))
                         };
-                        effects.insert(
-                            eff.id,
-                            RumbleEffect {
-                                strong,
-                                weak,
-                                duration_ms: eff.replay.length,
-                            },
-                        );
+                        let r = RumbleEffect {
+                            strong,
+                            weak,
+                            duration_ms: eff.replay.length,
+                        };
+                        effects.insert(eff.id, r);
+                        // If the client updated an already-playing effect in place (common in Wine/SDL),
+                        // immediately push the updated motor intensities without waiting for another EV_FF.
+                        if playing.contains(&eff.id) {
+                            live_update = Some(HapticFeedback {
+                                gamepad_id,
+                                low_freq_motor: r.strong,
+                                high_freq_motor: r.weak,
+                                duration_ms: r.duration_ms,
+                            });
+                        }
                     }
                     upload.retval = 0;
                     unsafe { libc::ioctl(fd, UI_END_FF_UPLOAD as _, &upload) };
+                    if let Some(fb) = live_update {
+                        emit_feedback(fb);
+                    }
                 }
             }
             EventSummary::UInput(_, code, val) if code.0 == UI_FF_ERASE => {
@@ -289,14 +312,26 @@ fn ff_rumble_loop(
                 const UI_BEGIN_FF_ERASE: libc::c_ulong = 0xc00c_55ca;
                 const UI_END_FF_ERASE: libc::c_ulong = 0x400c_55cb;
                 if unsafe { libc::ioctl(fd, UI_BEGIN_FF_ERASE as _, &mut erase) } == 0 {
-                    effects.remove(&(erase.effect_id as i16));
+                    let eid = erase.effect_id as i16;
+                    effects.remove(&eid);
+                    let was_playing = playing.remove(&eid);
                     erase.retval = 0;
                     unsafe { libc::ioctl(fd, UI_END_FF_ERASE as _, &erase) };
+                    if was_playing && playing.is_empty() {
+                        emit_feedback(HapticFeedback {
+                            gamepad_id,
+                            low_freq_motor: 0,
+                            high_freq_motor: 0,
+                            duration_ms: 0,
+                        });
+                    }
                 }
             }
             EventSummary::ForceFeedback(_, effect_id, play_count) => {
+                let eid = effect_id.0 as i16;
                 let fb = if play_count > 0 {
-                    if let Some(r) = effects.get(&(effect_id.0 as i16)) {
+                    if let Some(r) = effects.get(&eid) {
+                        playing.insert(eid);
                         HapticFeedback {
                             gamepad_id,
                             low_freq_motor: r.strong,
@@ -307,6 +342,7 @@ fn ff_rumble_loop(
                         continue;
                     }
                 } else {
+                    playing.remove(&eid);
                     HapticFeedback {
                         gamepad_id,
                         low_freq_motor: 0,
@@ -314,8 +350,7 @@ fn ff_rumble_loop(
                         duration_ms: 0,
                     }
                 };
-                debug!(?fb, "forwarding uinput FF_RUMBLE feedback to client");
-                let _ = transport.send_haptic_feedback(fb);
+                emit_feedback(fb);
             }
             _ => {}
         }

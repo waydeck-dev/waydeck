@@ -77,6 +77,25 @@ waydeck/
 └── docs/                         # Screenshots & design notes
 ```
 
+## Acknowledgements
+
+waydeck builds on ideas and open-source components from the Linux gaming and streaming ecosystem:
+
+- **[Wolf](https://github.com/games-on-whales/wolf)** (MIT) — inspiration for headless Wayland game streaming architecture, virtual seat handling, and session isolation.
+- **[Sunshine](https://github.com/LizardByte/Sunshine)** (GPL-3.0) — protocol reference for Moonlight / GameStream pairing, RTSP, ENet control, and video/audio streaming compatibility.
+- **[Moonlight](https://github.com/moonlight-stream)** — open-source client ecosystem and streaming protocol documentation.
+- **Core Rust & native libraries**:
+  - **[Smithay](https://github.com/Smithay/smithay)** (MIT) — Wayland compositor framework powering the headless display & XWayland server.
+  - **[ash](https://github.com/ash-rs/ash)** (MIT OR Apache-2.0) — Vulkan bindings for zero-copy GPU compute & encoding.
+  - **[evdev](https://github.com/emberian/evdev)** (Apache-2.0 OR MIT) — Linux `/dev/uinput` virtual Xbox 360 gamepad and `FF_RUMBLE` force-feedback bridge.
+  - **[rusty_enet](https://github.com/jakobhellermann/rusty_enet)** (MIT) — pure-Rust ENet implementation for Moonlight control & input streams.
+  - **[reed-solomon-erasure](https://github.com/rust-rse/reed-solomon-erasure)** (MIT) — forward error correction for UDP video packets.
+  - **[calloop](https://github.com/Smithay/calloop)**, **[wayland-rs](https://github.com/Smithay/wayland-rs)**, **[openssl](https://github.com/sfackler/rust-openssl)**, **[tokio/tracing](https://github.com/tokio-rs/tracing)**, **[clap](https://github.com/clap-rs/clap)**, **[serde](https://github.com/serde-rs/serde)**.
+  - System libraries linked dynamically: **[FFmpeg](https://ffmpeg.org/)** (`libavcodec`, `libavutil`), **[PipeWire](https://pipewire.org/)**, **[Opus](https://opus-codec.org/)**, **[libva](https://github.com/intel/libva)**, **[libdrm](https://gitlab.freedesktop.org/mesa/drm)**.
+  - Web UI: **[Vue 3](https://vuejs.org/)** and **[Vite](https://vite.dev/)**.
+
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+waydeck is dual-licensed under `MIT OR Apache-2.0` (see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)).
+
+All direct and transitive Rust crate dependencies are permissively licensed and compatible with `MIT OR Apache-2.0` (including `MIT`, `Apache-2.0`, `BSD-3-Clause`, and tri-licensed `MIT OR Apache-2.0 OR LGPL-2.1-or-later`). Native libraries (including FFmpeg, PipeWire, Opus, libva, and libdrm) are linked dynamically against the host system packages. Wolf and Sunshine are credited as architectural and protocol references only; no GPL source code from Sunshine is copied into this repository.

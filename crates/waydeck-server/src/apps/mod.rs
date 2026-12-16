@@ -264,11 +264,27 @@ fn is_exec_file(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn resolve_helper_script(name: &str, repo_fallback: &str) -> String {
+    for prefix in ["/usr/share/waydeck", "/usr/local/share/waydeck"] {
+        let candidate = Path::new(prefix).join(name);
+        if is_exec_file(&candidate) {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    repo_fallback.to_owned()
+}
+
 fn builtin_default_apps() -> Vec<AppEntry> {
-    let kde_script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/start-kde-desktop.sh");
-    let steam_script = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../deploy/start-steam-bigpicture.sh"
+    let kde_script = resolve_helper_script(
+        "start-kde-desktop.sh",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/start-kde-desktop.sh"),
+    );
+    let steam_script = resolve_helper_script(
+        "start-steam-bigpicture.sh",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/start-steam-bigpicture.sh"
+        ),
     );
     vec![
         AppEntry {
@@ -356,13 +372,17 @@ struct RunningApp {
     child: Child,
 }
 
-/// Host physical gamepads discovered from `/proc/bus/input/devices` and `/sys/class/hidraw`.
+/// Host physical gamepads discovered from `/proc/bus/input/devices`, `/sys/class/hidraw`,
+/// `/sys/bus/usb/devices`, and `/proc/asound/cards`.
 #[derive(Debug, Default, Clone)]
 pub struct HostGamepadIsolation {
-    /// Device nodes to mask via `bwrap --ro-bind /dev/null <node>` (e.g. `/dev/input/event13`, `/dev/input/js0`, `/dev/hidraw9`).
+    /// Device nodes to mask via `bwrap --ro-bind /dev/null <node>`
+    /// (e.g. `/dev/input/event13`, `/dev/input/js0`, `/dev/hidraw9`, `/dev/bus/usb/003/018`, `/dev/snd/pcmC3D0p`).
     pub masked_nodes: Vec<String>,
-    /// `0xVVVV/0xPPPP` pairs for `SDL_GAMECONTROLLER_IGNORE_DEVICES`.
+    /// `0xVVVV/0xPPPP` pairs for `SDL_GAMECONTROLLER_IGNORE_DEVICES` / `SDL_JOYSTICK_IGNORE_DEVICES`.
     pub ignore_vid_pids: Vec<String>,
+    /// True if a physical Sony DualSense/DualShock (`0x054c`) was detected on the host.
+    pub has_sony_gamepad: bool,
 }
 
 fn is_waydeck_virtual_device(name: &str) -> bool {
@@ -489,6 +509,78 @@ pub fn discover_host_gamepad_isolation() -> HostGamepadIsolation {
         }
     }
 
+    // Match corresponding /dev/bus/usb/BBB/DDD nodes so libusb / hidapi-libusb / Wine winebus.sys
+    // cannot open physical host gamepads directly over raw USB (e.g. DualSense 054c:0ce6 with uaccess ACL).
+    if !vid_pids.is_empty()
+        && let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices")
+    {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let (Ok(vid_s), Ok(pid_s)) = (
+                std::fs::read_to_string(dir.join("idVendor")),
+                std::fs::read_to_string(dir.join("idProduct")),
+            ) else {
+                continue;
+            };
+            let (Ok(v), Ok(p)) = (
+                u16::from_str_radix(vid_s.trim(), 16),
+                u16::from_str_radix(pid_s.trim(), 16),
+            ) else {
+                continue;
+            };
+            if !vid_pids.contains(&(v, p)) {
+                continue;
+            }
+            if let (Ok(bus_s), Ok(dev_s)) = (
+                std::fs::read_to_string(dir.join("busnum")),
+                std::fs::read_to_string(dir.join("devnum")),
+            ) && let (Ok(bus), Ok(dev)) = (bus_s.trim().parse::<u32>(), dev_s.trim().parse::<u32>())
+            {
+                let usb_node = format!("/dev/bus/usb/{bus:03}/{dev:03}");
+                if !masked_nodes.contains(&usb_node) {
+                    masked_nodes.push(usb_node);
+                }
+            }
+        }
+    }
+
+    // Match ALSA sound cards belonging to physical host gamepads (e.g. DualSense 4ch USB audio haptics
+    // on /dev/snd/pcmC3D0p + /dev/snd/controlC3) so games/Proton cannot send haptic audio to the host controller.
+    if let Ok(asound_cards) = std::fs::read_to_string("/proc/asound/cards") {
+        let mut gamepad_cards: Vec<u32> = Vec::new();
+        for line in asound_cards.lines() {
+            // Card header lines look like: " 3 [Controller     ]: USB-Audio - DualSense Wireless Controller"
+            let trimmed = line.trim_start();
+            if let Some((num_str, rest)) = trimmed.split_once(' ')
+                && let Ok(card_num) = num_str.parse::<u32>()
+                && looks_like_gamepad_name(rest)
+                && !gamepad_cards.contains(&card_num)
+            {
+                gamepad_cards.push(card_num);
+            }
+        }
+        if !gamepad_cards.is_empty()
+            && let Ok(snd_entries) = std::fs::read_dir("/dev/snd")
+        {
+            for entry in snd_entries.flatten() {
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                let matches_card = gamepad_cards.iter().any(|card| {
+                    name == format!("controlC{card}")
+                        || name.starts_with(&format!("pcmC{card}D"))
+                        || name.starts_with(&format!("hwC{card}D"))
+                });
+                if matches_card {
+                    let dev_path = format!("/dev/snd/{name}");
+                    if !masked_nodes.contains(&dev_path) {
+                        masked_nodes.push(dev_path);
+                    }
+                }
+            }
+        }
+    }
+
+    let has_sony_gamepad = vid_pids.iter().any(|(v, _)| *v == 0x054c);
     masked_nodes.retain(|p| Path::new(p).exists());
     masked_nodes.sort();
     let ignore_vid_pids = vid_pids
@@ -499,6 +591,7 @@ pub fn discover_host_gamepad_isolation() -> HostGamepadIsolation {
     HostGamepadIsolation {
         masked_nodes,
         ignore_vid_pids,
+        has_sony_gamepad,
     }
 }
 
@@ -606,10 +699,15 @@ impl AppManager {
             c
         };
         if !gp_iso.ignore_vid_pids.is_empty() {
-            cmd.env(
-                "SDL_GAMECONTROLLER_IGNORE_DEVICES",
-                gp_iso.ignore_vid_pids.join(","),
-            );
+            let ignore_list = gp_iso.ignore_vid_pids.join(",");
+            cmd.env("SDL_GAMECONTROLLER_IGNORE_DEVICES", &ignore_list);
+            cmd.env("SDL_JOYSTICK_IGNORE_DEVICES", &ignore_list);
+            // Prevent Proton / dwproton-ds from bypassing evdev/SDL to open host hidraw controllers directly.
+            cmd.env("PROTON_ENABLE_HIDRAW", "0");
+            if gp_iso.has_sony_gamepad {
+                cmd.env("SDL_JOYSTICK_HIDAPI_PS5", "0");
+                cmd.env("SDL_JOYSTICK_HIDAPI_PS4", "0");
+            }
         }
         if !gp_iso.masked_nodes.is_empty() {
             info!(

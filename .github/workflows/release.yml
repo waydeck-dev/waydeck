@@ -1,9 +1,9 @@
-name: Release & Pacman Repo
+name: Release
 
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]*.[0-9]*.0"
   workflow_dispatch:
     inputs:
       version:
@@ -26,7 +26,12 @@ jobs:
         shell: bash
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF#refs/tags/v}"
+            TAG="${GITHUB_REF#refs/tags/}"
+            if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.0$ ]]; then
+              echo "::error::Only minor/feature tags matching vX.Y.0 trigger releases (got ${TAG})."
+              exit 1
+            fi
+            VER="${TAG#v}"
             echo "is_tag=true" >> "$GITHUB_OUTPUT"
           elif [[ -n "${{ inputs.version }}" ]]; then
             VER="${{ inputs.version }}"
@@ -113,8 +118,6 @@ jobs:
       image: archlinux:base-devel
     env:
       VERSION: ${{ needs.meta.outputs.version }}
-      PACMAN_GPG_PRIVATE_KEY: ${{ secrets.PACMAN_GPG_PRIVATE_KEY }}
-      PACMAN_GPG_PASSPHRASE: ${{ secrets.PACMAN_GPG_PASSPHRASE }}
     steps:
       - name: Install Arch build dependencies
         run: |
@@ -157,16 +160,6 @@ jobs:
           mkdir -p dist-arch
           cp "$BUILD_DIR"/waydeck-*.pkg.tar.zst dist-arch/
 
-          if [[ -n "${PACMAN_GPG_PRIVATE_KEY:-}" ]]; then
-            export GNUPGHOME="$(mktemp -d)"
-            printf '%s\n' "$PACMAN_GPG_PRIVATE_KEY" | gpg --batch --import
-            for pkg in dist-arch/*.pkg.tar.zst; do
-              gpg --batch --yes --pinentry-mode loopback \
-                --passphrase "${PACMAN_GPG_PASSPHRASE:-}" \
-                --detach-sign --use-agent "$pkg"
-            done
-          fi
-
       - uses: actions/upload-artifact@v4
         with:
           name: arch-packages
@@ -193,87 +186,3 @@ jobs:
         with:
           files: artifacts/*
           generate_release_notes: true
-
-  publish-pacman-repo:
-    needs: [meta, build-arch]
-    if: needs.meta.outputs.is_tag == 'true'
-    runs-on: ubuntu-latest
-    container:
-      image: archlinux:base-devel
-    env:
-      PACMAN_GPG_PRIVATE_KEY: ${{ secrets.PACMAN_GPG_PRIVATE_KEY }}
-      PACMAN_GPG_PASSPHRASE: ${{ secrets.PACMAN_GPG_PASSPHRASE }}
-    steps:
-      - name: Install git
-        run: pacman -Syu --noconfirm --needed git gnupg
-
-      - uses: actions/checkout@v4
-        with:
-          ref: gh-pages
-          path: pages
-        continue-on-error: true
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: arch-packages
-          path: arch-packages
-
-      - name: Update static Pacman repo and push to gh-pages
-        shell: bash
-        run: |
-          set -euo pipefail
-          REPO_DIR="pages/x86_64"
-          if [[ ! -d pages/.git ]]; then
-            rm -rf pages
-            mkdir -p pages
-            git -C pages init -b gh-pages
-            git -C pages remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          fi
-
-          mkdir -p "$REPO_DIR"
-          rm -f "$REPO_DIR"/waydeck-*.pkg.tar.zst "$REPO_DIR"/waydeck-*.pkg.tar.zst.sig
-          cp arch-packages/*.pkg.tar.zst "$REPO_DIR/"
-          if compgen -G "arch-packages/*.pkg.tar.zst.sig" >/dev/null; then
-            cp arch-packages/*.pkg.tar.zst.sig "$REPO_DIR/"
-          fi
-
-          SIGN_ARGS=()
-          if [[ -n "${PACMAN_GPG_PRIVATE_KEY:-}" ]]; then
-            export GNUPGHOME="$(mktemp -d)"
-            printf '%s\n' "$PACMAN_GPG_PRIVATE_KEY" | gpg --batch --import
-            SIGN_ARGS=(--sign)
-          fi
-
-          cd "$REPO_DIR"
-          repo-add "${SIGN_ARGS[@]}" waydeck.db.tar.gz waydeck-*.pkg.tar.zst
-          rm -f waydeck.db waydeck.files waydeck.db.sig waydeck.files.sig
-          cp waydeck.db.tar.gz waydeck.db
-          cp waydeck.files.tar.gz waydeck.files
-          if [[ -f waydeck.db.tar.gz.sig ]]; then
-            cp waydeck.db.tar.gz.sig waydeck.db.sig
-          fi
-          if [[ -f waydeck.files.tar.gz.sig ]]; then
-            cp waydeck.files.tar.gz.sig waydeck.files.sig
-          fi
-          cd - >/dev/null
-
-          cat > pages/index.html <<'EOF'
-          <!doctype html>
-          <meta charset="utf-8">
-          <title>waydeck Pacman Repo</title>
-          <h1>waydeck Pacman Repository</h1>
-          <pre>[waydeck]
-          SigLevel = Optional TrustAll
-          Server = https://waydeck-dev.github.io/waydeck/$arch</pre>
-          <p>Then run: <code>sudo pacman -Sy waydeck</code></p>
-          EOF
-
-          git -C pages config user.name "github-actions[bot]"
-          git -C pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C pages add -A
-          if git -C pages diff --cached --quiet; then
-            echo "No changes to pacman repo."
-            exit 0
-          fi
-          git -C pages commit -m "chore(repo): update waydeck ${{ needs.meta.outputs.version }}"
-          git -C pages push origin gh-pages
