@@ -329,6 +329,50 @@ fn find_system_app_icon(id: &str) -> Option<PathBuf> {
     None
 }
 
+fn base64_encode(input: &[u8]) -> String {
+    const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(LUT[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(LUT[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(LUT[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(LUT[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn icon_to_data_uri(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => return None,
+    };
+    Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+}
+
 /// Generate (and cache on disk) a crisp 600x800 PNG box-art cover for Moonlight `/appasset`.
 /// If `cover_path` is provided and points to a valid PNG or SVG file, it is used directly
 /// (SVG rendered via `rsvg-convert`). Otherwise a clean card with the real system app logo
@@ -384,7 +428,7 @@ pub fn render_app_box_art(
     let assets_dir = default_state_dir().join("assets");
     let _ = std::fs::create_dir_all(&assets_dir);
     let hash = box_art_cache_key(title, category, description, icon_path.as_deref());
-    let png_path = assets_dir.join(format!("{id}-v3-{hash:016x}.png"));
+    let png_path = assets_dir.join(format!("{id}-v4-{hash:016x}.png"));
     if let Ok(bytes) = std::fs::read(&png_path)
         && bytes.len() > 256
     {
@@ -410,12 +454,12 @@ pub fn render_app_box_art(
         _ => ("#38bdf8", "#1e3a5f", fallback_glyph.as_str()),
     };
 
-    let emblem_svg = if let Some(ref ip) = icon_path {
-        let href = format!("file://{}", ip.display());
+    let emblem_svg = if let Some(ref ip) = icon_path
+        && let Some(data_uri) = icon_to_data_uri(ip)
+    {
         format!(
-            r##"<circle cx="300" cy="275" r="175" fill="url(#glow)"/>
-  <image href="{}" x="165" y="140" width="270" height="270" preserveAspectRatio="xMidYMid meet"/>"##,
-            xml_escape(&href)
+            r##"<circle cx="300" cy="275" r="185" fill="url(#glow)"/>
+  <image href="{data_uri}" x="165" y="140" width="270" height="270" preserveAspectRatio="xMidYMid meet"/>"##
         )
     } else if id == "test-pattern" {
         r##"<circle cx="300" cy="275" r="175" fill="url(#glow)"/>
@@ -489,7 +533,7 @@ pub fn render_app_box_art(
 </svg>"##
     );
 
-    let svg_path = assets_dir.join(format!("{id}-v3-{hash:016x}.svg"));
+    let svg_path = assets_dir.join(format!("{id}-v4-{hash:016x}.svg"));
     if std::fs::write(&svg_path, svg).is_err() {
         return None;
     }
