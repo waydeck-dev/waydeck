@@ -1,5 +1,6 @@
 <div align="center">
   <h1 align="center">waydeck</h1>
+  <p align="center"><strong>Build Your Own Cloud Gaming Platform.</strong></p>
   <p align="center">A Wayland-based game streaming server — no monitor required, native resolution &amp; refresh rate for every device, compatible with Moonlight.</p>
   <p align="center">English | <a href="README.zh.md">中文</a></p>
 

@@ -1,5 +1,6 @@
 <div align="center">
   <h1 align="center">waydeck</h1>
+  <p align="center"><strong>搭建你自己的云游戏平台。</strong></p>
   <p align="center">基于 Wayland 协议的游戏串流服务端 —— 无需显示器，适配任意设备原生分辨率与刷新率，兼容 Moonlight 客户端</p>
   <p align="center"><a href="README.md">English</a> | 中文</p>
 
