@@ -3,13 +3,14 @@
 # Waydeck only maintains launcher entries (Lutris and Steam by default) — individual game
 # parameters stay in each launcher so your existing PC settings are reused directly.
 # You can also add, edit, or delete entries directly from the Waydeck Web UI.
-# Complex headless desktop environments (e.g. nested KDE Plasma) are managed separately
-# as Waydeck plugins under `~/.local/share/waydeck/plugins/` or `/usr/share/waydeck/plugins/`.
+# Each app can define `description` and an optional `cover` image path (PNG or SVG).
 
 [[apps]]
 id = "lutris"
 title = "Lutris"
 category = "Launcher"
+description = "Unified Linux game library & Wine/Proton runner"
+# cover = "/path/to/lutris-cover.png"
 command = "lutris"
 args = []
 isolated_dbus = true
@@ -18,6 +19,8 @@ isolated_dbus = true
 id = "steam"
 title = "Steam Big Picture"
 category = "Launcher"
+description = "Steam gamepad UI for couch & handheld streaming"
+# cover = "/path/to/steam-cover.png"
 command = "steam"
 args = ["-gamepadui"]
 isolated_dbus = true

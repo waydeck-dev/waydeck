@@ -112,6 +112,8 @@ pub struct AppEntryInfo {
     pub id: String,
     pub title: String,
     pub category: String,
+    pub description: String,
+    pub cover: Option<String>,
     pub command: String,
     pub args: Vec<String>,
     pub isolated_dbus: bool,
@@ -600,6 +602,8 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                     id: info.id,
                     title: info.title,
                     category: info.category,
+                    description: entry.description.clone(),
+                    cover: entry.cover.clone(),
                     command: entry.command.clone(),
                     args: entry.args.clone(),
                     isolated_dbus: entry.isolated_dbus,
@@ -629,6 +633,10 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                 title: String,
                 #[serde(default = "default_app_category")]
                 category: String,
+                #[serde(default)]
+                description: String,
+                #[serde(default)]
+                cover: Option<String>,
                 command: String,
                 #[serde(default)]
                 args: Vec<String>,
@@ -674,6 +682,10 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
 
             let mut catalog = ctx.catalog.lock().unwrap();
             let existing = catalog.find(&id).cloned();
+            let cover = parsed
+                .cover
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             let entry = AppEntry {
                 id: id.clone(),
                 title,
@@ -682,6 +694,8 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                 args,
                 env: existing.as_ref().map(|e| e.env.clone()).unwrap_or_default(),
                 working_dir: existing.and_then(|e| e.working_dir),
+                description: parsed.description.trim().to_owned(),
+                cover,
                 isolated_dbus: parsed.isolated_dbus,
             };
             catalog.upsert(entry);

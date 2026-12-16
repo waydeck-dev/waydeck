@@ -24,6 +24,8 @@ const form = reactive({
   id: '',
   title: '',
   category: 'Launcher',
+  description: '',
+  cover: '',
   command: '',
   argsText: '',
   isolated_dbus: true,
@@ -34,6 +36,8 @@ const openCreate = () => {
   form.id = ''
   form.title = ''
   form.category = 'Launcher'
+  form.description = ''
+  form.cover = ''
   form.command = ''
   form.argsText = ''
   form.isolated_dbus = true
@@ -45,6 +49,8 @@ const openEdit = (app: AppEntryInfo) => {
   form.id = app.id
   form.title = app.title
   form.category = app.category
+  form.description = app.description ?? ''
+  form.cover = app.cover ?? ''
   form.command = app.command
   form.argsText = app.args.join(' ')
   form.isolated_dbus = app.isolated_dbus
@@ -65,6 +71,8 @@ const submitForm = () => {
     id: form.id.trim(),
     title: form.title.trim(),
     category: form.category.trim() || 'Launcher',
+    description: form.description.trim(),
+    cover: form.cover.trim() || null,
     command: form.command.trim(),
     args,
     isolated_dbus: form.isolated_dbus,
@@ -85,7 +93,7 @@ const confirmDelete = (app: AppEntryInfo) => {
     <div>
       <h1 class="page-title">应用管理</h1>
       <p class="page-desc">
-        用于直接启动单体游戏启动器或程序（默认内置 <strong>Lutris</strong> 与 <strong>Steam Big Picture</strong>），增删后实时热更新 Moonlight 列表。无头远程桌面等复杂嵌套环境请前往「插件管理」。
+        用于直接启动单体游戏启动器或程序（默认内置 <strong>Lutris</strong> 与 <strong>Steam Big Picture</strong>），每个应用可自定义描述与封面图（PNG/SVG），增删后实时热更新 Moonlight 列表。
       </p>
       <p v-if="configPath" class="mono" style="margin-top: 4px; font-size: 11px; color: var(--text-muted)">
         配置文件: {{ configPath }}
@@ -130,6 +138,23 @@ const confirmDelete = (app: AppEntryInfo) => {
         <input v-model="form.command" class="input-text mono" placeholder="例如: retroarch" required />
       </div>
       <div class="field" style="grid-column: 1 / -1">
+        <label>应用描述（显示在 Moonlight 封面底部）</label>
+        <input
+          v-model="form.description"
+          class="input-text"
+          placeholder="例如: Epic / GOG / Amazon game launcher"
+          required
+        />
+      </div>
+      <div class="field" style="grid-column: 1 / -1">
+        <label>自定义封面路径（可选，支持 PNG / SVG）</label>
+        <input
+          v-model="form.cover"
+          class="input-text mono"
+          placeholder="留空则自动生成含标题与描述的 600×800 封面，如 /path/to/cover.png"
+        />
+      </div>
+      <div class="field" style="grid-column: 1 / -1">
         <label>启动参数（空格分隔，可选）</label>
         <input v-model="form.argsText" class="input-text mono" placeholder="例如: --fullscreen 或 -gamepadui" />
         <span class="field-hint">支持大屏模式的启动器建议填全屏/大屏参数（如 RetroArch 填 --fullscreen，Steam 填 -gamepadui）。</span>
@@ -162,7 +187,12 @@ const confirmDelete = (app: AppEntryInfo) => {
         <tr v-for="app in apps" :key="app.id">
           <td>
             <div style="font-weight: 500">{{ app.title }}</div>
-            <div class="mono" style="font-size: 11px; color: var(--text-muted)">{{ app.id }}</div>
+            <div v-if="app.description" style="font-size: 12px; color: var(--text-secondary)">
+              {{ app.description }}
+            </div>
+            <div class="mono" style="font-size: 11px; color: var(--text-muted)">
+              {{ app.id }}<span v-if="app.cover"> · 自定义封面</span>
+            </div>
           </td>
           <td style="color: var(--text-secondary)">{{ app.category }}</td>
           <td class="mono" style="color: var(--text-secondary); font-size: 12px">

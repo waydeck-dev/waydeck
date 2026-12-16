@@ -51,6 +51,8 @@ export interface AppEntryInfo {
   id: string
   title: string
   category: string
+  description: string
+  cover: string | null
   command: string
   args: string[]
   isolated_dbus: boolean
@@ -62,6 +64,8 @@ export interface UpsertAppPayload {
   id: string
   title: string
   category: string
+  description: string
+  cover: string | null
   command: string
   args: string[]
   isolated_dbus: boolean

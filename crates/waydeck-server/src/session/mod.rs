@@ -1094,7 +1094,13 @@ fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<Moonl
         numeric_id: stable_moonlight_app_id("test-pattern"),
         id: "test-pattern".into(),
         title: "Waydeck Test".into(),
-        box_art_png: render_app_box_art("test-pattern", "Waydeck Test", "Diagnostic"),
+        box_art_png: render_app_box_art(
+            "test-pattern",
+            "Waydeck Test",
+            "Diagnostic",
+            "Frame pacing & encode latency test",
+            None,
+        ),
     });
     if mode == ServerMode::Compositor {
         let mut published_ids = std::collections::HashSet::new();
@@ -1104,11 +1110,18 @@ fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<Moonl
             if !is_executable_available(&entry.command) || !published_ids.insert(entry.id.clone()) {
                 continue;
             }
+            let cover = entry.cover.as_deref().map(std::path::Path::new);
             ml_apps.push(MoonlightAppEntry {
                 numeric_id: stable_moonlight_app_id(&entry.id),
                 id: entry.id.clone(),
                 title: entry.title.clone(),
-                box_art_png: render_app_box_art(&entry.id, &entry.title, &entry.category),
+                box_art_png: render_app_box_art(
+                    &entry.id,
+                    &entry.title,
+                    &entry.category,
+                    &entry.description,
+                    cover,
+                ),
             });
         }
 
@@ -1124,6 +1137,8 @@ fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<Moonl
                     &plugin.manifest.id,
                     &plugin.manifest.name,
                     &plugin.manifest.category,
+                    &plugin.manifest.description,
+                    plugin.cover_path.as_deref(),
                 ),
             });
         }

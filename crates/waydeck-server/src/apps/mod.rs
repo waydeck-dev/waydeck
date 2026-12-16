@@ -35,6 +35,10 @@ pub struct AppEntry {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub working_dir: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub cover: Option<String>,
     /// Wrap the launcher in `dbus-run-session` (default: `true`) so single-instance GTK/Qt
     /// launchers like Lutris run cleanly isolated from any host desktop (and work with no desktop).
     #[serde(default = "default_true")]
@@ -189,61 +193,205 @@ pub fn default_state_dir() -> PathBuf {
     PathBuf::from("/tmp/waydeck")
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn wrap_text_chars(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+
+    for word in trimmed.split_whitespace() {
+        let wlen = word.chars().count();
+        if current.is_empty() {
+            if wlen > max_chars {
+                let chars: Vec<char> = word.chars().collect();
+                let mut i = 0;
+                while i < chars.len() {
+                    if lines.len() + 1 == max_lines && i + max_chars < chars.len() {
+                        let slice: String = chars[i..i + max_chars.saturating_sub(1)].iter().collect();
+                        lines.push(format!("{slice}…"));
+                        return lines;
+                    }
+                    let end = (i + max_chars).min(chars.len());
+                    lines.push(chars[i..end].iter().collect());
+                    if lines.len() >= max_lines {
+                        return lines;
+                    }
+                    i = end;
+                }
+            } else {
+                current.push_str(word);
+                count = wlen;
+            }
+        } else if count + 1 + wlen <= max_chars {
+            current.push(' ');
+            current.push_str(word);
+            count += 1 + wlen;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            if lines.len() >= max_lines {
+                if let Some(last) = lines.last_mut()
+                    && !last.ends_with('…')
+                {
+                    let mut chars: Vec<char> = last.chars().collect();
+                    if chars.len() >= max_chars {
+                        chars.truncate(max_chars.saturating_sub(1));
+                    }
+                    *last = format!("{}…", chars.into_iter().collect::<String>());
+                }
+                return lines;
+            }
+            current.push_str(word);
+            count = wlen;
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current);
+    }
+    lines
+}
+
+fn box_art_cache_key(title: &str, category: &str, description: &str, cover_path: Option<&Path>) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for part in [
+        title,
+        category,
+        description,
+        cover_path.and_then(|p| p.to_str()).unwrap_or(""),
+    ] {
+        for b in part.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 /// Generate (and cache on disk) a crisp 600x800 PNG box-art cover for Moonlight `/appasset`.
-/// Uses `rsvg-convert` if available; returns `None` otherwise so Moonlight falls back to its titled card.
-pub fn render_app_box_art(id: &str, title: &str, category: &str) -> Option<Vec<u8>> {
+/// If `cover_path` is provided and points to a valid PNG or SVG file, it is used directly
+/// (SVG rendered via `rsvg-convert`). Otherwise a clean card with `title`, `category`, and
+/// `description` is rendered.
+pub fn render_app_box_art(
+    id: &str,
+    title: &str,
+    category: &str,
+    description: &str,
+    cover_path: Option<&Path>,
+) -> Option<Vec<u8>> {
+    // 1. Prefer explicit custom cover image if present.
+    if let Some(cp) = cover_path
+        && cp.is_file()
+    {
+        if cp
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        {
+            let assets_dir = default_state_dir().join("assets");
+            let _ = std::fs::create_dir_all(&assets_dir);
+            let hash = box_art_cache_key(title, category, description, Some(cp));
+            let png_path = assets_dir.join(format!("{id}-cover-{hash:016x}.png"));
+            if let Ok(bytes) = std::fs::read(&png_path)
+                && bytes.len() > 256
+            {
+                return Some(bytes);
+            }
+            let status = Command::new("rsvg-convert")
+                .args(["-w", "600", "-h", "800", "-o", png_path.to_str()?, cp.to_str()?])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .ok()?;
+            if status.success()
+                && let Ok(bytes) = std::fs::read(&png_path)
+            {
+                return Some(bytes);
+            }
+        } else if let Ok(bytes) = std::fs::read(cp)
+            && !bytes.is_empty()
+        {
+            return Some(bytes);
+        }
+    }
+
+    // 2. Fallback: generate a card showing title, category, and app/plugin description.
     let assets_dir = default_state_dir().join("assets");
     let _ = std::fs::create_dir_all(&assets_dir);
-    let png_path = assets_dir.join(format!("{id}-v1.png"));
+    let hash = box_art_cache_key(title, category, description, None);
+    let png_path = assets_dir.join(format!("{id}-v2-{hash:016x}.png"));
     if let Ok(bytes) = std::fs::read(&png_path)
         && bytes.len() > 256
     {
         return Some(bytes);
     }
 
+    let fallback_glyph = title
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .or_else(|| id.chars().find(|c| c.is_alphanumeric()))
+        .unwrap_or('W')
+        .to_ascii_uppercase()
+        .to_string();
+
     let (accent, accent_dark, glyph) = match id {
         "steam" => ("#38bdf8", "#0c4a6e", "S"),
         "lutris" => ("#f59e0b", "#78350f", "L"),
         "vkcube" => ("#34d399", "#064e3b", "V"),
-        "test-pattern" => ("#a78bfa", "#3b0764", "P"),
+        "test-pattern" => ("#a78bfa", "#3b0764", "T"),
         "kde-desktop" => ("#2dd4bf", "#134e4a", "K"),
         "heroic" => ("#f472b6", "#831843", "H"),
         "retroarch" => ("#fb7185", "#881337", "R"),
-        _ => ("#38bdf8", "#1e3a5f", "G"),
+        _ => ("#38bdf8", "#1e3a5f", fallback_glyph.as_str()),
     };
 
-    let safe_title = title
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let safe_cat = category
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-
-    // Split long titles into up to 2 lines so nothing overflows the 600px card width.
-    let (line1, line2) = if safe_title.len() > 14 {
-        let mid = safe_title
-            .rfind(' ')
-            .filter(|&i| i >= 6 && i <= 18)
-            .or_else(|| safe_title.find(' '))
-            .unwrap_or(safe_title.len());
-        let (a, b) = safe_title.split_at(mid);
-        (a.trim(), b.trim())
+    let safe_title_lines = wrap_text_chars(title, 15, 2);
+    let safe_cat = xml_escape(category);
+    let desc_source = if description.trim().is_empty() {
+        match category.to_ascii_lowercase().as_str() {
+            "desktop" => "Nested headless Wayland desktop",
+            "diagnostic" => "Streaming latency & smoothness check",
+            _ => "Game launcher & streaming app",
+        }
     } else {
-        (safe_title.as_str(), "")
+        description.trim()
+    };
+    let desc_lines = wrap_text_chars(desc_source, 30, 2);
+
+    let title_svg = match safe_title_lines.len() {
+        0 => String::new(),
+        1 => format!(
+            r##"<text x="52" y="622" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="46" font-weight="700" fill="#f1f5f9">{}</text>"##,
+            xml_escape(&safe_title_lines[0])
+        ),
+        _ => format!(
+            r##"<text x="52" y="592" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="42" font-weight="700" fill="#f1f5f9">{}</text>
+               <text x="52" y="644" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="42" font-weight="700" fill="#e2e8f0">{}</text>"##,
+            xml_escape(&safe_title_lines[0]),
+            xml_escape(&safe_title_lines[1])
+        ),
     };
 
-    let title_svg = if line2.is_empty() {
-        format!(
-            r##"<text x="52" y="650" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="48" font-weight="700" fill="#f1f5f9">{line1}</text>"##
-        )
-    } else {
-        format!(
-            r##"<text x="52" y="616" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="42" font-weight="700" fill="#f1f5f9">{line1}</text>
-               <text x="52" y="670" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="42" font-weight="700" fill="#e2e8f0">{line2}</text>"##
-        )
-    };
+    let desc_start_y = if safe_title_lines.len() > 1 { 696 } else { 678 };
+    let mut desc_svg = String::new();
+    for (i, line) in desc_lines.iter().enumerate() {
+        let y = desc_start_y + (i as i32) * 30;
+        desc_svg.push_str(&format!(
+            r##"<text x="52" y="{y}" font-family="Inter, Noto Sans CJK SC, sans-serif" font-size="21" fill="#cbd5e1">{}</text>"##,
+            xml_escape(line)
+        ));
+    }
 
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="800" viewBox="0 0 600 800">
@@ -260,16 +408,16 @@ pub fn render_app_box_art(id: &str, title: &str, category: &str) -> Option<Vec<u
   </defs>
   <rect width="600" height="800" fill="url(#bg)"/>
   <rect x="0" y="0" width="600" height="10" fill="{accent}"/>
-  <circle cx="300" cy="300" r="145" fill="url(#glow)" stroke="{accent}" stroke-opacity="0.45" stroke-width="3"/>
-  <text x="300" y="346" text-anchor="middle" font-family="Inter, sans-serif" font-size="136" font-weight="800" fill="#f8fafc">{glyph}</text>
-  <rect x="52" y="520" width="148" height="38" rx="19" fill="{accent}" fill-opacity="0.22" stroke="{accent}" stroke-opacity="0.55" stroke-width="1.5"/>
-  <text x="126" y="545" text-anchor="middle" font-family="Inter, sans-serif" font-size="19" font-weight="600" fill="{accent}">{safe_cat}</text>
+  <circle cx="300" cy="285" r="142" fill="url(#glow)" stroke="{accent}" stroke-opacity="0.45" stroke-width="3"/>
+  <text x="300" y="331" text-anchor="middle" font-family="Inter, sans-serif" font-size="132" font-weight="800" fill="#f8fafc">{glyph}</text>
+  <rect x="52" y="492" width="156" height="38" rx="19" fill="{accent}" fill-opacity="0.22" stroke="{accent}" stroke-opacity="0.55" stroke-width="1.5"/>
+  <text x="130" y="517" text-anchor="middle" font-family="Inter, sans-serif" font-size="19" font-weight="600" fill="{accent}">{safe_cat}</text>
   {title_svg}
-  <text x="52" y="732" font-family="Inter, sans-serif" font-size="20" fill="#94a3b8">Waydeck Zero-Copy Host</text>
+  {desc_svg}
 </svg>"##
     );
 
-    let svg_path = assets_dir.join(format!("{id}-v1.svg"));
+    let svg_path = assets_dir.join(format!("{id}-v2-{hash:016x}.svg"));
     if std::fs::write(&svg_path, svg).is_err() {
         return None;
     }
@@ -344,6 +492,8 @@ fn builtin_default_apps() -> Vec<AppEntry> {
             args: vec![],
             env: BTreeMap::new(),
             working_dir: None,
+            description: "Unified Linux game library & Wine/Proton runner".into(),
+            cover: None,
             isolated_dbus: true,
         },
         AppEntry {
@@ -354,6 +504,8 @@ fn builtin_default_apps() -> Vec<AppEntry> {
             args: vec![],
             env: BTreeMap::new(),
             working_dir: None,
+            description: "Steam gamepad UI for couch & handheld streaming".into(),
+            cover: None,
             isolated_dbus: true,
         },
     ]

@@ -48,6 +48,8 @@ pub struct PluginManifest {
     pub category: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub cover: Option<String>,
     pub entrypoint: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -116,6 +118,7 @@ pub struct InstalledPlugin {
     pub manifest: PluginManifest,
     pub dir: PathBuf,
     pub entrypoint_path: PathBuf,
+    pub cover_path: Option<PathBuf>,
     pub entrypoint_executable: bool,
     pub missing_requires: Vec<String>,
     pub available: bool,
@@ -146,6 +149,11 @@ impl InstalledPlugin {
             args: self.manifest.args.clone(),
             env,
             working_dir: Some(self.dir.to_string_lossy().into_owned()),
+            description: self.manifest.description.clone(),
+            cover: self
+                .cover_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             isolated_dbus: self.manifest.isolated_dbus,
         }
     }
@@ -326,6 +334,13 @@ fn load_single_plugin(plugin_dir: &Path, manifest_path: &Path) -> Result<Install
     validate_plugin_id(&manifest.id)?;
 
     let entrypoint_path = resolve_entrypoint(plugin_dir, &manifest.entrypoint)?;
+    let cover_path = manifest
+        .cover
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|rel| resolve_entrypoint(plugin_dir, rel).ok())
+        .filter(|p| p.is_file());
     let entrypoint_executable = is_executable_available(&entrypoint_path.to_string_lossy());
 
     let missing_requires: Vec<String> = manifest
@@ -347,6 +362,7 @@ fn load_single_plugin(plugin_dir: &Path, manifest_path: &Path) -> Result<Install
         manifest,
         dir: plugin_dir.to_path_buf(),
         entrypoint_path,
+        cover_path,
         entrypoint_executable,
         missing_requires,
         available,
