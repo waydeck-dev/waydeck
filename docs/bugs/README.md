@@ -9,3 +9,4 @@
 - [2026-12-17 串流游戏内手柄无输入：Wine `winedevice` 未枚举虚拟 Xbox 360 手柄（非 GameSir 协议问题）](2026-12-17-wine-virtual-gamepad-enumeration-missing.md)
 - [2026-12-18 HDR10 串流下 OSD 控件文字发灰发虚：文字预乘 alpha 漏乘 255 + 203-nit PQ 映射压暗 UI](2026-12-18-hdr-osd-text-washed-out.md)
 - [2026-12-18 Moonlight 启动 Steam Big Picture 更新后串流退出：wayland-backend 对象销毁路径 panic](2026-12-18-steam-bigpicture-stream-exit-on-launch.md)
+- [2026-12-18 Moonlight 申请码率 4/5 Mbps 时服务端显示 7 Mbps 且实际峰值超过 10 Mbps：OSD 临时抬码 + 未按总预算扣除 FEC/音频](2026-12-18-moonlight-bitrate-overshoot-osd-boost.md)

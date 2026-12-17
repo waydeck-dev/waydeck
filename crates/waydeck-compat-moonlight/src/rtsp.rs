@@ -361,6 +361,13 @@ fn hex_ascii_16(raw: &[u8; 16]) -> [u8; 16] {
 fn parse_announce_sdp(sdp: &str, out: &mut NegotiatedRtspSession) {
     let mut csc_mode: Option<u32> = None;
     let mut dynamic_range: u32 = 0;
+    // Moonlight sends two bitrate attributes: `x-nv-vqos[0].bw.maximumBitrateKbps`
+    // carries the encoder budget after its own FEC/audio headroom, while
+    // `x-ml-video.configuredBitrateKbps` is the bitrate the user actually selected in
+    // the client UI. The latter is the authoritative total network budget; older/non-
+    // Moonlight clients may only send the former.
+    let mut maximum_bitrate_kbps: Option<u32> = None;
+    let mut configured_bitrate_kbps: Option<u32> = None;
 
     for raw_line in sdp.lines() {
         let line = raw_line.trim();
@@ -407,11 +414,18 @@ fn parse_announce_sdp(sdp: &str, out: &mut NegotiatedRtspSession) {
                 2 => out.codec = VideoCodec::Av1,
                 _ => out.codec = VideoCodec::Hevc,
             },
-            "x-nv-vqos[0].bw.maximumBitrateKbps" | "x-ml-video.configuredBitrateKbps" => {
+            "x-nv-vqos[0].bw.maximumBitrateKbps" => {
                 if let Ok(v) = val.parse::<u32>()
                     && v >= 500
                 {
-                    out.bitrate_kbps = v;
+                    maximum_bitrate_kbps = Some(v);
+                }
+            }
+            "x-ml-video.configuredBitrateKbps" => {
+                if let Ok(v) = val.parse::<u32>()
+                    && v >= 500
+                {
+                    configured_bitrate_kbps = Some(v);
                 }
             }
             "x-nv-vqos[0].fec.repairPercent" => {
@@ -467,6 +481,71 @@ fn parse_announce_sdp(sdp: &str, out: &mut NegotiatedRtspSession) {
             4 | 5 => PixelFormat::P010Bt2020,
             _ => PixelFormat::Nv12LimitedBt709,
         };
+    }
+
+    if let Some(configured) = configured_bitrate_kbps.or(maximum_bitrate_kbps) {
+        out.bitrate_kbps = configured;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn base_session() -> NegotiatedRtspSession {
+        NegotiatedRtspSession {
+            peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345),
+            client_name: "Moonlight".into(),
+            app_id: "test".into(),
+            width: 1280,
+            height: 720,
+            fps_num: 60,
+            fps_den: 1,
+            codec: VideoCodec::Hevc,
+            pixel_format: PixelFormat::Nv12LimitedBt709,
+            bitrate_kbps: 20_000,
+            packet_size: 1392,
+            fec_percentage: 20,
+            min_required_fec_packets: 2,
+            audio_channels: 2,
+            audio_frame_duration: AudioFrameDuration::Ms5,
+            audio_encrypted: false,
+            control_enc_v2: true,
+            rikey: [0u8; 16],
+            rikeyid: 0,
+            video_ping_payload: [0u8; 16],
+            audio_ping_payload: [0u8; 16],
+        }
+    }
+
+    #[test]
+    fn configured_bitrate_wins_over_encoder_budget_regardless_of_order() {
+        let mut first = base_session();
+        parse_announce_sdp(
+            "a=x-ml-video.configuredBitrateKbps:4000\r\n\
+             a=x-nv-vqos[0].bw.maximumBitrateKbps:3200\r\n",
+            &mut first,
+        );
+        assert_eq!(first.bitrate_kbps, 4000);
+
+        let mut second = base_session();
+        parse_announce_sdp(
+            "a=x-nv-vqos[0].bw.maximumBitrateKbps:2700\r\n\
+             a=x-ml-video.configuredBitrateKbps:4000\r\n",
+            &mut second,
+        );
+        assert_eq!(second.bitrate_kbps, 4000);
+    }
+
+    #[test]
+    fn legacy_client_falls_back_to_maximum_bitrate() {
+        let mut session = base_session();
+        parse_announce_sdp(
+            "a=x-nv-vqos[0].bw.maximumBitrateKbps:4500\r\n",
+            &mut session,
+        );
+        assert_eq!(session.bitrate_kbps, 4500);
     }
 }
 

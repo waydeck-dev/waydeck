@@ -84,7 +84,7 @@ const hostAddress = () => {
         <div class="metric-value mono">{{ status.compute_us }}<span class="metric-unit">µs</span></div>
       </div>
       <div class="metric-box">
-        <div class="metric-label">当前码率</div>
+        <div class="metric-label">实测码率</div>
         <div class="metric-value mono">{{ (status.bitrate_kbps / 1000).toFixed(1) }}<span class="metric-unit">Mbps</span></div>
       </div>
       <div class="metric-box">

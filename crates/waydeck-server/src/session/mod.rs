@@ -3,36 +3,36 @@ use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use tracing::{debug, info, warn};
 use waydeck_compat_moonlight::{MoonlightAppEntry, MoonlightConfig, MoonlightPorts};
 use waydeck_proto::{
     AppLifecycleState, AppStatus, HdrMetadata, PixelFormat, ServerCapabilities, ServerTelemetry,
     VideoCodec,
 };
 use waydeck_sync::{
-    now_us, AdaptiveLinkConfig, AdaptiveLinkController, FramePacer, PacingMode, PllConfig,
-    PllState, RateControlStrategy,
+    AdaptiveLinkConfig, AdaptiveLinkController, FramePacer, PacingMode, PllConfig, PllState,
+    RateControlStrategy, now_us,
 };
-use tracing::{debug, info, warn};
 
 use crate::apps::{
-    is_executable_available, render_app_box_art, AppCatalog, AppManager, SessionLaunchContext,
+    AppCatalog, AppManager, SessionLaunchContext, is_executable_available, render_app_box_art,
 };
 use crate::plugins::PluginCatalog;
 
 use crate::audio::{
-    enforce_isolated_audio_sink, wait_for_pulse_sink, AudioPipeline, AudioSourceMode,
+    AudioPipeline, AudioSourceMode, enforce_isolated_audio_sink, wait_for_pulse_sink,
 };
 use crate::compositor::{CapturedFrame, CompositorConfig, HeadlessCompositorHandle};
-use crate::encode::{probe_vulkan_devices, EncoderBackend, EncoderConfig, VideoEncoder};
+use crate::encode::{EncoderBackend, EncoderConfig, VideoEncoder, probe_vulkan_devices};
 use crate::input::{InputManager, InputManagerConfig};
 use crate::mcp::debug_session::DebugEngineConfig;
-use crate::mcp::{default_mcp_config_path, McpPersistedConfig};
+use crate::mcp::{McpPersistedConfig, default_mcp_config_path};
 use crate::osd::{NetQuality, OsdAction, OsdHandle, OsdStats};
 use crate::transport::{
     DiscoveryHandle, DiscoveryInfo, MoonlightTransport, NativeUdpConfig, NativeUdpTransport,
@@ -222,7 +222,10 @@ fn stable_moonlight_app_id(id: &str, box_art_png: Option<&[u8]>) -> u32 {
     if masked == 0 { 1 } else { masked }
 }
 
-fn build_server_capabilities(cfg: &ServerRuntimeConfig, has_intra_refresh: bool) -> ServerCapabilities {
+fn build_server_capabilities(
+    cfg: &ServerRuntimeConfig,
+    has_intra_refresh: bool,
+) -> ServerCapabilities {
     let mut caps = ServerCapabilities::VSYNC_PLL
         | ServerCapabilities::FIVE_STAGE_TELEMETRY
         | ServerCapabilities::DYNAMIC_BITRATE
@@ -332,80 +335,83 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
         Arc<dyn SessionTransport>,
         Option<DiscoveryHandle>,
         Option<Arc<waydeck_compat_moonlight::MoonlightServer>>,
-    ) =
-        match cfg.transport {
-            TransportKind::Moonlight => {
-                let ml_apps = build_moonlight_apps(cfg.mode, &app_manager);
-                info!(
-                    count = ml_apps.len(),
-                    apps = ?ml_apps.iter().map(|a| format!("{}({})", a.title, a.numeric_id)).collect::<Vec<_>>(),
-                    "published Moonlight app list (stable hashed IDs, filtered to installed executables & ready plugins)"
-                );
+    ) = match cfg.transport {
+        TransportKind::Moonlight => {
+            let ml_apps = build_moonlight_apps(cfg.mode, &app_manager);
+            info!(
+                count = ml_apps.len(),
+                apps = ?ml_apps.iter().map(|a| format!("{}({})", a.title, a.numeric_id)).collect::<Vec<_>>(),
+                "published Moonlight app list (stable hashed IDs, filtered to installed executables & ready plugins)"
+            );
 
-                let ml_transport = Arc::new(MoonlightTransport::start(
-                    MoonlightConfig {
-                        bind_ip: cfg.bind_addr.ip(),
-                        ports: MoonlightPorts::from_http_port(cfg.moonlight_http_port),
-                        hostname: host_name(),
-                        state_dir: cfg.moonlight_state_dir.clone(),
-                        default_width: cfg.width,
-                        default_height: cfg.height,
-                        default_fps: cfg.fps_num / cfg.fps_den.max(1),
-                        default_bitrate_kbps: cfg.bitrate_kbps,
-                        apps: ml_apps,
-                        enable_mdns: cfg.moonlight_enable_mdns,
-                        enable_builtin_pin_admin: cfg.web_bind_addr.is_none(),
-                        auto_pin: cfg.moonlight_auto_pin.clone(),
-                        pacing_fraction: cfg.moonlight_pacing_fraction,
-                        max_pacing_us: cfg.moonlight_max_pacing_us,
-                    },
-                    srv_caps,
-                )?);
-                let ml_arc = ml_transport.server_arc();
-                (ml_transport as Arc<dyn SessionTransport>, None, Some(ml_arc))
-            }
-            TransportKind::Native => {
-                let udp = Arc::new(NativeUdpTransport::bind(NativeUdpConfig {
-                    bind_addr: cfg.bind_addr,
+            let ml_transport = Arc::new(MoonlightTransport::start(
+                MoonlightConfig {
+                    bind_ip: cfg.bind_addr.ip(),
+                    ports: MoonlightPorts::from_http_port(cfg.moonlight_http_port),
+                    hostname: host_name(),
+                    state_dir: cfg.moonlight_state_dir.clone(),
                     default_width: cfg.width,
                     default_height: cfg.height,
-                    default_fps_num: cfg.fps_num,
-                    default_fps_den: cfg.fps_den,
+                    default_fps: cfg.fps_num / cfg.fps_den.max(1),
                     default_bitrate_kbps: cfg.bitrate_kbps,
-                    max_bitrate_kbps: cfg.max_bitrate_kbps,
-                    server_capabilities: srv_caps,
-                    session_timeout: Duration::from_secs(cfg.session_timeout_secs),
-                    lock_server_resolution: cfg.lock_server_resolution,
-                })?);
-                let disc = if let Some(disc_addr) = cfg.discovery_addr {
-                    let stream_port = udp.local_addr()?.port();
-                    let enc_label = match cfg.encoder_backend {
-                        EncoderBackend::Vulkan => "hevc_vulkan",
-                        EncoderBackend::Vaapi => "hevc_vaapi",
-                    };
-                    match DiscoveryHandle::spawn(
-                        disc_addr,
-                        DiscoveryInfo {
-                            stream_port,
-                            hostname: host_name(),
-                            gpu_name: gpu_name.clone(),
-                            encoder_name: enc_label.into(),
-                            mode: cfg.mode.as_str().into(),
-                            capabilities: srv_caps,
-                        },
-                    ) {
-                        Ok(d) => Some(d),
-                        Err(e) => {
-                            warn!(error = %e, %disc_addr, "discovery responder disabled");
-                            None
-                        }
-                    }
-                } else {
-                    None
+                    apps: ml_apps,
+                    enable_mdns: cfg.moonlight_enable_mdns,
+                    enable_builtin_pin_admin: cfg.web_bind_addr.is_none(),
+                    auto_pin: cfg.moonlight_auto_pin.clone(),
+                    pacing_fraction: cfg.moonlight_pacing_fraction,
+                    max_pacing_us: cfg.moonlight_max_pacing_us,
+                },
+                srv_caps,
+            )?);
+            let ml_arc = ml_transport.server_arc();
+            (
+                ml_transport as Arc<dyn SessionTransport>,
+                None,
+                Some(ml_arc),
+            )
+        }
+        TransportKind::Native => {
+            let udp = Arc::new(NativeUdpTransport::bind(NativeUdpConfig {
+                bind_addr: cfg.bind_addr,
+                default_width: cfg.width,
+                default_height: cfg.height,
+                default_fps_num: cfg.fps_num,
+                default_fps_den: cfg.fps_den,
+                default_bitrate_kbps: cfg.bitrate_kbps,
+                max_bitrate_kbps: cfg.max_bitrate_kbps,
+                server_capabilities: srv_caps,
+                session_timeout: Duration::from_secs(cfg.session_timeout_secs),
+                lock_server_resolution: cfg.lock_server_resolution,
+            })?);
+            let disc = if let Some(disc_addr) = cfg.discovery_addr {
+                let stream_port = udp.local_addr()?.port();
+                let enc_label = match cfg.encoder_backend {
+                    EncoderBackend::Vulkan => "hevc_vulkan",
+                    EncoderBackend::Vaapi => "hevc_vaapi",
                 };
-                (udp as Arc<dyn SessionTransport>, disc, None)
-            }
-        };
+                match DiscoveryHandle::spawn(
+                    disc_addr,
+                    DiscoveryInfo {
+                        stream_port,
+                        hostname: host_name(),
+                        gpu_name: gpu_name.clone(),
+                        encoder_name: enc_label.into(),
+                        mode: cfg.mode.as_str().into(),
+                        capabilities: srv_caps,
+                    },
+                ) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        warn!(error = %e, %disc_addr, "discovery responder disabled");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            (udp as Arc<dyn SessionTransport>, disc, None)
+        }
+    };
 
     let enc_label_init = match cfg.encoder_backend {
         EncoderBackend::Vulkan => "hevc_vulkan",
@@ -427,7 +433,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             fps: 0.0,
             compute_us: 0,
             encode_us: 0,
-            bitrate_kbps: cfg.bitrate_kbps,
+            bitrate_kbps: 0,
             fec_m: cfg.base_fec_m,
             active_fec_pct: 20,
             config: TuningConfig {
@@ -500,9 +506,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     Ok(batch) => {
                         for ev in batch {
                             let forward_wayland = mgr.handle_event(ev);
-                            if forward_wayland
-                                && let Some(ref comp) = input_comp
-                            {
+                            if forward_wayland && let Some(ref comp) = input_comp {
                                 comp.inject_input(ev);
                             }
                         }
@@ -530,8 +534,8 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 thread::sleep(Duration::from_millis(25));
             }
         }
-        let sink_env = (cfg.audio_mode == AudioSourceMode::PipeWire)
-            .then_some(cfg.audio_sink_name.as_str());
+        let sink_env =
+            (cfg.audio_mode == AudioSourceMode::PipeWire).then_some(cfg.audio_sink_name.as_str());
         match spawn_child_app(
             cmd_str,
             Some(comp.wayland_display()),
@@ -559,7 +563,8 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     // when a new session starts, or while the server is idle. Mid-stream preset switches must
     // NOT touch this: the game keeps rendering at the session's configured output resolution and
     // only the encoder's scaling target / network bandwidth changes.
-    let mut compositor_output_size: (u32, u32) = cfg.resolution_preset.resolve(cfg.width, cfg.height);
+    let mut compositor_output_size: (u32, u32) =
+        cfg.resolution_preset.resolve(cfg.width, cfg.height);
     // Current encoder target resolution (stream resolution after preset scaling).
     let mut active_stream_size: (u32, u32) = cfg.resolution_preset.resolve(cfg.width, cfg.height);
     // Start PipeWire isolated virtual sink persistently for the server's lifetime so launched
@@ -663,16 +668,20 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
 
     // OSD live-telemetry accumulators (reset every 250 ms telemetry window).
     let mut last_sent_overlay_rev: u64 = 0;
-    let mut active_session_cap_kbps: u32 = cfg.bitrate_kbps.min(cfg.max_bitrate_kbps).max(1_500);
+    // Client-requested total network budget (video + FEC + audio + protocol overhead) and
+    // the encoder-side video budget derived from it for the active session.
+    let mut active_session_total_cap_kbps: u32 =
+        cfg.bitrate_kbps.min(cfg.max_bitrate_kbps).max(500);
+    let mut active_session_video_cap_kbps: u32 = active_session_total_cap_kbps;
+    let mut session_audio_kbps: u32 = 0;
+    let mut session_requested_fec_pct: u8 = 20;
+    let mut session_fec_max_pct: u8 = 50;
     let mut stat_window_bytes: u64 = 0;
     let mut stat_window_frames: u64 = 0;
     let mut stat_window_latency_sum_us: u64 = 0;
     let mut stat_window_latency_n: u64 = 0;
     let mut recent_loss: VecDeque<(u64, u32)> = VecDeque::new();
     let mut last_osd_repaint_nudge_us: u64 = 0;
-    // Temporary encoder quality boost while the OSD panel is expanded.
-    let mut osd_quality_boost = false;
-    let mut osd_boost_state_since_us = now_us();
 
     while running.load(Ordering::Relaxed) {
         let iter_t0 = now_us();
@@ -697,18 +706,6 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 web_cmds.push(WebCommand::UpdateConfig(patch));
             }
         }
-        if update_osd_quality_boost(
-            &osd,
-            &mut encoder,
-            &mut osd_quality_boost,
-            &mut osd_boost_state_since_us,
-            &recent_loss,
-            iter_t0,
-            cfg.max_bitrate_kbps,
-        ) {
-            // Codec context reopen starts cleanly on an IDR frame.
-            need_idr = true;
-        }
         {
             for cmd in web_cmds {
                 match cmd {
@@ -718,7 +715,10 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     }
                     WebCommand::StopSession => {
                         if let Some(sess) = active_session.take() {
-                            info!(session_id = sess.session_id, "Web UI stopped active session");
+                            info!(
+                                session_id = sess.session_id,
+                                "Web UI stopped active session"
+                            );
                             encoder = None;
                             last_sent_overlay_rev = 0;
                             active_hdr_metadata = None;
@@ -745,7 +745,10 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         if let Some(ref ml) = moonlight_arc {
                             ml.update_apps(build_moonlight_apps(cfg.mode, &app_manager));
                         }
-                        info!(count, "Web UI updated app catalog (Moonlight applist hot-reloaded)");
+                        info!(
+                            count,
+                            "Web UI updated app catalog (Moonlight applist hot-reloaded)"
+                        );
                     }
                     WebCommand::SyncPlugins(new_plugins) => {
                         let count = new_plugins.plugins().len();
@@ -753,7 +756,10 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         if let Some(ref ml) = moonlight_arc {
                             ml.update_apps(build_moonlight_apps(cfg.mode, &app_manager));
                         }
-                        info!(count, "Web UI reloaded plugins (Moonlight applist hot-reloaded)");
+                        info!(
+                            count,
+                            "Web UI reloaded plugins (Moonlight applist hot-reloaded)"
+                        );
                     }
                     WebCommand::UpdateConfig(patch) => {
                         if let Some(mb) = patch.max_bitrate_kbps {
@@ -777,17 +783,21 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                             default_mode_changed = true;
                         }
                         if default_mode_changed && active_session.is_none() {
-                            let (new_w, new_h) = active_resolution_preset.resolve(cfg.width, cfg.height);
+                            let (new_w, new_h) =
+                                active_resolution_preset.resolve(cfg.width, cfg.height);
                             active_stream_size = (new_w, new_h);
                             compositor_output_size = (new_w, new_h);
                             if let Some(ref comp) = compositor {
                                 comp.resize_output(new_w, new_h, cfg.fps_num, cfg.fps_den);
                             }
                         }
+                        let mut budget_changed = false;
                         if let Some(fp) = patch.fec_percentage {
                             let clamped_fp = fp.min(50);
+                            session_requested_fec_pct = clamped_fp;
                             session_base_fec_pct = clamped_fp;
                             last_applied_fec_pct = clamped_fp;
+                            budget_changed = true;
                         }
                         if let Some(ref raw) = patch.rate_control_strategy
                             && let Some(strategy) = RateControlStrategy::parse_str(raw)
@@ -822,16 +832,79 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                             }
                         }
                         if let Some(bps) = patch.bitrate_kbps {
-                            let clamped = bps.clamp(1_000, 300_000);
-                            link_ctrl.set_user_bitrate_cap(clamped);
+                            let clamped =
+                                bps.clamp(1_000, 300_000).min(cfg.max_bitrate_kbps).max(500);
+                            cfg.bitrate_kbps = clamped;
+                            active_session_total_cap_kbps = clamped;
+                            budget_changed = true;
+                        }
+                        // Re-derive the encoder-side video budget from the client-facing
+                        // total bitrate whenever the user edits bitrate/FEC. Without this,
+                        // changing FEC or the total cap could push wire rate over the cap.
+                        if budget_changed && let Some(ref sess) = active_session {
+                            let total_cap = active_session_total_cap_kbps
+                                .min(cfg.max_bitrate_kbps)
+                                .max(500);
+                            active_session_total_cap_kbps = total_cap;
+                            let fps = (sess.fps_num as f64 / sess.fps_den.max(1) as f64).max(1.0);
+                            let (video_cap, fec_pct) = if moonlight_arc.is_some() {
+                                let budget = plan_moonlight_budget(
+                                    total_cap,
+                                    session_audio_kbps,
+                                    fps,
+                                    sess.mtu as usize,
+                                    session_requested_fec_pct,
+                                );
+                                (budget.video_kbps, budget.fec_pct)
+                            } else {
+                                (total_cap, session_requested_fec_pct)
+                            };
+                            active_session_video_cap_kbps = video_cap;
+                            session_base_fec_pct = fec_pct;
+                            last_applied_fec_pct = fec_pct;
+                            session_fec_max_pct = if fec_pct == 0 {
+                                0
+                            } else {
+                                fec_pct.saturating_add(10).min(50)
+                            };
+                            if let Some(ref ml) = moonlight_arc {
+                                ml.update_video_tuning(None, None, Some(fec_pct), Some(0));
+                            }
+                            let strategy = link_ctrl.strategy();
+                            link_ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig {
+                                strategy,
+                                min_bitrate_kbps: session_min_video_bitrate(video_cap),
+                                initial_bitrate_kbps: video_cap,
+                                max_bitrate_kbps: video_cap,
+                                base_fec_m: cfg.base_fec_m,
+                                ..Default::default()
+                            });
                             if let Some(enc) = encoder.as_mut() {
-                                if let Err(e) = enc.set_bitrate_kbps(clamped) {
-                                    warn!(error = %e, bitrate_kbps = clamped, "live encoder bitrate update failed");
+                                if let Err(e) = enc.set_bitrate_kbps(video_cap) {
+                                    warn!(
+                                        error = %e,
+                                        video_cap_kbps = video_cap,
+                                        "live encoder bitrate update failed"
+                                    );
                                 } else {
-                                    last_applied_bitrate_kbps = clamped;
+                                    last_applied_bitrate_kbps = video_cap;
                                     last_bitrate_apply_us = now_us();
-                                    info!(bitrate_kbps = clamped, "Web UI updated live encoder bitrate");
+                                    need_idr = true;
+                                    info!(
+                                        total_cap_kbps = total_cap,
+                                        video_cap_kbps = video_cap,
+                                        fec_pct,
+                                        "Web UI updated session network budget"
+                                    );
                                 }
+                            }
+                            if let Some(ref wui) = web_ui
+                                && let Ok(mut snap) = wui.snapshot().lock()
+                            {
+                                snap.config.bitrate_kbps = total_cap;
+                                snap.config.fec_percentage = session_requested_fec_pct;
+                                snap.active_fec_pct = fec_pct;
+                                snap.config.min_required_fec_packets = 0;
                             }
                         }
                         if let Some(ref raw_res) = patch.resolution_preset
@@ -857,12 +930,6 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                     match VideoEncoder::new(enc_cfg) {
                                         Ok(mut new_enc) => {
                                             new_enc.set_hdr_metadata(active_hdr_metadata);
-                                            if osd_quality_boost {
-                                                let _ = new_enc.set_osd_quality_boost(
-                                                    true,
-                                                    cfg.max_bitrate_kbps,
-                                                );
-                                            }
                                             // Mid-stream preset switch is strictly downstream:
                                             // keep the compositor / game render resolution untouched
                                             // and only let the encoder scale into the new target size.
@@ -875,19 +942,23 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                             if let Some(ref wui) = web_ui
                                                 && let Ok(mut snap) = wui.snapshot().lock()
                                             {
-                                                snap.active_session = Some(
-                                                    ActiveSessionInfo::from_session(
+                                                snap.active_session =
+                                                    Some(ActiveSessionInfo::from_session(
                                                         sess, new_w, new_h,
-                                                    ),
-                                                );
+                                                    ));
                                             }
                                             info!(
                                                 from_preset = prev.as_str(),
                                                 to_preset = preset.as_str(),
-                                                negotiated = format!("{}x{}", sess.width, sess.height),
-                                                game_render_res =
-                                                    format!("{}x{}", compositor_output_size.0, compositor_output_size.1),
-                                                stream_from = format!("{}x{}", old_size.0, old_size.1),
+                                                negotiated =
+                                                    format!("{}x{}", sess.width, sess.height),
+                                                game_render_res = format!(
+                                                    "{}x{}",
+                                                    compositor_output_size.0,
+                                                    compositor_output_size.1
+                                                ),
+                                                stream_from =
+                                                    format!("{}x{}", old_size.0, old_size.1),
                                                 stream_to = format!("{new_w}x{new_h}"),
                                                 "Web UI hot-switched stream encode scaling (compositor/game resolution unchanged)"
                                             );
@@ -937,7 +1008,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         codec = ?sess.codec,
                         pixel_format = ?sess.pixel_format,
                         hdr = is_hdr,
-                        bitrate_kbps = sess.bitrate_kbps,
+                        requested_bitrate_kbps = sess.bitrate_kbps,
                         pll_enabled = sess.capabilities.vsync_phase_feedback && !cfg.force_fixed_pacing,
                         "activating streaming pipeline for session"
                     );
@@ -948,6 +1019,57 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     }
                     compositor_output_size = (eff_w, eff_h);
 
+                    // Moonlight's configured bitrate is a total network budget (video + FEC
+                    // + audio + control/AV overhead), not a raw encoder target. Derive a
+                    // packet-aware video budget that also accounts for the per-frame FEC
+                    // minimum, and only shrink FEC when the requested cap cannot fit it.
+                    let total_cap_kbps = sess.bitrate_kbps.min(cfg.max_bitrate_kbps).max(500);
+                    session_audio_kbps =
+                        if sess.audio_enabled && cfg.audio_mode != AudioSourceMode::Disabled {
+                            cfg.audio_bitrate_bps.div_ceil(1_000)
+                        } else {
+                            0
+                        };
+                    let session_fps = (sess.fps_num as f64 / sess.fps_den.max(1) as f64).max(1.0);
+                    let requested_fec_pct = moonlight_arc
+                        .as_ref()
+                        .map(|ml| ml.current_video_params().fec_percentage)
+                        .unwrap_or(20);
+                    session_requested_fec_pct = requested_fec_pct;
+                    let (video_cap_kbps, effective_fec_pct) = if moonlight_arc.is_some() {
+                        let budget = plan_moonlight_budget(
+                            total_cap_kbps,
+                            session_audio_kbps,
+                            session_fps,
+                            sess.mtu as usize,
+                            requested_fec_pct,
+                        );
+                        info!(
+                            total_cap_kbps,
+                            video_cap_kbps = budget.video_kbps,
+                            requested_fec_pct,
+                            effective_fec_pct = budget.fec_pct,
+                            max_packets_per_frame = budget.max_packets_per_frame,
+                            data_packets = budget.data_packets,
+                            parity_packets = budget.parity_packets,
+                            "planned Moonlight network budget"
+                        );
+                        (budget.video_kbps, budget.fec_pct)
+                    } else {
+                        (total_cap_kbps, requested_fec_pct)
+                    };
+                    active_session_total_cap_kbps = total_cap_kbps;
+                    active_session_video_cap_kbps = video_cap_kbps;
+                    session_base_fec_pct = effective_fec_pct;
+                    last_applied_fec_pct = effective_fec_pct;
+                    session_fec_max_pct = if moonlight_arc.is_none() {
+                        50
+                    } else if effective_fec_pct == 0 {
+                        0
+                    } else {
+                        effective_fec_pct.saturating_add(10).min(50)
+                    };
+
                     let enc_cfg = EncoderConfig {
                         backend: cfg.encoder_backend,
                         vulkan_device_index: cfg.vulkan_device_index,
@@ -956,7 +1078,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         height: eff_h,
                         fps_num: sess.fps_num,
                         fps_den: sess.fps_den,
-                        bitrate_kbps: sess.bitrate_kbps,
+                        bitrate_kbps: video_cap_kbps,
                         codec: sess.codec,
                         pixel_format: sess.pixel_format,
                     };
@@ -991,28 +1113,23 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         }
                     }
 
-                    let pacing_mode = if sess.capabilities.vsync_phase_feedback
-                        && !cfg.force_fixed_pacing
-                    {
-                        PacingMode::VirtualVsyncPll
-                    } else {
-                        PacingMode::FixedPeriod
-                    };
+                    let pacing_mode =
+                        if sess.capabilities.vsync_phase_feedback && !cfg.force_fixed_pacing {
+                            PacingMode::VirtualVsyncPll
+                        } else {
+                            PacingMode::FixedPeriod
+                        };
                     pacer = FramePacer::new(
                         sess.fps_num,
                         sess.fps_den,
                         pacing_mode,
                         PllConfig::default(),
                     );
-                    let session_cap_kbps = sess.bitrate_kbps.min(cfg.max_bitrate_kbps).max(1_500);
-                    active_session_cap_kbps = session_cap_kbps;
                     // Every new stream starts from the collapsed docked button (position kept).
                     if let Some(ref osd_handle) = osd {
                         osd_handle.lock().unwrap().reset_inputs();
                     }
                     recent_loss.clear();
-                    osd_quality_boost = false;
-                    osd_boost_state_since_us = now_us();
                     stat_window_bytes = 0;
                     stat_window_frames = 0;
                     stat_window_latency_sum_us = 0;
@@ -1020,13 +1137,13 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     let active_strategy = link_ctrl.strategy();
                     link_ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig {
                         strategy: active_strategy,
-                        min_bitrate_kbps: 1_500,
-                        initial_bitrate_kbps: session_cap_kbps,
-                        max_bitrate_kbps: session_cap_kbps,
+                        min_bitrate_kbps: session_min_video_bitrate(video_cap_kbps),
+                        initial_bitrate_kbps: video_cap_kbps,
+                        max_bitrate_kbps: video_cap_kbps,
                         base_fec_m: cfg.base_fec_m,
                         ..Default::default()
                     });
-                    last_applied_bitrate_kbps = session_cap_kbps;
+                    last_applied_bitrate_kbps = video_cap_kbps;
                     last_bitrate_apply_us = now_us();
                     last_idr_sent_us = 0;
                     last_clean_tick_us = now_us();
@@ -1035,20 +1152,18 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     // pacing and cap kernel SO_SNDBUF to ~192 KB to prevent multi-second
                     // bufferbloat without inflating small-frame FEC overhead.
                     if let Some(ref ml) = moonlight_arc {
-                        let cur_params = ml.current_video_params();
-                        session_base_fec_pct = cur_params.fec_percentage.max(15);
-                        last_applied_fec_pct = session_base_fec_pct;
-                        if session_cap_kbps <= 15_000 {
+                        if total_cap_kbps <= 15_000 {
                             let wan_pacing_frac = cfg.moonlight_pacing_fraction.max(0.35);
                             let wan_max_pacing_us = cfg.moonlight_max_pacing_us.max(5_000);
                             ml.update_video_tuning(
                                 Some(wan_pacing_frac),
                                 Some(wan_max_pacing_us),
                                 Some(session_base_fec_pct),
-                                None,
+                                Some(0),
                             );
                             ml.set_video_send_buffer_bytes(192 * 1024);
                         } else {
+                            ml.update_video_tuning(None, None, Some(session_base_fec_pct), Some(0));
                             ml.set_video_send_buffer_bytes(4 * 1024 * 1024);
                         }
                     }
@@ -1079,7 +1194,9 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                     }
                                     audio_pipeline = Some(pipe);
                                 }
-                                Err(e) => warn!(error = %e, "failed starting audio pipeline; continuing video-only"),
+                                Err(e) => {
+                                    warn!(error = %e, "failed starting audio pipeline; continuing video-only")
+                                }
                             }
                         }
                     } else if cfg.audio_mode != AudioSourceMode::PipeWire {
@@ -1096,25 +1213,23 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                             .is_some_and(|d| !d.windows.is_empty());
                     ever_got_wayland_frame = app_already_active;
                     compositor_waiting_commit = false;
-                    if app_already_active
-                        && let Some(ref comp) = compositor
-                    {
+                    if app_already_active && let Some(ref comp) = compositor {
                         comp.wake_for_resume();
                     }
                     if let Some(ref wui) = web_ui
                         && let Ok(mut snap) = wui.snapshot().lock()
                     {
-                        snap.active_session = Some(ActiveSessionInfo::from_session(&sess, eff_w, eff_h));
-                        snap.bitrate_kbps = session_cap_kbps;
+                        snap.active_session =
+                            Some(ActiveSessionInfo::from_session(&sess, eff_w, eff_h));
+                        snap.bitrate_kbps = 0;
                         snap.active_fec_pct = last_applied_fec_pct;
-                        snap.config.bitrate_kbps = session_cap_kbps;
-                        snap.config.fec_percentage = session_base_fec_pct;
+                        snap.config.bitrate_kbps = total_cap_kbps;
+                        snap.config.fec_percentage = session_requested_fec_pct;
                         if let Some(ref ml) = moonlight_arc {
                             let cur_params = ml.current_video_params();
                             snap.config.pacing_fraction = cur_params.pacing_fraction;
                             snap.config.max_pacing_us = cur_params.max_pacing_us;
-                            snap.config.min_required_fec_packets =
-                                cur_params.min_required_fec_packets;
+                            snap.config.min_required_fec_packets = 0;
                         }
                         if let Some(ref enc) = encoder {
                             snap.encoder_name = enc.codec_name().to_owned();
@@ -1147,6 +1262,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         {
                             snap.active_session = None;
                             snap.fps = 0.0;
+                            snap.bitrate_kbps = 0;
                         }
                     }
                 }
@@ -1194,21 +1310,13 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         }
                     }
                     if request_idr {
-                        let rec = link_ctrl.on_nack_with_severity(
-                            missing_slices.max(2),
-                            true,
-                            now,
-                        );
+                        let rec = link_ctrl.on_nack_with_severity(missing_slices.max(2), true, now);
                         let active_fec_pct = if let Some(ref ml) = moonlight_arc {
-                            let desired_fec_pct =
-                                link_ctrl.recommended_moonlight_fec_pct(session_base_fec_pct);
+                            let desired_fec_pct = link_ctrl
+                                .recommended_moonlight_fec_pct(session_base_fec_pct)
+                                .min(session_fec_max_pct);
                             if desired_fec_pct != last_applied_fec_pct {
-                                ml.update_video_tuning(
-                                    None,
-                                    None,
-                                    Some(desired_fec_pct),
-                                    None,
-                                );
+                                ml.update_video_tuning(None, None, Some(desired_fec_pct), None);
                                 last_applied_fec_pct = desired_fec_pct;
                             }
                             desired_fec_pct
@@ -1499,7 +1607,8 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                 }
                                 push_osd_overlay(&osd, enc, &mut last_sent_overlay_rev);
                                 let enc_t0 = now_us();
-                                let res = enc.encode_dmabuf(frame_id, &desc, committed_us, force_idr);
+                                let res =
+                                    enc.encode_dmabuf(frame_id, &desc, committed_us, force_idr);
                                 stat_enc_call_us = stat_enc_call_us
                                     .saturating_add(now_us().saturating_sub(enc_t0));
                                 // Release Direct Scanout wl_buffer + explicit sync release_point AND
@@ -1590,10 +1699,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             stat_frames = stat_frames.saturating_add(1);
             match send_res {
                 Ok(stats) => {
-                    if osd.is_some() {
-                        stat_window_bytes = stat_window_bytes
-                            .saturating_add(stats.bytes_sent as u64);
-                    }
+                    stat_window_bytes = stat_window_bytes.saturating_add(stats.bytes_sent as u64);
                     if stats.packets_sent > 0 {
                         if osd.is_some() {
                             stat_window_frames = stat_window_frames.saturating_add(1);
@@ -1625,7 +1731,10 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             if let Some(limit) = cfg.max_frames
                 && total_frames_sent >= limit
             {
-                info!(total_frames_sent, "reached --max-frames limit; stopping cleanly");
+                info!(
+                    total_frames_sent,
+                    "reached --max-frames limit; stopping cleanly"
+                );
                 break;
             }
         }
@@ -1637,8 +1746,9 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             last_clean_tick_us = now;
             let _rec = link_ctrl.on_clean_tick(now);
             let active_fec_pct = if let Some(ref ml) = moonlight_arc {
-                let desired_fec_pct =
-                    link_ctrl.recommended_moonlight_fec_pct(session_base_fec_pct);
+                let desired_fec_pct = link_ctrl
+                    .recommended_moonlight_fec_pct(session_base_fec_pct)
+                    .min(session_fec_max_pct);
                 if desired_fec_pct != last_applied_fec_pct {
                     ml.update_video_tuning(None, None, Some(desired_fec_pct), None);
                     last_applied_fec_pct = desired_fec_pct;
@@ -1679,6 +1789,24 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             let elapsed_s = (now - last_telemetry_us) as f64 / 1_000_000.0;
             let fps_x100 = ((window_frames as f64 / elapsed_s.max(0.001)) * 100.0)
                 .clamp(0.0, u16::MAX as f64) as u16;
+            let measured_video_kbps = if elapsed_s > 0.0 {
+                ((stat_window_bytes as f64 * 8.0) / elapsed_s / 1000.0).round() as u32
+            } else {
+                0
+            };
+            // The user-facing egress number includes the reserved/estimated Opus audio
+            // stream, matching the client-requested total network budget.
+            let measured_total_kbps = measured_video_kbps.saturating_add(session_audio_kbps);
+            let actual_fps_pm = if elapsed_s > 0.0 {
+                (((stat_window_frames as f64) / elapsed_s) * 100.0).round() as u32
+            } else {
+                0
+            };
+            let host_latency_us = if stat_window_latency_n > 0 {
+                (stat_window_latency_sum_us / stat_window_latency_n).min(u32::MAX as u64) as u32
+            } else {
+                0
+            };
             let pll_st = pacer.pll_status();
             let telemetry = ServerTelemetry {
                 render_us: last_render_us,
@@ -1701,35 +1829,16 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 snap.fec_m = link_ctrl.current_fec_m();
                 snap.active_fec_pct = last_applied_fec_pct;
                 snap.active_app_id = app_manager.active_app_id().map(str::to_owned);
-                let live_kbps = encoder
-                    .as_ref()
-                    .map(|e| e.config().bitrate_kbps)
-                    .unwrap_or_else(|| link_ctrl.current_bitrate_kbps());
                 snap.push_telemetry(
                     fps_x100 as f64 / 100.0,
                     last_render_us,
                     last_encode_us,
-                    live_kbps,
+                    measured_total_kbps,
                 );
             }
 
             // Feed the server-side OSD (floating toolbar) with authoritative live stats.
             if let Some(ref osd_handle) = osd {
-                let measured_kbps = if elapsed_s > 0.0 {
-                    ((stat_window_bytes as f64 * 8.0) / elapsed_s / 1000.0).round() as u32
-                } else {
-                    0
-                };
-                let actual_fps_pm = if elapsed_s > 0.0 {
-                    (((stat_window_frames as f64) / elapsed_s) * 100.0).round() as u32
-                } else {
-                    0
-                };
-                let host_latency_us = if stat_window_latency_n > 0 {
-                    (stat_window_latency_sum_us / stat_window_latency_n).min(u32::MAX as u64) as u32
-                } else {
-                    0
-                };
                 while let Some(&(ts, _)) = recent_loss.front() {
                     if now.saturating_sub(ts) > 3_000_000 {
                         recent_loss.pop_front();
@@ -1738,7 +1847,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     }
                 }
                 let loss_events = recent_loss.len() as u32;
-                let cap_kbps = active_session_cap_kbps.max(1);
+                let cap_kbps = active_session_video_cap_kbps.max(1);
                 let current_kbps = link_ctrl.current_bitrate_kbps();
                 let throttled_pct = if current_kbps < cap_kbps {
                     (((cap_kbps - current_kbps) as f64 / cap_kbps as f64) * 100.0).round() as i32
@@ -1766,21 +1875,18 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     refreshed: true,
                     target_fps,
                     actual_fps_pm,
-                    bitrate_kbps: measured_kbps,
-                    target_bitrate_kbps: encoder
-                        .as_ref()
-                        .map(|e| e.effective_bitrate_kbps())
-                        .unwrap_or(last_applied_bitrate_kbps),
+                    bitrate_kbps: measured_total_kbps,
+                    cap_bitrate_kbps: active_session_total_cap_kbps,
                     host_latency_us,
                     quality,
                     quality_detail: loss_events.min(u8::MAX as u32) as u8,
                 };
                 osd_handle.lock().unwrap().update_stats(stats);
-                stat_window_bytes = 0;
-                stat_window_frames = 0;
-                stat_window_latency_sum_us = 0;
-                stat_window_latency_n = 0;
             }
+            stat_window_bytes = 0;
+            stat_window_frames = 0;
+            stat_window_latency_sum_us = 0;
+            stat_window_latency_n = 0;
 
             if now.saturating_sub(last_log_us) >= 2_000_000 {
                 let log_elapsed_s = now.saturating_sub(last_log_us) as f64 / 1_000_000.0;
@@ -1859,82 +1965,84 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     Ok(())
 }
 
-/// Hysteresis delays for the temporary OSD quality boost (in microseconds).
-/// Opening must persist briefly to avoid codec reopen churn on accidental clicks;
-/// closing waits longer so rapid open/close cycles do not thrash the encoder.
-const OSD_BOOST_ON_DELAY_US: u64 = 120_000;
-const OSD_BOOST_OFF_DELAY_US: u64 = 800_000;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MoonlightBudget {
+    /// Video encoder target in kbps.
+    video_kbps: u32,
+    /// FEC percentage that fits inside the total network budget (0 when packet budget is tight).
+    fec_pct: u8,
+    data_packets: u32,
+    parity_packets: u32,
+    max_packets_per_frame: u32,
+}
 
-/// Updates the temporary encoder bitrate boost while the OSD panel is expanded.
-/// Returns `true` when the effective encoder bitrate changed (caller should force an IDR).
-#[allow(clippy::too_many_arguments)]
-fn update_osd_quality_boost(
-    osd: &Option<OsdHandle>,
-    encoder: &mut Option<VideoEncoder>,
-    boost_active: &mut bool,
-    state_since_us: &mut u64,
-    recent_loss: &VecDeque<(u64, u32)>,
-    now: u64,
-    max_bitrate_kbps: u32,
-) -> bool {
-    let Some(handle) = osd else {
-        return false;
-    };
-    let panel_open = handle.lock().unwrap().panel_open();
-    let loss_events = recent_loss
-        .iter()
-        .filter(|&&(ts, _)| now.saturating_sub(ts) <= 3_000_000)
-        .count();
-    let severe_loss = loss_events >= 6;
-    // Back off immediately on severe congestion so the temporary OSD headroom cannot
-    // worsen an already degraded link.
-    let desired = panel_open && !severe_loss;
-    let delay_us = if desired {
-        OSD_BOOST_ON_DELAY_US
-    } else {
-        OSD_BOOST_OFF_DELAY_US
-    };
-    if desired == *boost_active {
-        *state_since_us = now;
-        return false;
-    }
-    if now.saturating_sub(*state_since_us) < delay_us && !(severe_loss && *boost_active) {
-        return false;
-    }
-    *boost_active = desired;
-    *state_since_us = now;
-    let Some(enc) = encoder.as_mut() else {
-        return false;
-    };
-    let prev_kbps = enc.effective_bitrate_kbps();
-    match enc.set_osd_quality_boost(desired, max_bitrate_kbps) {
-        Ok(()) => {
-            let effective_kbps = enc.effective_bitrate_kbps();
-            info!(
-                enabled = desired,
-                effective_kbps, "OSD temporary quality boost applied"
-            );
-            effective_kbps != prev_kbps
-        }
-        Err(e) => {
-            warn!(
-                error = %format!("{e:#}"),
-                enabled = desired,
-                "OSD temporary quality boost failed"
-            );
-            false
+/// Plans the encoder-side video budget for a Moonlight session from the client's
+/// user-selected total bitrate.
+///
+/// Moonlight's `configuredBitrateKbps` is a total network budget. The RTP sender adds
+/// 32 bytes of header per 1424-byte wire packet plus Reed-Solomon parity packets, and
+/// audio/control traffic also consumes part of the budget. This helper converts the total
+/// cap into an integer data/parity packet plan per frame, disables FEC when the budget
+/// cannot fit useful video plus parity, and leaves 10% encoder fill headroom for
+/// keyframes/VBV bursts so average egress stays below the requested cap.
+fn plan_moonlight_budget(
+    total_kbps: u32,
+    audio_kbps: u32,
+    fps: f64,
+    packet_size: usize,
+    requested_fec_pct: u8,
+) -> MoonlightBudget {
+    let fps = fps.max(1.0);
+    let packet_size = packet_size.clamp(512, 1456) & !0x0f;
+    let data_per_pkt = packet_size.saturating_sub(16);
+    let wire_per_pkt = packet_size + 32; // RTP 16B + NV video packet 16B
+    let wire_bits_per_second_per_packet = wire_per_pkt as f64 * 8.0 * fps;
+    let control_reserve_kbps = ((total_kbps as f64) * 0.10).min(500.0);
+    let available_bps =
+        ((total_kbps as f64 - audio_kbps as f64 - control_reserve_kbps).max(0.0)) * 1000.0;
+    let max_packets_per_frame =
+        ((available_bps / wire_bits_per_second_per_packet).floor() as u32).max(1);
+
+    let requested_fec_pct = requested_fec_pct.min(50);
+    let mut data_packets = max_packets_per_frame;
+    let mut parity_packets = 0u32;
+    let mut fec_pct = 0u8;
+    // At very high FPS / very low bitrate the packet budget may be only 1-2 packets per
+    // frame; spending one of those on 20% FEC would make video useless, so skip FEC.
+    if requested_fec_pct > 0 && max_packets_per_frame >= 3 {
+        for k in (1..=max_packets_per_frame).rev() {
+            let m = (k * requested_fec_pct as u32).div_ceil(100);
+            if k + m <= max_packets_per_frame {
+                data_packets = k;
+                parity_packets = m;
+                fec_pct = requested_fec_pct;
+                break;
+            }
         }
     }
+
+    let capacity_kbps = data_packets as f64 * data_per_pkt as f64 * 8.0 * fps / 1000.0;
+    let video_kbps = ((capacity_kbps * 0.90).round() as u32).clamp(500, total_kbps.max(500));
+    MoonlightBudget {
+        video_kbps,
+        fec_pct,
+        data_packets,
+        parity_packets,
+        max_packets_per_frame,
+    }
+}
+
+fn session_min_video_bitrate(video_cap_kbps: u32) -> u32 {
+    1_500
+        .min(video_cap_kbps / 2)
+        .max(500)
+        .min(video_cap_kbps.max(500))
 }
 
 /// Pulls the next dirty OSD overlay rectangle (if any) and queues it into the encoder right
 /// before an encode call consumes it, so incremental dirty rects are never dropped when the
 /// encoder does not emit a packet for a tick.
-fn push_osd_overlay(
-    osd: &Option<OsdHandle>,
-    enc: &mut VideoEncoder,
-    last_sent_rev: &mut u64,
-) {
+fn push_osd_overlay(osd: &Option<OsdHandle>, enc: &mut VideoEncoder, last_sent_rev: &mut u64) {
     let Some(handle) = osd else {
         return;
     };
@@ -2045,10 +2153,76 @@ mod tests {
 
     #[test]
     fn resolution_preset_parses_aliases() {
-        assert_eq!(ResolutionPreset::parse_str("native"), Some(ResolutionPreset::Native));
-        assert_eq!(ResolutionPreset::parse_str("1080p"), Some(ResolutionPreset::P1080));
-        assert_eq!(ResolutionPreset::parse_str("860p"), Some(ResolutionPreset::P860));
-        assert_eq!(ResolutionPreset::parse_str("720p"), Some(ResolutionPreset::P720));
+        assert_eq!(
+            ResolutionPreset::parse_str("native"),
+            Some(ResolutionPreset::Native)
+        );
+        assert_eq!(
+            ResolutionPreset::parse_str("1080p"),
+            Some(ResolutionPreset::P1080)
+        );
+        assert_eq!(
+            ResolutionPreset::parse_str("860p"),
+            Some(ResolutionPreset::P860)
+        );
+        assert_eq!(
+            ResolutionPreset::parse_str("720p"),
+            Some(ResolutionPreset::P720)
+        );
         assert_eq!(ResolutionPreset::parse_str("invalid"), None);
+    }
+
+    fn planned_wire_kbps(
+        budget: MoonlightBudget,
+        total_kbps: u32,
+        audio_kbps: u32,
+        fps: f64,
+    ) -> f64 {
+        let packet_kbps = (1392.0 + 32.0) * 8.0 * fps / 1000.0;
+        let reserve = (total_kbps as f64 * 0.10).min(500.0);
+        (budget.data_packets + budget.parity_packets) as f64 * packet_kbps
+            + audio_kbps as f64
+            + reserve
+    }
+
+    #[test]
+    fn moonlight_budget_keeps_requested_4mbps_cap_at_60_and_120fps() {
+        for fps in [60.0, 120.0] {
+            let budget = plan_moonlight_budget(4000, 128, fps, 1392, 20);
+            assert!(
+                budget.video_kbps <= 4000,
+                "video target must not exceed requested cap"
+            );
+            assert!(
+                planned_wire_kbps(budget, 4000, 128, fps) <= 4000.0,
+                "planned wire rate must stay within 4 Mbps at {fps} fps"
+            );
+            assert!(
+                budget.video_kbps >= 2000,
+                "budget should still leave useful video bitrate"
+            );
+        }
+        let at_60 = plan_moonlight_budget(4000, 128, 60.0, 1392, 20);
+        assert_eq!(at_60.fec_pct, 20);
+        let at_120 = plan_moonlight_budget(4000, 128, 120.0, 1392, 20);
+        assert_eq!(at_120.fec_pct, 0);
+        assert_eq!(at_120.parity_packets, 0);
+    }
+
+    #[test]
+    fn moonlight_budget_respects_high_bitrate_cap_and_keeps_fec() {
+        let budget = plan_moonlight_budget(100_000, 128, 60.0, 1392, 20);
+        assert_eq!(budget.fec_pct, 20);
+        assert!(budget.parity_packets > 0);
+        assert!(planned_wire_kbps(budget, 100_000, 128, 60.0) <= 100_000.0);
+        assert!(budget.video_kbps > 60_000);
+    }
+
+    #[test]
+    fn session_min_video_bitrate_never_exceeds_cap() {
+        assert_eq!(session_min_video_bitrate(80_000), 1_500);
+        assert_eq!(session_min_video_bitrate(2_400), 1_200);
+        assert_eq!(session_min_video_bitrate(800), 500);
+        assert_eq!(session_min_video_bitrate(500), 500);
     }
 }

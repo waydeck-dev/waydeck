@@ -259,7 +259,7 @@ const activeStrategyMeta = computed(
       </div>
       <div class="live-strategy-metrics mono">
         <span v-if="hasActiveSession">
-          实时编码: <strong style="color: var(--accent)">{{ (liveBitrateKbps / 1000).toFixed(1) }} Mbps</strong>
+          实时输出: <strong style="color: var(--accent)">{{ (liveBitrateKbps / 1000).toFixed(1) }} Mbps</strong>
           / 上限 {{ (config.bitrate_kbps / 1000).toFixed(1) }} Mbps
         </span>
         <span v-else>
@@ -392,7 +392,7 @@ const activeStrategyMeta = computed(
           step="500"
           @input="markDirty('bitrate_kbps')"
         />
-        <span class="field-hint">动态更新硬编目标码率（支持 1.5 Mbps 弱网至 150 Mbps 局域网）。</span>
+        <span class="field-hint">客户端总码率上限；服务端会自动扣除 FEC、音频与协议开销后换算视频编码码率，确保实际输出不超过该值（支持 1.5 Mbps 弱网至 150 Mbps 局域网）。</span>
       </div>
 
       <div class="field">
