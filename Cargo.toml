@@ -28,3 +28,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 waydeck-proto = { path = "crates/waydeck-proto" }
 waydeck-sync = { path = "crates/waydeck-sync" }
 waydeck-compat-moonlight = { path = "crates/waydeck-compat-moonlight" }
+
+# Local fix for a wayland-backend 0.3.17 server-side panic (see
+# vendor/wayland-backend/PATCHES.md). It is triggered when a client is killed
+# during a request that creates a new object, which crashes the whole
+# compositor thread and drops the active Moonlight stream.
+[patch.crates-io]
+wayland-backend = { path = "vendor/wayland-backend" }
