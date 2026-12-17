@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::Sender as CbSender;
+use serde::Serialize;
 use waydeck_proto::{HdrMetadata, InputEvent};
 use waydeck_sync::now_us;
 
@@ -80,6 +81,7 @@ use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{with_buffer_contents, ShmHandler, ShmState};
 use smithay::wayland::socket::ListeningSocketSource;
@@ -102,7 +104,7 @@ use smithay::{
     delegate_shm, delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_decoration,
     delegate_xdg_shell, delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::encode::{query_vulkan_drm_modifiers, DmabufDescriptor};
 
@@ -201,10 +203,54 @@ impl CapturedFrame {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowDiagnostics {
+    pub protocol: String,
+    pub title: Option<String>,
+    pub app_id: Option<String>,
+    pub width: i32,
+    pub height: i32,
+    pub fullscreen: bool,
+    pub override_redirect: bool,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompositorDiagnostics {
+    pub wayland_display: String,
+    pub x11_display: Option<String>,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub has_syncobj: bool,
+    pub connected_clients_total: u64,
+    pub active_clients: u64,
+    pub windows: Vec<WindowDiagnostics>,
+    pub active_frame_size: Option<(u32, u32)>,
+    pub total_commits: u64,
+    pub total_dmabuf_commits: u64,
+    pub total_shm_commits: u64,
+    pub last_buffer_type: Option<String>,
+    pub last_drm_fourcc: Option<String>,
+    pub last_color_space: Option<String>,
+    pub pointer_locked: bool,
+}
+
+fn fourcc_to_string(fourcc: u32) -> String {
+    let bytes = fourcc.to_le_bytes();
+    if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    } else {
+        format!("0x{fourcc:08x}")
+    }
+}
+
 enum CompositorCmd {
     TickAndCapture {
         presentation_time_ms: u32,
         reply: CbSender<Option<CapturedFrame>>,
+    },
+    InspectState {
+        reply: CbSender<CompositorDiagnostics>,
     },
     ReleaseDmabuf {
         token: u64,
@@ -219,6 +265,7 @@ enum CompositorCmd {
     },
     SetHdrMode(bool),
     ClearFrames,
+    WakeForResume,
     Shutdown,
 }
 
@@ -246,18 +293,43 @@ impl HeadlessCompositorHandle {
         let cursor_pos_packed = Arc::new(AtomicU64::new(CURSOR_HIDDEN_SENTINEL));
         let cursor_pos_bg = Arc::clone(&cursor_pos_packed);
 
+        let is_debug_compositor = cfg
+            .socket_name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("waydeck-debug-"));
         let thread = thread::Builder::new()
             .name("waydeck-wayland".into())
             .spawn(move || {
-                if let Err(e) = run_compositor_loop(
-                    cfg,
-                    cmd_rx,
-                    ready_tx.clone(),
-                    x11_display_bg,
-                    cursor_pos_bg,
-                    frame_notify_tx,
-                ) {
-                    let _ = ready_tx.try_send(Err(e));
+                // wayland-backend 0.3.x can panic mid-dispatch (e.g. common_poll.rs
+                // `client.map.with(child_id).unwrap()` during client teardown). Because the
+                // calloop handle is kept alive in a cycle, the dead compositor's command
+                // channel stays open and every tick times out forever instead of failing.
+                // For the live compositor, force a clean process exit so systemd restarts
+                // the service (Restart=on-failure) instead of leaving a zombie compositor.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_compositor_loop(
+                        cfg,
+                        cmd_rx,
+                        ready_tx.clone(),
+                        x11_display_bg,
+                        cursor_pos_bg,
+                        frame_notify_tx,
+                    )
+                }));
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        let _ = ready_tx.try_send(Err(e));
+                    }
+                    Err(_) => {
+                        error!(
+                            is_debug_compositor,
+                            "Wayland compositor thread panicked; exiting for systemd restart"
+                        );
+                        if !is_debug_compositor {
+                            std::process::exit(1);
+                        }
+                    }
                 }
             })
             .context("failed to spawn headless Smithay compositor thread")?;
@@ -373,10 +445,27 @@ impl HeadlessCompositorHandle {
         });
     }
 
+    /// Inspects current Wayland/X11 windows, connected clients, and frame commit metrics.
+    pub fn inspect_state(&self) -> Result<CompositorDiagnostics> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .send(CompositorCmd::InspectState { reply: reply_tx })
+            .map_err(|_| anyhow!("compositor command channel closed"))?;
+        reply_rx
+            .recv_timeout(Duration::from_millis(500))
+            .map_err(|_| anyhow!("timed out waiting for compositor diagnostics"))
+    }
+
     /// Drops any cached unconsumed or SHM frames (e.g. when switching/stopping apps)
     /// so a previous launcher like Lutris can never flash over a newly launched session.
     pub fn clear_frames(&self) {
         let _ = self.cmd_tx.send(CompositorCmd::ClearFrames);
+    }
+
+    /// Wakes an already-running app on Moonlight resume (`is_resume=true`) so it immediately
+    /// produces a fresh frame (or re-emits cached SHM) for the new session's initial IDR.
+    pub fn wake_for_resume(&self) {
+        let _ = self.cmd_tx.send(CompositorCmd::WakeForResume);
     }
 
     pub fn shutdown(&self) {
@@ -394,13 +483,35 @@ impl Drop for HeadlessCompositorHandle {
 }
 
 #[derive(Default)]
+struct ClientCounters {
+    connected_total: AtomicU64,
+    active: AtomicU64,
+}
+
 struct ClientState {
     compositor_state: CompositorClientState,
+    counters: Arc<ClientCounters>,
 }
 
 impl ClientData for ClientState {
-    fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn initialized(&self, _client_id: ClientId) {
+        self.counters.connected_total.fetch_add(1, Ordering::Relaxed);
+        self.counters.active.fetch_add(1, Ordering::Relaxed);
+    }
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
+        let mut cur = self.counters.active.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.counters.active.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+    }
 }
 
 struct StoredDmabuf {
@@ -912,6 +1023,15 @@ struct CompositorStateInner {
     last_shm: Option<StoredShm>,
     next_lease_token: u64,
     inflight_leases: HashMap<u64, InflightDmabufLease>,
+    wayland_display: String,
+    has_syncobj: bool,
+    client_counters: Arc<ClientCounters>,
+    total_commits: u64,
+    total_dmabuf_commits: u64,
+    total_shm_commits: u64,
+    last_buffer_type: Option<String>,
+    last_drm_fourcc: Option<String>,
+    last_color_space: Option<String>,
     running: bool,
 }
 
@@ -1556,6 +1676,86 @@ impl CompositorStateInner {
         }
     }
 
+    fn snapshot_diagnostics(&mut self) -> CompositorDiagnostics {
+        self.ensure_focus();
+        let mut windows = Vec::with_capacity(self.window_stack.len());
+        for w in &self.window_stack {
+            match w {
+                ManagedWindow::Wayland(t) if t.alive() => {
+                    let surf = t.wl_surface();
+                    let (title, app_id) = with_states(surf, |states| {
+                        states
+                            .data_map
+                            .get::<XdgToplevelSurfaceData>()
+                            .and_then(|m| m.lock().ok())
+                            .map(|d| (d.title.clone(), d.app_id.clone()))
+                            .unwrap_or((None, None))
+                    });
+                    let cur = t.current_state();
+                    let fullscreen = cur.states.contains(xdg_toplevel::State::Fullscreen);
+                    let size = cur.size.unwrap_or(self.output_size);
+                    let is_active = self.active_surface.as_ref() == Some(surf);
+                    let (width, height) = if is_active {
+                        self.active_frame_size
+                            .map(|(w, h)| (w as i32, h as i32))
+                            .unwrap_or((size.w, size.h))
+                    } else {
+                        (size.w, size.h)
+                    };
+                    windows.push(WindowDiagnostics {
+                        protocol: "wayland".into(),
+                        title: title.filter(|s| !s.is_empty()),
+                        app_id: app_id.filter(|s| !s.is_empty()),
+                        width,
+                        height,
+                        fullscreen,
+                        override_redirect: false,
+                        is_active,
+                    });
+                }
+                ManagedWindow::X11(x) if x.alive() && x.is_mapped() => {
+                    let geo = x.geometry();
+                    let title = x.title();
+                    let class = x.class();
+                    let is_active = self
+                        .active_surface
+                        .as_ref()
+                        .zip(x.wl_surface().as_ref())
+                        .is_some_and(|(a, b)| a == b);
+                    windows.push(WindowDiagnostics {
+                        protocol: "x11".into(),
+                        title: (!title.is_empty()).then_some(title),
+                        app_id: (!class.is_empty()).then_some(class),
+                        width: geo.size.w,
+                        height: geo.size.h,
+                        fullscreen: x.is_fullscreen(),
+                        override_redirect: x.is_override_redirect(),
+                        is_active,
+                    });
+                }
+                _ => {}
+            }
+        }
+        CompositorDiagnostics {
+            wayland_display: self.wayland_display.clone(),
+            x11_display: self.x11_display_shared.lock().unwrap().clone(),
+            output_width: self.output_size.w.max(0) as u32,
+            output_height: self.output_size.h.max(0) as u32,
+            has_syncobj: self.has_syncobj,
+            connected_clients_total: self.client_counters.connected_total.load(Ordering::Relaxed),
+            active_clients: self.client_counters.active.load(Ordering::Relaxed),
+            windows,
+            active_frame_size: self.active_frame_size,
+            total_commits: self.total_commits,
+            total_dmabuf_commits: self.total_dmabuf_commits,
+            total_shm_commits: self.total_shm_commits,
+            last_buffer_type: self.last_buffer_type.clone(),
+            last_drm_fourcc: self.last_drm_fourcc.clone(),
+            last_color_space: self.last_color_space.clone(),
+            pointer_locked: self.is_active_pointer_locked(),
+        }
+    }
+
     fn resize_output(&mut self, width: u32, height: u32, fps_num: u32, fps_den: u32) {
         let refresh = ((fps_num as u64 * 1000) / fps_den.max(1) as u64) as i32;
         let new_mode = OutputMode {
@@ -1572,7 +1772,7 @@ impl CompositorStateInner {
         self.output_size = (width as i32, height as i32).into();
         self.output_refresh_mhz = refresh;
         if let Some(ref mut xwm) = self.xwm {
-            let _ = xwm.set_randr_primary_output(Some(&self.output));
+            set_randr_primary_output_advancing_seq(xwm, &self.output);
         }
 
         let geo = Rectangle::new((0, 0).into(), self.output_size);
@@ -1661,11 +1861,22 @@ impl CompositorHandler for CompositorStateInner {
             .as_ref()
             .is_some_and(|a| *a == root);
         if !is_target {
-            // Release unused background surface buffers immediately so clients don't stall.
+            // Release unused background surface buffers immediately so clients don't stall
+            // (including explicit-sync release_point if attached, otherwise Xwayland/Vulkan blocks on syncobj).
             with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 if let Some(BufferAssignment::NewBuffer(buf)) = attrs.current().buffer.take() {
-                    buf.release();
+                    let release_point = states
+                        .cached_state
+                        .get::<DrmSyncobjCachedState>()
+                        .current()
+                        .release_point
+                        .take();
+                    InflightDmabufLease {
+                        buffer: buf,
+                        release_point,
+                    }
+                    .release();
                 }
             });
             return;
@@ -1817,14 +2028,23 @@ impl CompositorHandler for CompositorStateInner {
 
         if let Some((_, new_frame)) = best_frame {
             self.active_surface_committed = true;
+            self.total_commits = self.total_commits.saturating_add(1);
             match &new_frame {
                 LatestSurfaceFrame::Dmabuf(d) => {
                     self.active_frame_size = Some((d.dmabuf.width(), d.dmabuf.height()));
+                    self.total_dmabuf_commits = self.total_dmabuf_commits.saturating_add(1);
+                    self.last_buffer_type = Some("dmabuf".into());
+                    self.last_drm_fourcc = Some(fourcc_to_string(d.dmabuf.format().code as u32));
+                    self.last_color_space = Some(format!("{:?}", d.color_space));
                     // Active surface renders DMA-BUF; drop any stale SHM snapshot immediately.
                     self.last_shm = None;
                 }
                 LatestSurfaceFrame::Shm(s) => {
                     self.active_frame_size = Some((s.width, s.height));
+                    self.total_shm_commits = self.total_shm_commits.saturating_add(1);
+                    self.last_buffer_type = Some("shm".into());
+                    self.last_drm_fourcc = Some(fourcc_to_string(s.drm_fourcc));
+                    self.last_color_space = Some(format!("{:?}", s.color_space));
                 }
             }
             // If a previous unconsumed Direct Scanout DMA-BUF is overwritten before tick, release it cleanly!
@@ -2098,10 +2318,31 @@ impl XwmHandler for CompositorStateInner {
         self.xwm.as_mut().expect("X11Wm initialized")
     }
 
-    fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
-    fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+    fn new_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        info!(
+            win_id = window.window_id(),
+            title = %window.title(),
+            class = %window.class(),
+            override_redirect = window.is_override_redirect(),
+            "XwmHandler::new_window"
+        );
+    }
+    fn new_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        info!(
+            win_id = window.window_id(),
+            title = %window.title(),
+            class = %window.class(),
+            "XwmHandler::new_override_redirect_window"
+        );
+    }
 
     fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        info!(
+            win_id = window.window_id(),
+            title = %window.title(),
+            class = %window.class(),
+            "XwmHandler::map_window_request"
+        );
         let geo = Rectangle::new((0, 0).into(), self.output_size);
         let _ = window.configure(geo);
         let _ = window.set_mapped(true);
@@ -2280,6 +2521,24 @@ fn build_dmabuf_formats(vk_device_index: Option<i32>) -> Vec<DrmFormat> {
     formats
 }
 
+/// Sets the XWayland RandR primary output and then advances the WM connection's
+/// X11 request sequence.
+///
+/// Workaround for smithay 0.7.0: `X11Wm::set_randr_primary_output` pushes the
+/// `RRSetOutputPrimary` request sequence into `X11Wm::sequences_to_ignore` so the
+/// resulting RandR event is dropped. X11 events carry the sequence number of the
+/// Wm connection's *last processed request*; if the WM sends nothing afterwards,
+/// every following event (CreateNotify / MapRequest / ...) reuses the same sequence
+/// and is ignored forever, leaving all X11 windows unmapped (black screen for
+/// XWayland/Proton games).
+///
+/// Sending one harmless round-trip right after makes the connection sequence
+/// advance past the ignored value, so subsequent events are processed normally.
+fn set_randr_primary_output_advancing_seq(xwm: &mut X11Wm, output: &Output) {
+    let _ = xwm.set_randr_primary_output(Some(output));
+    let _ = xwm.get_randr_primary_output();
+}
+
 fn run_compositor_loop(
     cfg: CompositorConfig,
     cmd_rx: calloop_channel::Channel<CompositorCmd>,
@@ -2403,6 +2662,7 @@ fn run_compositor_loop(
     };
 
     let has_syncobj = drm_syncobj_state.is_some();
+    let client_counters = Arc::new(ClientCounters::default());
 
     let mut state = CompositorStateInner {
         display_handle: dh.clone(),
@@ -2453,16 +2713,29 @@ fn run_compositor_loop(
         last_shm: None,
         next_lease_token: 1,
         inflight_leases: HashMap::new(),
+        wayland_display: socket_name.clone(),
+        has_syncobj,
+        client_counters: Arc::clone(&client_counters),
+        total_commits: 0,
+        total_dmabuf_commits: 0,
+        total_shm_commits: 0,
+        last_buffer_type: None,
+        last_drm_fourcc: None,
+        last_color_space: None,
         running: true,
     };
 
     // Register listening socket with calloop.
+    let counters_for_accept = Arc::clone(&client_counters);
     loop_handle
         .insert_source(listener, move |client_stream, _, state| {
-            if let Err(e) = state
-                .display_handle
-                .insert_client(client_stream, Arc::new(ClientState::default()))
-            {
+            if let Err(e) = state.display_handle.insert_client(
+                client_stream,
+                Arc::new(ClientState {
+                    compositor_state: CompositorClientState::default(),
+                    counters: Arc::clone(&counters_for_accept),
+                }),
+            ) {
                 warn!(error = %e, "failed to accept Wayland client");
             }
         })
@@ -2517,6 +2790,18 @@ fn run_compositor_loop(
                     }
                     let _ = reply.send(captured);
                 }
+                CompositorCmd::InspectState { reply } => {
+                    {
+                        let mut disp = display_for_cmd.lock().unwrap();
+                        let _ = disp.dispatch_clients(state);
+                    }
+                    let diag = state.snapshot_diagnostics();
+                    {
+                        let mut disp = display_for_cmd.lock().unwrap();
+                        let _ = disp.flush_clients();
+                    }
+                    let _ = reply.send(diag);
+                }
                 CompositorCmd::ReleaseDmabuf {
                     token,
                     presentation_time_ms,
@@ -2555,6 +2840,15 @@ fn run_compositor_loop(
                     let mut disp = display_for_cmd.lock().unwrap();
                     let _ = disp.flush_clients();
                 }
+                CompositorCmd::WakeForResume => {
+                    state.ensure_focus();
+                    if state.last_shm.is_some() {
+                        state.cursor_dirty = true;
+                    }
+                    state.send_frame_callbacks(0);
+                    let mut disp = display_for_cmd.lock().unwrap();
+                    let _ = disp.flush_clients();
+                }
                 CompositorCmd::Shutdown => {
                     state.running = false;
                 }
@@ -2587,7 +2881,7 @@ fn run_compositor_loop(
                         match X11Wm::start_wm(lh.clone(), x11_socket, client.clone()) {
                             Ok(mut wm) => {
                                 info!(display = %disp_str, "XWayland ready and X11Wm attached");
-                                let _ = wm.set_randr_primary_output(Some(&state.output));
+                                set_randr_primary_output_advancing_seq(&mut wm, &state.output);
                                 state.xwm = Some(wm);
                                 *state.x11_display_shared.lock().unwrap() = Some(disp_str);
                             }

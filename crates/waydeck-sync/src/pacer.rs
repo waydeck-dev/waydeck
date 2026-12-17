@@ -82,10 +82,14 @@ impl FramePacer {
             None => now_f + period,
             Some(prev) => {
                 let candidate = prev + period;
-                // If we fell behind by more than 1.5 frames (e.g. pause/stall), re-anchor cleanly
-                // instead of firing a burst of catch-up frames.
+                // If we fell behind by more than 1.5 frames (e.g. pause/stall, or the
+                // encode/capture pipeline is slower than the target refresh rate), skip the
+                // missed ticks and make this frame due immediately. Anchoring the *following*
+                // tick to `now` avoids both a catch-up burst and stacking a fresh full frame
+                // period on top of an already-overrunning producer (120 Hz target + 20 ms
+                // encode used to collapse to ~32 FPS because every late frame slept again).
                 if candidate + period * 0.5 < now_f {
-                    now_f + period
+                    now_f
                 } else {
                     candidate
                 }
@@ -147,5 +151,33 @@ mod tests {
         }
         // 600 frames at 60 Hz must equal exactly 10,000,000 us!
         assert_eq!(last - start, 10_000_000);
+    }
+
+    #[test]
+    fn overrunning_producer_never_stacks_a_full_period_sleep() {
+        let mut pacer = FramePacer::new(120, 1, PacingMode::FixedPeriod, PllConfig::default());
+        let mut now = 1_000_000u64;
+        let (first_deadline, _) = pacer.advance_deadline(now);
+        assert_eq!(first_deadline, now + 8_333);
+
+        // Simulate a capture+encode pipeline that consistently takes 20 ms at 120 Hz.
+        // Every late tick must be due immediately instead of being re-anchored one full
+        // period into the future (which collapsed output to ~32 FPS).
+        let mut previous = first_deadline;
+        now = first_deadline;
+        for _ in 0..20 {
+            now += 20_000;
+            let (deadline, period) = pacer.advance_deadline(now);
+            assert!((period - 8_333.333_f64).abs() < 0.01);
+            assert!(
+                deadline <= now,
+                "late tick must be due immediately, got {deadline} > {now} (prev {previous})"
+            );
+            previous = deadline;
+        }
+
+        // Once the producer catches up, pacing resumes with a single normal period.
+        let (next_deadline, _) = pacer.advance_deadline(now);
+        assert_eq!(next_deadline, now + 8_333);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::apps::{AppCatalog, AppEntry};
+use crate::mcp::debug_session::DebugEngineConfig;
+use crate::mcp::{McpConfigPatch, McpState, DEFAULT_MCP_PROTOCOL_VERSION};
 use crate::plugins::{
     fetch_plugin_registry, install_plugin_from_url, uninstall_plugin, PluginCatalog,
 };
@@ -143,6 +145,8 @@ pub struct AppEntryInfo {
     pub cover: Option<String>,
     pub command: String,
     pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub working_dir: Option<String>,
     pub isolated_dbus: bool,
     pub available: bool,
     pub running: bool,
@@ -259,19 +263,40 @@ impl WebSnapshot {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct WebMcpConfig {
+    pub enabled: bool,
+    pub auth_token: Option<String>,
+    pub debug_cfg: DebugEngineConfig,
+    pub config_path: Option<std::path::PathBuf>,
+}
+
+impl Default for WebMcpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auth_token: None,
+            debug_cfg: DebugEngineConfig::default(),
+            config_path: None,
+        }
+    }
+}
+
 struct WebSharedContext {
     snapshot: Arc<Mutex<WebSnapshot>>,
     catalog: Arc<Mutex<AppCatalog>>,
     plugins: Arc<Mutex<PluginCatalog>>,
     moonlight: Option<Arc<MoonlightServer>>,
     cmd_tx: Sender<WebCommand>,
+    mcp: Arc<McpState>,
 }
 
-/// Embedded Sunshine-style Vue 3 + Rust Web UI & JSON REST API server.
+/// Embedded Sunshine-style Vue 3 + Rust Web UI, JSON REST API & Streamable HTTP MCP server.
 pub struct WebUiServer {
     local_addr: SocketAddr,
     snapshot: Arc<Mutex<WebSnapshot>>,
     cmd_rx: Receiver<WebCommand>,
+    mcp: Arc<McpState>,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -283,6 +308,7 @@ impl WebUiServer {
         catalog: AppCatalog,
         plugins: PluginCatalog,
         moonlight: Option<Arc<MoonlightServer>>,
+        mcp_cfg: WebMcpConfig,
     ) -> Result<Self> {
         let listener = TcpListener::bind(bind_addr)
             .with_context(|| format!("failed to bind Waydeck Web UI on {bind_addr}"))?;
@@ -292,15 +318,30 @@ impl WebUiServer {
         let mut snap = initial_snapshot;
         snap.web_port = local_addr.port();
         let snapshot = Arc::new(Mutex::new(snap));
+        let catalog_arc = Arc::new(Mutex::new(catalog));
+        let plugins_arc = Arc::new(Mutex::new(plugins));
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<WebCommand>();
         let running = Arc::new(AtomicBool::new(true));
 
+        let mcp = Arc::new(McpState::from_live(
+            Arc::clone(&snapshot),
+            Arc::clone(&catalog_arc),
+            Arc::clone(&plugins_arc),
+            moonlight.clone(),
+            cmd_tx.clone(),
+            mcp_cfg.enabled,
+            mcp_cfg.debug_cfg,
+            mcp_cfg.auth_token,
+            mcp_cfg.config_path,
+        ));
+
         let ctx = Arc::new(WebSharedContext {
             snapshot: Arc::clone(&snapshot),
-            catalog: Arc::new(Mutex::new(catalog)),
-            plugins: Arc::new(Mutex::new(plugins)),
+            catalog: catalog_arc,
+            plugins: plugins_arc,
             moonlight,
             cmd_tx,
+            mcp: mcp.clone(),
         });
 
         let loop_running = Arc::clone(&running);
@@ -331,14 +372,20 @@ impl WebUiServer {
         };
         info!(
             url = format!("http://{display_host}:{}/", local_addr.port()),
+            mcp_url = if mcp.is_enabled() {
+                format!("http://{display_host}:{}/mcp", local_addr.port())
+            } else {
+                "disabled".to_owned()
+            },
             bind = %local_addr,
-            "Waydeck Sunshine-style Vue Web UI listening"
+            "Waydeck Sunshine-style Vue Web UI & MCP server listening"
         );
 
         Ok(Self {
             local_addr,
             snapshot,
             cmd_rx,
+            mcp,
             running,
             thread: Some(thread),
         })
@@ -362,6 +409,7 @@ impl WebUiServer {
 
     pub fn shutdown(&self) {
         self.running.store(false, Ordering::SeqCst);
+        let _ = self.mcp.debug_manager.stop_all();
     }
 }
 
@@ -378,12 +426,13 @@ struct HttpReq {
     method: String,
     path: String,
     query: HashMap<String, String>,
+    headers: HashMap<String, String>,
     body: Vec<u8>,
 }
 
 fn handle_http_conn(mut stream: TcpStream, ctx: Arc<WebSharedContext>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
 
     let Some(req) = read_http_req(&mut stream) else {
         return;
@@ -391,7 +440,82 @@ fn handle_http_conn(mut stream: TcpStream, ctx: Arc<WebSharedContext>) {
     debug!(method = %req.method, path = %req.path, "Web UI HTTP request");
 
     if req.method == "OPTIONS" {
-        let _ = write_resp(&mut stream, "204 No Content", "text/plain", b"");
+        let _ = write_resp_with_headers(&mut stream, "204 No Content", "text/plain", &[], b"");
+        return;
+    }
+
+    // Streamable HTTP MCP endpoint (`/mcp`)
+    if req.path == "/mcp" || req.path == "/mcp/" {
+        let mcp = &ctx.mcp;
+        if !mcp.is_enabled() {
+            let _ = write_resp(
+                &mut stream,
+                "404 Not Found",
+                "application/json; charset=utf-8",
+                json_err("MCP endpoint is disabled").as_bytes(),
+            );
+            return;
+        }
+
+        let auth_hdr = req.headers.get("authorization").map(String::as_str);
+        if !mcp.check_auth(auth_hdr) {
+            let _ = write_resp_with_headers(
+                &mut stream,
+                "401 Unauthorized",
+                "application/json; charset=utf-8",
+                &[("WWW-Authenticate", "Bearer")],
+                json_err("Unauthorized: invalid or missing MCP Bearer token").as_bytes(),
+            );
+            return;
+        }
+
+        let incoming_sid = req.headers.get("mcp-session-id").map(String::as_str);
+        match req.method.as_str() {
+            "POST" => {
+                let res = mcp.handle_http_post(&req.body, incoming_sid);
+                let mut extra: Vec<(&str, &str)> = Vec::new();
+                if let Some(ref sid) = res.session_id {
+                    extra.push(("Mcp-Session-Id", sid.as_str()));
+                }
+                let _ = write_resp_with_headers(
+                    &mut stream,
+                    res.status,
+                    "application/json; charset=utf-8",
+                    &extra,
+                    res.body.as_bytes(),
+                );
+            }
+            "DELETE" => {
+                if let Some(sid) = incoming_sid {
+                    mcp.delete_session(sid);
+                }
+                let _ = write_resp_with_headers(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    &[],
+                    br#"{"ok":true}"#,
+                );
+            }
+            "GET" => {
+                let _ = write_resp_with_headers(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    "application/json; charset=utf-8",
+                    &[("Allow", "POST, DELETE, OPTIONS")],
+                    json_err("Use POST /mcp for Streamable HTTP MCP JSON-RPC requests").as_bytes(),
+                );
+            }
+            _ => {
+                let _ = write_resp_with_headers(
+                    &mut stream,
+                    "405 Method Not Allowed",
+                    "application/json; charset=utf-8",
+                    &[("Allow", "POST, DELETE, OPTIONS")],
+                    json_err("Method not allowed on /mcp").as_bytes(),
+                );
+            }
+        }
         return;
     }
 
@@ -664,6 +788,8 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                     cover: entry.cover.clone(),
                     command: entry.command.clone(),
                     args: entry.args.clone(),
+                    env: entry.env.clone(),
+                    working_dir: entry.working_dir.clone(),
                     isolated_dbus: entry.isolated_dbus,
                     available: info.available,
                     running: info.running,
@@ -698,6 +824,10 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                 command: String,
                 #[serde(default)]
                 args: Vec<String>,
+                #[serde(default)]
+                env: Option<BTreeMap<String, String>>,
+                #[serde(default)]
+                working_dir: Option<String>,
                 #[serde(default = "default_app_isolated_dbus")]
                 isolated_dbus: bool,
             }
@@ -750,8 +880,14 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                 category,
                 command,
                 args,
-                env: existing.as_ref().map(|e| e.env.clone()).unwrap_or_default(),
-                working_dir: existing.and_then(|e| e.working_dir),
+                env: parsed
+                    .env
+                    .unwrap_or_else(|| existing.as_ref().map(|e| e.env.clone()).unwrap_or_default()),
+                working_dir: parsed
+                    .working_dir
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| existing.and_then(|e| e.working_dir)),
                 description: parsed.description.trim().to_owned(),
                 cover,
                 isolated_dbus: parsed.isolated_dbus,
@@ -1054,8 +1190,168 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
             ("200 OK", r#"{"ok":true,"message":"已终止活动串流会话"}"#.into())
         }
 
+        ("GET", "/api/mcp") => ("200 OK", build_mcp_status_json(ctx).to_string()),
+
+        ("POST", "/api/mcp/config") => {
+            let patch: McpConfigPatch = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => return ("400 Bad Request", json_err(&format!("无效的 MCP 配置 JSON: {e}"))),
+            };
+            match ctx.mcp.apply_config_patch(patch, true) {
+                Ok(_) => {
+                    let mut body = build_mcp_status_json(ctx);
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert("message".into(), serde_json::json!("MCP 配置已保存并热应用"));
+                    }
+                    ("200 OK", body.to_string())
+                }
+                Err(e) => ("400 Bad Request", json_err(&format!("保存 MCP 配置失败: {e}"))),
+            }
+        }
+
+        ("POST", "/api/mcp/test") => {
+            if !ctx.mcp.is_enabled() {
+                return ("400 Bad Request", json_err("MCP 端点当前已禁用，请先开启后再测试"));
+            }
+            let t0 = std::time::Instant::now();
+            let init_req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": DEFAULT_MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "waydeck-webui-selfcheck", "version": env!("CARGO_PKG_VERSION") }
+                }
+            });
+            let (init_resp, sid) = ctx.mcp.handle_single_message(init_req);
+            let list_req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list"
+            });
+            let (list_resp, _) = ctx.mcp.handle_single_message(list_req);
+            if let Some(ref s) = sid {
+                ctx.mcp.delete_session(s);
+            }
+            let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let protocol_version = init_resp
+                .as_ref()
+                .and_then(|v| v.pointer("/result/protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(DEFAULT_MCP_PROTOCOL_VERSION)
+                .to_owned();
+            let server_info = init_resp
+                .as_ref()
+                .and_then(|v| v.pointer("/result/serverInfo"))
+                .cloned()
+                .unwrap_or(serde_json::json!({}));
+            let tool_count = list_resp
+                .as_ref()
+                .and_then(|v| v.pointer("/result/tools"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            (
+                "200 OK",
+                serde_json::json!({
+                    "ok": true,
+                    "latency_ms": (latency_ms * 100.0).round() / 100.0,
+                    "protocol_version": protocol_version,
+                    "tool_count": tool_count,
+                    "server_info": server_info,
+                    "message": format!("MCP 自检通过：{tool_count} 个工具可用（{latency_ms:.1} ms）")
+                })
+                .to_string(),
+            )
+        }
+
+        ("POST", "/api/mcp/debug-sessions/stop-all") => {
+            let stopped = ctx.mcp.debug_manager.stop_all();
+            (
+                "200 OK",
+                serde_json::json!({
+                    "ok": true,
+                    "stopped": stopped,
+                    "message": format!("已停止 {stopped} 个隔离调试会话")
+                })
+                .to_string(),
+            )
+        }
+
+        ("DELETE", p) if p.starts_with("/api/mcp/debug-sessions/") => {
+            let sid = url_decode(&p["/api/mcp/debug-sessions/".len()..]);
+            match ctx.mcp.debug_manager.stop_session(&sid) {
+                Ok(true) => (
+                    "200 OK",
+                    serde_json::json!({
+                        "ok": true,
+                        "message": format!("已停止隔离调试会话 {sid}")
+                    })
+                    .to_string(),
+                ),
+                Ok(false) => ("404 Not Found", json_err(&format!("未找到调试会话 {sid}"))),
+                Err(e) => ("500 Internal Server Error", json_err(&format!("停止调试会话失败: {e}"))),
+            }
+        }
+
         _ => ("404 Not Found", json_err("API route not found")),
     }
+}
+
+fn build_mcp_status_json(ctx: &WebSharedContext) -> serde_json::Value {
+    let cfg = ctx.mcp.current_config();
+    let web_port = ctx.snapshot.lock().unwrap().web_port;
+    let debug_sessions = ctx.mcp.debug_manager.list_sessions();
+    let raw_tools = ctx.mcp.tool_definitions();
+    let tools: Vec<serde_json::Value> = raw_tools
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|t| {
+                    let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let description = t.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    let category = if name.contains("stream") || name == "get_server_status" {
+                        "stream"
+                    } else if name.contains("plugin") {
+                        "plugins"
+                    } else if name.contains("debug") || name == "test_app_launch" {
+                        "debug"
+                    } else {
+                        "apps"
+                    };
+                    serde_json::json!({
+                        "name": name,
+                        "category": category,
+                        "description": description,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let exe_path = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "waydeck-server".to_owned());
+
+    serde_json::json!({
+        "ok": true,
+        "enabled": cfg.enabled,
+        "auth_enabled": cfg.auth_token.is_some(),
+        "auth_token": cfg.auth_token,
+        "config_path": ctx.mcp.config_path().display().to_string(),
+        "protocol_version": DEFAULT_MCP_PROTOCOL_VERSION,
+        "web_port": web_port,
+        "executable_path": exe_path,
+        "active_mcp_sessions": ctx.mcp.active_session_count(),
+        "tool_count": tools.len(),
+        "tools": tools,
+        "debug_engine": {
+            "drm_device": cfg.drm_device,
+            "vulkan_device_index": cfg.vulkan_device_index,
+            "default_enable_xwayland": cfg.default_enable_xwayland,
+        },
+        "debug_sessions": debug_sessions,
+    })
 }
 
 fn json_err(msg: &str) -> String {
@@ -1098,11 +1394,15 @@ fn read_http_req(stream: &mut TcpStream) -> Option<HttpReq> {
     }
 
     let mut content_len = 0usize;
+    let mut headers = HashMap::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if key == "content-length" {
+                content_len = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
         }
     }
 
@@ -1120,6 +1420,7 @@ fn read_http_req(stream: &mut TcpStream) -> Option<HttpReq> {
         method,
         path,
         query,
+        headers,
         body,
     })
 }
@@ -1130,17 +1431,32 @@ fn write_resp(
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
-    let hdr = format!(
+    write_resp_with_headers(stream, status, content_type, &[], body)
+}
+
+fn write_resp_with_headers(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let mut hdr = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version\r\n\
+         Access-Control-Expose-Headers: Mcp-Session-Id\r\n\
          Cache-Control: no-store\r\n\
-         Connection: close\r\n\r\n",
+         Connection: close\r\n",
         body.len()
     );
+    for (k, v) in extra_headers {
+        hdr.push_str(&format!("{k}: {v}\r\n"));
+    }
+    hdr.push_str("\r\n");
     stream.write_all(hdr.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()

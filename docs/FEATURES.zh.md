@@ -44,3 +44,14 @@
 - **单文件 Vue 3 控制台**：静态编译内嵌于 `waydeck-server`（默认地址 `http://127.0.0.1:47990/`），提供 **概览（Overview）**、**配对（Pairing）**、**调优（Tuning）**、**应用（Apps）** 与 **插件（Plugins）** 五大标签页。
 - **应用配置热更新**：通过 `~/.config/waydeck/apps.toml` 管理 Steam Big Picture、Lutris、单款游戏或完整桌面会话，修改后无需重启即可热加载。
 - **插件发现与在线仓库**：支持在 WebUI 中浏览、安装、卸载及启动桌面/环境插件，亦可通过 `waydeck-server list-plugins` 查看状态。
+
+## 7. 内置 MCP 服务与独立 Wayland 应用启动调试
+
+- **双传输协议支持**：
+  - **Streamable HTTP**（`http://127.0.0.1:47990/mcp`）：随 `waydeck-server run` 同端口内置提供，支持可选 Bearer Token 鉴权（`--mcp-token` / `WAYDECK_MCP_TOKEN`）或通过 `--no-mcp` 关闭。
+  - **Stdio 模式**（`waydeck-server mcp`）：自动检测并代理到正在运行的 `waydeck-server run` 实现实时串流调优与 Moonlight 列表热更新；未运行常驻服务端时自动回退至本地独立模式（`--standalone`）。
+- **串流参数实时配置与控制**：提供 `get_server_status`、`get_stream_config`、`set_stream_config`（码率、码率上限、码控策略、等比分辨率档位、发包平滑、FEC、默认分辨率/帧率、固定帧节拍）与 `control_stream`（强制 IDR、终止会话）。
+- **应用与插件全生命周期管理**：覆盖应用的增删改查、启停与日志查看（`list_apps`、`get_app`、`upsert_app`、`delete_app`、`launch_app`、`stop_app`、`get_app_logs`），以及插件的查询、在线安装、本地创建、配置修改、卸载与热重载（`list_plugins`、`list_plugin_registry`、`install_plugin`、`create_plugin`、`configure_plugin`、`uninstall_plugin`、`reload_plugins`）。
+- **独立 Wayland 会话启动调试**：
+  - **`test_app_launch`**：在不干扰宿主机桌面与线上串流的前提下，拉起全新独立的临时无头 Wayland（+ 可选 XWayland）合成器，复用 Waydeck 生产级隔离规则启动目标应用/插件，自动采集 Wayland/X11 窗口映射、DMA-BUF/SHM 帧提交计数、首帧耗时、stdout/stderr 日志、可选 PNG 截图（内嵌 MCP 图像与落盘路径）、健康判定与排障建议，测试完成后自动清理进程组与 socket。
+  - **交互式调试会话**：提供 `start_debug_session`、`inspect_debug_session`、`send_debug_input`（向独立虚拟 seat 注入按键、文本输入、鼠标移动/点击/滚轮）与 `stop_debug_session`，支持空闲 TTL 自动回收。

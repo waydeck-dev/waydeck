@@ -15,6 +15,8 @@ static TEST_PATTERN_P010_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/test_pattern_p010.spv"));
 static BGRA_TO_NV12_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bgra_to_nv12.spv"));
 static BGRA_TO_P010_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bgra_to_p010.spv"));
+static LINEAR_TO_NV12_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_to_nv12.spv"));
+static LINEAR_TO_P010_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_to_p010.spv"));
 
 #[derive(Debug, Clone)]
 pub struct VulkanDeviceInfo {
@@ -132,12 +134,17 @@ impl VideoEncoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self> {
         match cfg.backend {
             EncoderBackend::Vulkan => {
-                let (tp_spv, conv_spv) = if cfg.pixel_format.is_10bit() {
-                    (TEST_PATTERN_P010_SPV, BGRA_TO_P010_SPV)
+                let (tp_spv, conv_spv, linear_spv) = if cfg.pixel_format.is_10bit() {
+                    (TEST_PATTERN_P010_SPV, BGRA_TO_P010_SPV, LINEAR_TO_P010_SPV)
                 } else {
-                    (TEST_PATTERN_NV12_SPV, BGRA_TO_NV12_SPV)
+                    (TEST_PATTERN_NV12_SPV, BGRA_TO_NV12_SPV, LINEAR_TO_NV12_SPV)
                 };
-                let vk_enc = vulkan::VulkanZeroCopyEncoder::new(cfg.clone(), tp_spv, conv_spv)?;
+                let vk_enc = vulkan::VulkanZeroCopyEncoder::new(
+                    cfg.clone(),
+                    tp_spv,
+                    conv_spv,
+                    linear_spv,
+                )?;
                 let gpu_name = vk_enc.gpu_name().to_owned();
                 let codec_name = vk_enc.codec_name().to_owned();
                 let has_intra_refresh = vk_enc.has_intra_refresh();

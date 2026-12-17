@@ -30,11 +30,15 @@ use crate::audio::{
 use crate::compositor::{CapturedFrame, CompositorConfig, HeadlessCompositorHandle};
 use crate::encode::{probe_vulkan_devices, EncoderBackend, EncoderConfig, VideoEncoder};
 use crate::input::{InputManager, InputManagerConfig};
+use crate::mcp::debug_session::DebugEngineConfig;
+use crate::mcp::{default_mcp_config_path, McpPersistedConfig};
 use crate::transport::{
     DiscoveryHandle, DiscoveryInfo, MoonlightTransport, NativeUdpConfig, NativeUdpTransport,
     SessionConfig, SessionTransport, TransportEvent,
 };
-use crate::web::{ActiveSessionInfo, TuningConfig, WebCommand, WebSnapshot, WebUiServer};
+use crate::web::{
+    ActiveSessionInfo, TuningConfig, WebCommand, WebMcpConfig, WebSnapshot, WebUiServer,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
@@ -149,6 +153,8 @@ pub struct ServerRuntimeConfig {
     pub moonlight_pacing_fraction: f64,
     pub moonlight_max_pacing_us: u64,
     pub web_bind_addr: Option<SocketAddr>,
+    pub mcp_enabled: bool,
+    pub mcp_token: Option<String>,
     pub encoder_backend: EncoderBackend,
     pub vulkan_device_index: Option<i32>,
     pub drm_device: String,
@@ -276,7 +282,7 @@ fn spawn_child_app(
         .with_context(|| format!("failed spawning session app `{cmd_str}`"))
 }
 
-pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<()> {
+pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<()> {
     let vk_devs = probe_vulkan_devices().unwrap_or_default();
     let best_gpu = vk_devs
         .iter()
@@ -432,12 +438,34 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             },
             history: std::collections::VecDeque::new(),
         };
+        let mcp_config_path = default_mcp_config_path();
+        let mcp_cfg = if mcp_config_path.exists() {
+            let persisted = McpPersistedConfig::load(Some(&mcp_config_path));
+            WebMcpConfig {
+                enabled: cfg.mcp_enabled && persisted.enabled,
+                auth_token: cfg.mcp_token.clone().or(persisted.auth_token.clone()),
+                debug_cfg: persisted.to_debug_engine_config(),
+                config_path: Some(mcp_config_path),
+            }
+        } else {
+            WebMcpConfig {
+                enabled: cfg.mcp_enabled,
+                auth_token: cfg.mcp_token.clone(),
+                debug_cfg: DebugEngineConfig {
+                    drm_device: cfg.drm_device.clone(),
+                    vulkan_device_index: cfg.vulkan_device_index,
+                    default_enable_xwayland: cfg.enable_xwayland,
+                },
+                config_path: Some(mcp_config_path),
+            }
+        };
         match WebUiServer::start(
             web_addr,
             initial_snap,
             app_manager.catalog().clone(),
             app_manager.plugins().clone(),
             moonlight_arc.clone(),
+            mcp_cfg,
         ) {
             Ok(w) => Some(w),
             Err(e) => {
@@ -519,6 +547,12 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
     let mut active_session: Option<SessionConfig> = None;
     let mut encoder: Option<VideoEncoder> = None;
     let mut active_resolution_preset = cfg.resolution_preset;
+    // Actual virtual wl_output / game render resolution. Only changes before a session starts,
+    // when a new session starts, or while the server is idle. Mid-stream preset switches must
+    // NOT touch this: the game keeps rendering at the session's configured output resolution and
+    // only the encoder's scaling target / network bandwidth changes.
+    let mut compositor_output_size: (u32, u32) = cfg.resolution_preset.resolve(cfg.width, cfg.height);
+    // Current encoder target resolution (stream resolution after preset scaling).
     let mut active_stream_size: (u32, u32) = cfg.resolution_preset.resolve(cfg.width, cfg.height);
     // Start PipeWire isolated virtual sink persistently for the server's lifetime so launched
     // games (Lutris/Wine/Proton/Steam) NEVER fail over to the host desktop's speakers on reconnect!
@@ -594,6 +628,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
     let mut need_idr = true;
     let mut ever_got_wayland_frame = false;
     let mut compositor_waiting_commit = false;
+    let mut last_dmabuf_sig: Option<(u32, u32, u32, u64, u32, u32)> = None;
     let mut active_hdr_metadata: Option<HdrMetadata> = None;
 
     // WAN / low-bitrate adaptive control & IDR storm guard state
@@ -606,11 +641,20 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
 
     let mut last_telemetry_us = now_us();
     let mut last_log_us = now_us();
+    let mut last_log_total_frames = 0u64;
+    let mut last_log_total_commits = 0u64;
+    let mut stat_wait_us = 0u64;
+    let mut stat_cap_us = 0u64;
+    let mut stat_enc_call_us = 0u64;
+    let mut stat_send_us = 0u64;
+    let mut stat_wait_timeouts = 0u32;
+    let mut stat_frames = 0u32;
     let mut window_frames = 0u32;
     let mut last_render_us = 0u32;
     let mut last_encode_us = 0u32;
 
     while running.load(Ordering::Relaxed) {
+        let iter_t0 = now_us();
         // 1. Drain control/transport events + Web UI commands.
         let mut pending_events = transport_dyn.poll_events();
         if let Some(ref wui) = web_ui {
@@ -659,6 +703,34 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         info!(count, "Web UI reloaded plugins (Moonlight applist hot-reloaded)");
                     }
                     WebCommand::UpdateConfig(patch) => {
+                        if let Some(mb) = patch.max_bitrate_kbps {
+                            cfg.max_bitrate_kbps = mb.clamp(5_000, 300_000);
+                        }
+                        if let Some(ff) = patch.force_fixed_pacing {
+                            cfg.force_fixed_pacing = ff;
+                        }
+                        let mut default_mode_changed = false;
+                        if let Some(w) = patch.default_width {
+                            cfg.width = w.clamp(640, 7680);
+                            default_mode_changed = true;
+                        }
+                        if let Some(h) = patch.default_height {
+                            cfg.height = h.clamp(480, 4320);
+                            default_mode_changed = true;
+                        }
+                        if let Some(f) = patch.default_fps {
+                            cfg.fps_num = f.clamp(24, 240);
+                            cfg.fps_den = 1;
+                            default_mode_changed = true;
+                        }
+                        if default_mode_changed && active_session.is_none() {
+                            let (new_w, new_h) = active_resolution_preset.resolve(cfg.width, cfg.height);
+                            active_stream_size = (new_w, new_h);
+                            compositor_output_size = (new_w, new_h);
+                            if let Some(ref comp) = compositor {
+                                comp.resize_output(new_w, new_h, cfg.fps_num, cfg.fps_den);
+                            }
+                        }
                         if let Some(fp) = patch.fec_percentage {
                             let clamped_fp = fp.min(50);
                             session_base_fec_pct = clamped_fp;
@@ -732,14 +804,9 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                                     match VideoEncoder::new(enc_cfg) {
                                         Ok(mut new_enc) => {
                                             new_enc.set_hdr_metadata(active_hdr_metadata);
-                                            if let Some(ref comp) = compositor {
-                                                comp.resize_output(
-                                                    new_w,
-                                                    new_h,
-                                                    sess.fps_num,
-                                                    sess.fps_den,
-                                                );
-                                            }
+                                            // Mid-stream preset switch is strictly downstream:
+                                            // keep the compositor / game render resolution untouched
+                                            // and only let the encoder scale into the new target size.
                                             encoder = Some(new_enc);
                                             let old_size = active_stream_size;
                                             active_stream_size = (new_w, new_h);
@@ -757,14 +824,17 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                                                 from_preset = prev.as_str(),
                                                 to_preset = preset.as_str(),
                                                 negotiated = format!("{}x{}", sess.width, sess.height),
-                                                from = format!("{}x{}", old_size.0, old_size.1),
-                                                to = format!("{new_w}x{new_h}"),
-                                                "Web UI hot-switched aspect-ratio-preserving stream resolution"
+                                                game_render_res =
+                                                    format!("{}x{}", compositor_output_size.0, compositor_output_size.1),
+                                                stream_from = format!("{}x{}", old_size.0, old_size.1),
+                                                stream_to = format!("{new_w}x{new_h}"),
+                                                "Web UI hot-switched stream encode scaling (compositor/game resolution unchanged)"
                                             );
                                         }
                                         Err(e) => {
+                                            active_resolution_preset = prev;
                                             warn!(
-                                                error = %e,
+                                                error = %format!("{e:#}"),
                                                 preset = preset.as_str(),
                                                 target = format!("{new_w}x{new_h}"),
                                                 "live encoder resize failed; keeping previous stream resolution"
@@ -775,6 +845,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                             } else {
                                 let (new_w, new_h) = preset.resolve(cfg.width, cfg.height);
                                 active_stream_size = (new_w, new_h);
+                                compositor_output_size = (new_w, new_h);
                                 if let Some(ref comp) = compositor {
                                     comp.resize_output(new_w, new_h, cfg.fps_num, cfg.fps_den);
                                 }
@@ -814,6 +885,7 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         comp.resize_output(eff_w, eff_h, sess.fps_num, sess.fps_den);
                         comp.set_hdr_mode(is_hdr);
                     }
+                    compositor_output_size = (eff_w, eff_h);
 
                     let enc_cfg = EncoderConfig {
                         backend: cfg.encoder_backend,
@@ -943,8 +1015,18 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                     frame_id = 0;
                     idr_count = 0;
                     need_idr = true;
-                    ever_got_wayland_frame = false;
+                    let app_already_active = app_manager.active_app_id().is_some()
+                        && compositor
+                            .as_ref()
+                            .and_then(|c| c.inspect_state().ok())
+                            .is_some_and(|d| !d.windows.is_empty());
+                    ever_got_wayland_frame = app_already_active;
                     compositor_waiting_commit = false;
+                    if app_already_active
+                        && let Some(ref comp) = compositor
+                    {
+                        comp.wake_for_resume();
+                    }
                     if let Some(ref wui) = web_ui
                         && let Ok(mut snap) = wui.snapshot().lock()
                     {
@@ -1147,8 +1229,8 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                                     .then_some(cfg.audio_sink_name.as_str())
                             });
                         let session_ctx = SessionLaunchContext {
-                            width: Some(active_stream_size.0),
-                            height: Some(active_stream_size.1),
+                            width: Some(compositor_output_size.0),
+                            height: Some(compositor_output_size.1),
                             fps: active_session
                                 .as_ref()
                                 .map(|s| s.fps_num / s.fps_den.max(1))
@@ -1245,11 +1327,13 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                 pacer.reanchor(now);
                 now
             } else {
+                stat_wait_timeouts = stat_wait_timeouts.saturating_add(1);
                 now_us()
             }
         } else {
             pacer.wait_next_tick().actual_us
         };
+        stat_wait_us = stat_wait_us.saturating_add(now_us().saturating_sub(iter_t0));
         if !running.load(Ordering::Relaxed) {
             break;
         }
@@ -1261,7 +1345,10 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
         let encoded_opt = match cfg.mode {
             ServerMode::TestPattern => {
                 let render_done_us = now_us();
-                match enc.encode_test_pattern(frame_id, render_done_us, force_idr) {
+                let enc_t0 = now_us();
+                let res = enc.encode_test_pattern(frame_id, render_done_us, force_idr);
+                stat_enc_call_us = stat_enc_call_us.saturating_add(now_us().saturating_sub(enc_t0));
+                match res {
                     Ok(opt) => opt,
                     Err(e) => {
                         warn!(error = %e, frame_id, "test-pattern encode failed");
@@ -1273,7 +1360,10 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                 let comp = compositor.as_ref().unwrap();
                 enc.set_cursor_pos(comp.cursor_pos());
                 let pres_ms = (tick_actual_us / 1000) as u32;
-                match comp.tick_and_capture(pres_ms) {
+                let cap_t0 = now_us();
+                let cap_res = comp.tick_and_capture(pres_ms);
+                stat_cap_us = stat_cap_us.saturating_add(now_us().saturating_sub(cap_t0));
+                match cap_res {
                     Ok(Some(captured)) => {
                         ever_got_wayland_frame = true;
                         compositor_waiting_commit = false;
@@ -1302,14 +1392,38 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                         match captured {
                             CapturedFrame::Dmabuf { release_token, .. } => {
                                 let desc = captured.as_dmabuf_descriptor().unwrap();
+                                let sig = (
+                                    desc.width,
+                                    desc.height,
+                                    desc.drm_fourcc,
+                                    desc.drm_modifier,
+                                    desc.strides[0],
+                                    desc.offsets[0],
+                                );
+                                if last_dmabuf_sig != Some(sig) {
+                                    info!(
+                                        width = desc.width,
+                                        height = desc.height,
+                                        fourcc = format!("0x{:08x}", desc.drm_fourcc),
+                                        modifier = format!("0x{:x}", desc.drm_modifier),
+                                        stride = desc.strides[0],
+                                        offset = desc.offsets[0],
+                                        planes = desc.num_planes,
+                                        "captured DMA-BUF layout changed"
+                                    );
+                                    last_dmabuf_sig = Some(sig);
+                                }
+                                let enc_t0 = now_us();
                                 let res = enc.encode_dmabuf(frame_id, &desc, committed_us, force_idr);
+                                stat_enc_call_us = stat_enc_call_us
+                                    .saturating_add(now_us().saturating_sub(enc_t0));
                                 // Release Direct Scanout wl_buffer + explicit sync release_point AND
                                 // deliver frame/presentation callbacks in the same Wayland flush!
                                 comp.release_dmabuf_and_signal(release_token, pres_ms);
                                 match res {
                                     Ok(opt) => opt,
                                     Err(e) => {
-                                        warn!(error = %e, frame_id, "DMA-BUF encode failed");
+                                        warn!(error = %format!("{e:#}"), frame_id, "DMA-BUF encode failed");
                                         None
                                     }
                                 }
@@ -1322,22 +1436,28 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                                 drm_fourcc,
                                 committed_us,
                                 ..
-                            } => match enc.encode_shm(
-                                frame_id,
-                                &pixels,
-                                width,
-                                height,
-                                stride,
-                                drm_fourcc,
-                                committed_us,
-                                force_idr,
-                            ) {
-                                Ok(opt) => opt,
-                                Err(e) => {
-                                    warn!(error = %e, frame_id, "SHM encode failed");
-                                    None
+                            } => {
+                                let enc_t0 = now_us();
+                                let res = enc.encode_shm(
+                                    frame_id,
+                                    &pixels,
+                                    width,
+                                    height,
+                                    stride,
+                                    drm_fourcc,
+                                    committed_us,
+                                    force_idr,
+                                );
+                                stat_enc_call_us = stat_enc_call_us
+                                    .saturating_add(now_us().saturating_sub(enc_t0));
+                                match res {
+                                    Ok(opt) => opt,
+                                    Err(e) => {
+                                        warn!(error = %e, frame_id, "SHM encode failed");
+                                        None
+                                    }
                                 }
-                            },
+                            }
                         }
                     }
                     Ok(None) => {
@@ -1367,7 +1487,11 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             last_encode_us = encoded.encode_us as u32;
 
             let fec_m = link_ctrl.current_fec_m();
-            match transport_dyn.send_video_frame(&encoded, fec_m) {
+            let send_t0 = now_us();
+            let send_res = transport_dyn.send_video_frame(&encoded, fec_m);
+            stat_send_us = stat_send_us.saturating_add(now_us().saturating_sub(send_t0));
+            stat_frames = stat_frames.saturating_add(1);
+            match send_res {
                 Ok(stats) => {
                     if stats.packets_sent > 0 {
                         if encoded.is_keyframe {
@@ -1481,9 +1605,30 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
             }
 
             if now.saturating_sub(last_log_us) >= 2_000_000 {
+                let log_elapsed_s = now.saturating_sub(last_log_us) as f64 / 1_000_000.0;
+                let log_fps = total_frames_sent.saturating_sub(last_log_total_frames) as f64
+                    / log_elapsed_s.max(0.001);
+                let denom = stat_frames.max(1) as u64;
+                let avg_wait_us = stat_wait_us / denom;
+                let avg_cap_us = stat_cap_us / denom;
+                let avg_enc_call_us = stat_enc_call_us / denom;
+                let avg_send_us = stat_send_us / denom;
+                let total_commits = compositor
+                    .as_ref()
+                    .and_then(|c| c.inspect_state().ok())
+                    .map(|d| d.total_commits)
+                    .unwrap_or(last_log_total_commits);
+                let source_fps = total_commits.saturating_sub(last_log_total_commits) as f64
+                    / log_elapsed_s.max(0.001);
                 info!(
                     frames = total_frames_sent,
-                    fps = format!("{:.1}", fps_x100 as f64 / 100.0),
+                    fps = format!("{:.1}", log_fps),
+                    source_fps = format!("{:.1}", source_fps),
+                    wait_us = avg_wait_us,
+                    cap_us = avg_cap_us,
+                    enc_call_us = avg_enc_call_us,
+                    send_us = avg_send_us,
+                    wait_timeouts = stat_wait_timeouts,
                     compute_us = last_render_us,
                     encode_us = last_encode_us,
                     pll_state = ?pll_st.state,
@@ -1494,6 +1639,14 @@ pub fn run_server(cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<
                     "stream telemetry"
                 );
                 last_log_us = now;
+                last_log_total_frames = total_frames_sent;
+                last_log_total_commits = total_commits;
+                stat_wait_us = 0;
+                stat_cap_us = 0;
+                stat_enc_call_us = 0;
+                stat_send_us = 0;
+                stat_wait_timeouts = 0;
+                stat_frames = 0;
             }
 
             window_frames = 0;

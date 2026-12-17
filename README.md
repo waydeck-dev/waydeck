@@ -40,6 +40,7 @@
 - **Moonlight Compatible** — Works out of the box with Moonlight on macOS, Windows, Linux, iOS, Android, and TV, complete with custom box-art covers.
 - **Isolated Audio & Input** — Dedicated PipeWire + Opus virtual sink, virtual Xbox 360 gamepad with `FF_RUMBLE`, `bwrap` host gamepad isolation, and automatic cursor hiding.
 - **Embedded WebUI & Plugins** — Built-in Vue 3 console (`http://127.0.0.1:47990/`) for PIN pairing, tuning, hot-reloadable apps, and plugin management.
+- **Built-in MCP Server & Isolated App Debugging** — Native Model Context Protocol support over Streamable HTTP (`http://127.0.0.1:47990/mcp`) and stdio (`waydeck-server mcp`) for live streaming tuning, app/plugin management, and testing app startups inside isolated ephemeral Wayland sessions with window/frame telemetry, logs, input injection, and PNG screenshots.
 
 For full technical details, see **[docs/FEATURES.md](docs/FEATURES.md)**.
 

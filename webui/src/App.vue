@@ -3,6 +3,8 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import {
   api,
   type AppEntryInfo,
+  type McpConfigPatch,
+  type McpStatusResponse,
   type PairedClientInfo,
   type PluginEntryInfo,
   type RateControlStrategy,
@@ -17,8 +19,9 @@ import PairingTab from './components/PairingTab.vue'
 import TuningTab from './components/TuningTab.vue'
 import AppsTab from './components/AppsTab.vue'
 import PluginsTab from './components/PluginsTab.vue'
+import McpTab from './components/McpTab.vue'
 
-type TabId = 'overview' | 'pairing' | 'tuning' | 'apps' | 'plugins'
+type TabId = 'overview' | 'pairing' | 'tuning' | 'apps' | 'plugins' | 'mcp'
 
 const activeTab = ref<TabId>('overview')
 const status = ref<ServerStatusResponse | null>(null)
@@ -33,6 +36,8 @@ const registryPlugins = ref<RegistryPluginInfo[]>([])
 const registryUrl = ref('')
 const registryLoading = ref(false)
 const registryError = ref<string | null>(null)
+const mcpStatus = ref<McpStatusResponse | null>(null)
+const mcpTabRef = ref<InstanceType<typeof McpTab> | null>(null)
 const busy = ref(false)
 const offlineErr = ref<string | null>(null)
 const toast = ref<{ msg: string; kind: 'ok' | 'err' } | null>(null)
@@ -102,12 +107,20 @@ const refreshRegistry = async () => {
   }
 }
 
+const refreshMcp = async () => {
+  try {
+    mcpStatus.value = await api.getMcp()
+  } catch {
+    // ignore transient poll error
+  }
+}
+
 const runAction = async (fn: () => Promise<string>) => {
   busy.value = true
   try {
     const msg = await fn()
     showToast(msg, 'ok')
-    await Promise.all([refreshStatus(), refreshClients(), refreshApps(), refreshPlugins()])
+    await Promise.all([refreshStatus(), refreshClients(), refreshApps(), refreshPlugins(), refreshMcp()])
   } catch (e) {
     showToast(e instanceof Error ? e.message : '操作失败', 'err')
   } finally {
@@ -207,6 +220,32 @@ const onStopSession = () =>
     return r.message || '已停止活动串流会话'
   })
 
+const onSaveMcp = (patch: McpConfigPatch) =>
+  runAction(async () => {
+    const r = await api.updateMcpConfig(patch)
+    mcpStatus.value = r
+    return r.message || 'MCP 配置已保存'
+  })
+
+const onTestMcp = () =>
+  runAction(async () => {
+    const r = await api.testMcp()
+    mcpTabRef.value?.setTestResult(r)
+    return r.message || 'MCP 自检通过'
+  })
+
+const onStopDebugSession = (sessionId: string) =>
+  runAction(async () => {
+    const r = await api.stopMcpDebugSession(sessionId)
+    return r.message || `已停止调试会话 ${sessionId}`
+  })
+
+const onStopAllDebugSessions = () =>
+  runAction(async () => {
+    const r = await api.stopAllMcpDebugSessions()
+    return r.message || '已停止全部调试会话'
+  })
+
 const onCopyHost = async () => {
   if (!status.value) return
   const host = window.location.hostname || '127.0.0.1'
@@ -221,12 +260,13 @@ const onCopyHost = async () => {
 }
 
 onMounted(async () => {
-  await Promise.all([refreshStatus(), refreshClients(), refreshApps(), refreshPlugins()])
+  await Promise.all([refreshStatus(), refreshClients(), refreshApps(), refreshPlugins(), refreshMcp()])
   pollTimer = window.setInterval(() => {
     refreshStatus()
     if (activeTab.value === 'pairing') refreshClients()
     if (activeTab.value === 'apps') refreshApps()
     if (activeTab.value === 'plugins') refreshPlugins()
+    if (activeTab.value === 'mcp') refreshMcp()
   }, 1000)
 })
 
@@ -265,6 +305,19 @@ onUnmounted(() => {
           <span>插件管理</span>
           <span v-if="plugins.length > 0" class="nav-badge" style="background: var(--bg-elevated); color: var(--text-secondary)">
             {{ plugins.length }}
+          </span>
+        </button>
+        <button class="nav-btn" :class="{ active: activeTab === 'mcp' }" @click="activeTab = 'mcp'; refreshMcp()">
+          <span>MCP 配置</span>
+          <span
+            v-if="mcpStatus"
+            class="nav-badge"
+            :style="{
+              background: mcpStatus.enabled ? 'rgba(52, 211, 153, 0.18)' : 'var(--bg-elevated)',
+              color: mcpStatus.enabled ? 'var(--ok)' : 'var(--text-secondary)',
+            }"
+          >
+            {{ mcpStatus.enabled ? 'ON' : 'OFF' }}
           </span>
         </button>
       </nav>
@@ -361,7 +414,7 @@ onUnmounted(() => {
             @delete="onDeleteApp"
           />
           <PluginsTab
-            v-else
+            v-else-if="activeTab === 'plugins'"
             :plugins="plugins"
             :registry-plugins="registryPlugins"
             :registry-url="registryUrl"
@@ -377,6 +430,18 @@ onUnmounted(() => {
             @refresh-registry="refreshRegistry"
             @install="onInstallPlugin"
             @uninstall="onUninstallPlugin"
+          />
+          <McpTab
+            v-else
+            ref="mcpTabRef"
+            :mcp="mcpStatus"
+            :busy="busy"
+            @save="onSaveMcp"
+            @refresh="refreshMcp"
+            @test="onTestMcp"
+            @stop-debug-session="onStopDebugSession"
+            @stop-all-debug-sessions="onStopAllDebugSessions"
+            @notify="showToast"
           />
         </template>
         <div v-else class="panel empty-state">

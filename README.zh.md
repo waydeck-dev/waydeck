@@ -40,6 +40,7 @@
 - **兼容 Moonlight 客户端** — 开箱即用支持 macOS、Windows、Linux、iOS、Android 与电视端 Moonlight，支持自定义封面与系统图标生成。
 - **音频与外设隔离** — 独立 PipeWire + Opus 虚拟音频、支持 `FF_RUMBLE` 震动的虚拟 Xbox 360 手柄、`bwrap` 宿主机手柄隔离以及软件光标自动隐藏。
 - **内置 WebUI 与插件体系** — 内嵌 Vue 3 管理后台（`http://127.0.0.1:47990/`），支持 PIN 配对、参数调优、应用热加载与插件在线安装管理。
+- **内置 MCP 服务与独立 Wayland 应用调试** — 原生提供 Streamable HTTP（`http://127.0.0.1:47990/mcp`）与 Stdio（`waydeck-server mcp`）双模式 MCP 接口，支持 AI Agent 实时调整串流参数、管理应用与插件，并通过独立隔离的 Wayland 会话测试应用能否正常启动（采集窗口/帧提交、日志、截图及交互输入）。
 
 完整特性与技术细节请参阅 **[docs/FEATURES.zh.md](docs/FEATURES.zh.md)**。
 

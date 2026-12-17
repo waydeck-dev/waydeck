@@ -774,4 +774,33 @@ mod tests {
         assert!(matches!(evs[1], InputEvent::Key { evdev_code: 35, pressed: true, .. }));
         assert!(matches!(evs[4], InputEvent::Key { evdev_code: 23, pressed: true, .. }));
     }
+
+    #[test]
+    fn parses_multi_controller_packet_with_digital_triggers() {
+        let mut mouse_mask = 0u8;
+        let mut body = [0u8; 20];
+        body[2..4].copy_from_slice(&0u16.to_le_bytes()); // controllerNumber
+        body[4..6].copy_from_slice(&1u16.to_le_bytes()); // activeGamepadMask
+        body[8..10].copy_from_slice(&((1u16 << 13) | (1 << 11)).to_le_bytes()); // B + unknown extension bit
+        body[10] = 0;
+        body[11] = 255;
+        body[12..14].copy_from_slice(&1234i16.to_le_bytes());
+        body[14..16].copy_from_slice(&(-2345i16).to_le_bytes());
+        body[16..18].copy_from_slice(&(-32768i16).to_le_bytes());
+        body[18..20].copy_from_slice(&32767i16.to_le_bytes());
+
+        assert_eq!(
+            parse_moonlight_input(&make_pkt(MULTI_CONTROLLER_MAGIC, &body), &mut mouse_mask),
+            vec![InputEvent::Gamepad(GamepadState {
+                gamepad_id: 0,
+                buttons: GamepadButtons::B,
+                left_trigger: 0,
+                right_trigger: 255,
+                left_stick_x: 1234,
+                left_stick_y: 2345,
+                right_stick_x: -32768,
+                right_stick_y: -32767,
+            })]
+        );
+    }
 }

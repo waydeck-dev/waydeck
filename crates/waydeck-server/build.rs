@@ -48,6 +48,16 @@ fn main() {
         "bgra_to_p010.spv",
         &["FMT_P010=1"],
     );
+    compile_shader(
+        "shaders/bgra_to_nv12.comp",
+        "linear_to_nv12.spv",
+        &["LINEAR_SRC=1"],
+    );
+    compile_shader(
+        "shaders/bgra_to_nv12.comp",
+        "linear_to_p010.spv",
+        &["FMT_P010=1", "LINEAR_SRC=1"],
+    );
 
     // 2. Discover native system libraries via pkg-config.
     let libs = [

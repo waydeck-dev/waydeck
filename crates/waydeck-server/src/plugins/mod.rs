@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::env;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -647,6 +648,215 @@ pub fn install_plugin_from_url_into(
     Ok(installed)
 }
 
+/// Partial update payload for configuring an existing user-installed plugin's `plugin.toml`.
+#[derive(Debug, Clone, Default)]
+pub struct PluginManifestPatch {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub kind: Option<PluginKind>,
+    pub category: Option<String>,
+    pub description: Option<String>,
+    pub cover: Option<Option<String>>,
+    pub entrypoint: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub env: Option<BTreeMap<String, String>>,
+    pub requires: Option<Vec<String>>,
+    pub isolated_dbus: Option<bool>,
+    pub author: Option<Option<String>>,
+    pub homepage: Option<Option<String>>,
+}
+
+/// Create (or overwrite) a local user plugin under `~/.local/share/waydeck/plugins/<id>`.
+pub fn create_user_plugin(
+    manifest: PluginManifest,
+    entrypoint_script: Option<&str>,
+    overwrite: bool,
+) -> Result<InstalledPlugin> {
+    let base_dir =
+        user_plugin_dir().ok_or_else(|| anyhow::anyhow!("cannot determine user plugin directory"))?;
+    create_user_plugin_in(&base_dir, manifest, entrypoint_script, overwrite)
+}
+
+pub fn create_user_plugin_in(
+    base_dir: &Path,
+    mut manifest: PluginManifest,
+    entrypoint_script: Option<&str>,
+    overwrite: bool,
+) -> Result<InstalledPlugin> {
+    manifest.id = manifest.id.trim().to_owned();
+    manifest.name = manifest.name.trim().to_owned();
+    manifest.entrypoint = manifest.entrypoint.trim().to_owned();
+    validate_plugin_id(&manifest.id)?;
+    if manifest.name.is_empty() {
+        bail!("plugin name cannot be empty");
+    }
+    let target_dir = base_dir.join(&manifest.id);
+    if target_dir.exists() && !overwrite {
+        bail!(
+            "plugin `{}` already exists in {} (set overwrite=true or use configure_plugin)",
+            manifest.id,
+            base_dir.display()
+        );
+    }
+
+    let entry_path = resolve_entrypoint(&target_dir, &manifest.entrypoint)?;
+    if let Some(ref cov) = manifest.cover
+        && !cov.trim().is_empty()
+    {
+        let _ = resolve_entrypoint(&target_dir, cov)?;
+    }
+
+    std::fs::create_dir_all(&target_dir)
+        .with_context(|| format!("failed creating plugin dir {}", target_dir.display()))?;
+
+    if let Some(script) = entrypoint_script {
+        if let Some(parent) = entry_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&entry_path, script)
+            .with_context(|| format!("failed writing plugin entrypoint {}", entry_path.display()))?;
+        let mut perms = std::fs::metadata(&entry_path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&entry_path, perms)?;
+    }
+
+    let manifest_path = target_dir.join("plugin.toml");
+    let toml_text =
+        toml::to_string_pretty(&manifest).context("failed serializing plugin.toml")?;
+    std::fs::write(&manifest_path, toml_text)
+        .with_context(|| format!("failed writing {}", manifest_path.display()))?;
+
+    let loaded = load_single_plugin(&target_dir, &manifest_path)?;
+    info!(
+        id = %loaded.manifest.id,
+        version = %loaded.manifest.version,
+        dir = %target_dir.display(),
+        "created local user Waydeck plugin"
+    );
+    Ok(loaded)
+}
+
+/// Update `plugin.toml` (and optionally the entrypoint script) of an existing user-installed plugin.
+pub fn update_user_plugin(
+    id: &str,
+    patch: PluginManifestPatch,
+    entrypoint_script: Option<&str>,
+) -> Result<InstalledPlugin> {
+    validate_plugin_id(id)?;
+    let base_dir =
+        user_plugin_dir().ok_or_else(|| anyhow::anyhow!("cannot determine user plugin directory"))?;
+    update_user_plugin_in(&base_dir, id, patch, entrypoint_script)
+}
+
+pub fn update_user_plugin_in(
+    base_dir: &Path,
+    id: &str,
+    patch: PluginManifestPatch,
+    entrypoint_script: Option<&str>,
+) -> Result<InstalledPlugin> {
+    validate_plugin_id(id)?;
+    let target_dir = base_dir.join(id);
+    let manifest_path = target_dir.join("plugin.toml");
+    if !manifest_path.is_file() {
+        bail!(
+            "user-installed plugin `{id}` not found in {} (system plugins cannot be edited in place)",
+            base_dir.display()
+        );
+    }
+    let old_raw = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("failed reading {}", manifest_path.display()))?;
+    let mut manifest: PluginManifest = toml::from_str(&old_raw)
+        .with_context(|| format!("failed parsing {}", manifest_path.display()))?;
+
+    if let Some(name) = patch.name {
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            bail!("plugin name cannot be empty");
+        }
+        manifest.name = trimmed;
+    }
+    if let Some(version) = patch.version {
+        let trimmed = version.trim().to_owned();
+        if !trimmed.is_empty() {
+            manifest.version = trimmed;
+        }
+    }
+    if let Some(kind) = patch.kind {
+        manifest.kind = kind;
+    }
+    if let Some(category) = patch.category {
+        let trimmed = category.trim().to_owned();
+        if !trimmed.is_empty() {
+            manifest.category = trimmed;
+        }
+    }
+    if let Some(description) = patch.description {
+        manifest.description = description.trim().to_owned();
+    }
+    if let Some(cover) = patch.cover {
+        let cleaned = cover.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        if let Some(ref c) = cleaned {
+            let _ = resolve_entrypoint(&target_dir, c)?;
+        }
+        manifest.cover = cleaned;
+    }
+    if let Some(entrypoint) = patch.entrypoint {
+        let trimmed = entrypoint.trim().to_owned();
+        let _ = resolve_entrypoint(&target_dir, &trimmed)?;
+        manifest.entrypoint = trimmed;
+    }
+    if let Some(args) = patch.args {
+        manifest.args = args;
+    }
+    if let Some(env) = patch.env {
+        manifest.env = env;
+    }
+    if let Some(requires) = patch.requires {
+        manifest.requires = requires;
+    }
+    if let Some(isolated_dbus) = patch.isolated_dbus {
+        manifest.isolated_dbus = isolated_dbus;
+    }
+    if let Some(author) = patch.author {
+        manifest.author = author.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    }
+    if let Some(homepage) = patch.homepage {
+        manifest.homepage = homepage.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    }
+
+    let entry_path = resolve_entrypoint(&target_dir, &manifest.entrypoint)?;
+    if let Some(script) = entrypoint_script {
+        if let Some(parent) = entry_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&entry_path, script)
+            .with_context(|| format!("failed writing plugin entrypoint {}", entry_path.display()))?;
+        let mut perms = std::fs::metadata(&entry_path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&entry_path, perms)?;
+    }
+
+    let new_raw = toml::to_string_pretty(&manifest).context("failed serializing plugin.toml")?;
+    std::fs::write(&manifest_path, &new_raw)
+        .with_context(|| format!("failed writing {}", manifest_path.display()))?;
+
+    match load_single_plugin(&target_dir, &manifest_path) {
+        Ok(loaded) => {
+            info!(
+                id = %loaded.manifest.id,
+                version = %loaded.manifest.version,
+                dir = %target_dir.display(),
+                "updated local user Waydeck plugin"
+            );
+            Ok(loaded)
+        }
+        Err(e) => {
+            let _ = std::fs::write(&manifest_path, old_raw);
+            Err(e)
+        }
+    }
+}
+
 /// Remove a user-installed plugin directory safely. Refuses to remove system plugins.
 pub fn uninstall_plugin(id: &str) -> Result<()> {
     validate_plugin_id(id)?;
@@ -834,5 +1044,74 @@ requires = ["sh"]
         assert!(!dest.join("demo-tar").exists());
 
         let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn creates_configures_and_uninstalls_local_user_plugin() {
+        let base = make_temp_dir("create-config");
+        let manifest = PluginManifest {
+            id: "custom-session".into(),
+            name: "Custom Session".into(),
+            version: "0.1.0".into(),
+            kind: PluginKind::Session,
+            category: "Session".into(),
+            description: "Initial description".into(),
+            cover: None,
+            entrypoint: "launch.sh".into(),
+            args: vec!["--flag".into()],
+            env: BTreeMap::from([("FOO".into(), "bar".into())]),
+            requires: vec!["sh".into()],
+            isolated_dbus: true,
+            author: Some("agent".into()),
+            homepage: None,
+        };
+
+        let created = create_user_plugin_in(
+            &base,
+            manifest.clone(),
+            Some("#!/bin/sh\necho hello\n"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(created.manifest.id, "custom-session");
+        assert!(created.entrypoint_executable);
+        assert!(created.available);
+
+        // Duplicate create without overwrite fails
+        assert!(create_user_plugin_in(&base, manifest, None, false).is_err());
+
+        // Configure plugin manifest & script
+        let updated = update_user_plugin_in(
+            &base,
+            "custom-session",
+            PluginManifestPatch {
+                name: Some("Custom Session v2".into()),
+                version: Some("0.2.0".into()),
+                env: Some(BTreeMap::from([("FOO".into(), "baz".into())])),
+                ..Default::default()
+            },
+            Some("#!/bin/sh\necho updated\n"),
+        )
+        .unwrap();
+        assert_eq!(updated.manifest.name, "Custom Session v2");
+        assert_eq!(updated.manifest.version, "0.2.0");
+        assert_eq!(updated.manifest.env.get("FOO").map(String::as_str), Some("baz"));
+        assert!(updated.available);
+
+        // Rejects path traversal in entrypoint update
+        let bad = update_user_plugin_in(
+            &base,
+            "custom-session",
+            PluginManifestPatch {
+                entrypoint: Some("../../bin/sh".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(bad.is_err());
+
+        uninstall_plugin_from(&base, "custom-session").unwrap();
+        assert!(!base.join("custom-session").exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 }

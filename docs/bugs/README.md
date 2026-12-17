@@ -1,0 +1,9 @@
+# Bug 记录
+
+这里收录已定位并修复的缺陷排查记录，每篇记录包含：现象、复现方式、排查过程、根因、修复方案与验证结果。
+
+## 索引
+
+- [2026-12-17 串流输出被卡在 ~32 FPS，且串流中切换分辨率档位后服务端停止出帧](2026-12-17-streaming-32fps-pacer-and-dmabuf-linear-resize.md)
+- [2026-12-17 XWayland 游戏黑屏：Smithay `sequences_to_ignore` 吞掉所有 X11 事件](2026-12-17-xwayland-black-screen-smithay-sequence-ignore.md)
+- [2026-12-17 串流游戏内手柄无输入：Wine `winedevice` 未枚举虚拟 Xbox 360 手柄（非 GameSir 协议问题）](2026-12-17-wine-virtual-gamepad-enumeration-missing.md)

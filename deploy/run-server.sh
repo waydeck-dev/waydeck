@@ -77,6 +77,7 @@ start_server() {
     if curl -fsS "http://127.0.0.1:$WEB_PORT/api/status" >/dev/null 2>&1; then
       echo "waydeck-server running (pid=$pid)"
       echo "  Web UI : http://127.0.0.1:$WEB_PORT/"
+      echo "  MCP    : http://127.0.0.1:$WEB_PORT/mcp"
       echo "  Log    : $LOG_FILE"
       return 0
     fi

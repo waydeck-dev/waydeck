@@ -1,6 +1,16 @@
 #version 450
 
+#ifdef LINEAR_SRC
+// Linear DMA-BUF path: raw tightly/row padded bytes imported as a storage buffer.
+// Vulkan LINEAR images on RADV force a 256-byte aligned row pitch (e.g. 6400 for
+// 1564px BGRA), which corrupts frames whose real stride is 6256/6272. Reading the
+// buffer with the real stride/offset avoids both rejected explicit layouts and stripes.
+layout(binding = 0) readonly buffer LinearSrc {
+    uint data[];
+} src_buf;
+#else
 layout(binding = 0) uniform sampler2D src_rgba;
+#endif
 
 #ifdef FMT_P010
 layout(binding = 1, r16) writeonly uniform image2D dst_y;
@@ -22,6 +32,10 @@ layout(push_constant) uniform PushConstants {
     int cursor_x;      // < 0 hides software cursor
     int cursor_y;
     uint src_transfer; // 0 = passthrough, 1 = sRGB->BT2020 PQ, 2 = scRGB(80nit)->BT2020 PQ, 3 = HLG->BT2020 PQ, 4 = PQ->sRGB, 5 = scRGB->sRGB
+    uint src_is_linear; // 1 = binding 0 is LinearSrc storage buffer
+    uint src_format;    // 0 = BGRA8, 1 = RGBA8, 2 = ABGR2101010, 3 = ARGB2101010, 4 = ABGR16161616F
+    uint src_stride;    // source row pitch in bytes
+    uint src_offset;    // source byte offset inside LinearSrc
 } pc;
 
 const float PQ_M1 = 0.1593017578125;
@@ -226,11 +240,39 @@ vec3 fetch_rgb(uint x, uint y) {
         return vec3(0.0, 0.0, 0.0);
     }
 
+#ifdef LINEAR_SRC
+    float sx_f = (px - off_x) / scale;
+    float sy_f = (py - off_y) / scale;
+    uint sx = uint(clamp(floor(sx_f), 0.0, max(src_wf - 1.0, 0.0)));
+    uint sy = uint(clamp(floor(sy_f), 0.0, max(src_hf - 1.0, 0.0)));
+    uint bpp = (pc.src_format == 4u) ? 8u : 4u;
+    uint byte_off = pc.src_offset + sy * pc.src_stride + sx * bpp;
+    uint wi = byte_off >> 2;
+    vec3 rgb;
+    if (pc.src_format == 0u) {
+        uint w = src_buf.data[wi];
+        rgb = vec3(float((w >> 16) & 0xffu), float((w >> 8) & 0xffu), float(w & 0xffu)) / 255.0;
+    } else if (pc.src_format == 1u) {
+        uint w = src_buf.data[wi];
+        rgb = vec3(float(w & 0xffu), float((w >> 8) & 0xffu), float((w >> 16) & 0xffu)) / 255.0;
+    } else if (pc.src_format == 2u) {
+        uint w = src_buf.data[wi];
+        rgb = vec3(float(w & 0x3ffu), float((w >> 10) & 0x3ffu), float((w >> 20) & 0x3ffu)) / 1023.0;
+    } else if (pc.src_format == 3u) {
+        uint w = src_buf.data[wi];
+        rgb = vec3(float((w >> 20) & 0x3ffu), float((w >> 10) & 0x3ffu), float(w & 0x3ffu)) / 1023.0;
+    } else {
+        vec2 rg = unpackHalf2x16(src_buf.data[wi]);
+        vec2 ba = unpackHalf2x16(src_buf.data[wi + 1u]);
+        rgb = vec3(rg.x, rg.y, ba.x);
+    }
+#else
     vec2 uv = vec2((px - off_x) / fit_w, (py - off_y) / fit_h);
     vec3 rgb = textureLod(src_rgba, uv, 0.0).rgb;
     if (pc.swizzle_mode == 1u) {
         rgb = rgb.bgr;
     }
+#endif
     rgb = convert_transfer(rgb);
     return apply_cursor(rgb, x, y);
 }

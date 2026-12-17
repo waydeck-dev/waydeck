@@ -1,50 +1,53 @@
 # AGENT.md
 
-Guidance for AI coding agents and contributors working in the `waydeck` repository.
+面向在本仓库中工作的 AI 编码代理与贡献者的开发指南。
 
-## Project Overview
+## 项目概述
 
-`waydeck` is a headless Wayland (Smithay-based) game streaming server for Linux, compatible with Moonlight clients and bundling an embedded Vue 3 management WebUI (`webui/dist/index.html` compiled into `waydeck-server` via `include_str!`).
+`waydeck` 是一个面向 Linux 的无头 Wayland 游戏串流服务端（基于 Smithay），兼容 Moonlight 客户端，并内嵌 Vue 3 管理后台（`webui/dist/index.html` 通过 `include_str!` 编译进 `waydeck-server`）。
 
-### Workspace Crates
+### 工作区 crate 划分
 
-- `crates/waydeck-proto`: Wire protocol types (`HdrMetadata`, `PixelFormat`, `VideoCodec`, `ControlMessage`, `InputEvent`), Reed-Solomon FEC, and audio/video packet framing.
-- `crates/waydeck-sync`: Clock synchronization (`ClockPing`/`ClockPong`), software PLL frame pacer (`FramePacer`), and WAN/LAN adaptive bitrate & rate-control (`AdaptiveLinkController`).
-- `crates/waydeck-compat-moonlight`: Moonlight / GameStream compatibility layer (HTTP/HTTPS pairing, RTSP negotiation, mDNS `_nvstream._tcp`, ENet control channel including `PTYPE_HDR_INFO` `0x010e`, RTP/FEC video & audio, keymap).
-- `crates/waydeck-server`: Main server binary (`waydeck-server`) and probe utility (`waydeck-probe`), containing:
-  - `compositor/`: Headless Smithay Wayland + XWayland compositor, `wp_color_manager_v1` (`color_management.rs`), `linux-dmabuf-v1`, `linux-drm-syncobj-v1`, cursor hiding, pointer constraints, and aspect-fit/focus handling.
-  - `encode/` & `shaders/` & `csrc/`: Vulkan compute (`bgra_to_nv12.comp`, `test_pattern_nv12.comp`) compiled via `glslc`, plus C bridges (`ffmpeg_vk_bridge.c`, `ffmpeg_vaapi_bridge.c`, `pipewire_opus_bridge.c`) dynamically linked against system FFmpeg, libva, libdrm, PipeWire, and Opus.
-  - `input/`: Virtual `wl_seat` keyboard/mouse injection and `/dev/uinput` Xbox 360 gamepad with `FF_RUMBLE` feedback; physical host gamepad isolation via `bubblewrap` (`bwrap`).
-  - `apps/` & `plugins/`: App catalog (`~/.config/waydeck/apps.toml`), plugin discovery/registry install/uninstall, and SVG/PNG box-art cover generation (`rsvg-convert`).
-  - `web/`: Built-in HTTP management & pairing API/UI (default port `47990`).
+- `crates/waydeck-proto`：线协议类型（`HdrMetadata`、`PixelFormat`、`VideoCodec`、`ControlMessage`、`InputEvent`）、Reed-Solomon FEC 以及音视频分包组帧。
+- `crates/waydeck-sync`：时钟同步（`ClockPing`/`ClockPong`）、软件 PLL 帧节拍器（`FramePacer`）以及 WAN/LAN 自适应码率与码控策略（`AdaptiveLinkController`）。
+- `crates/waydeck-compat-moonlight`：Moonlight / GameStream 兼容层（HTTP/HTTPS 配对、RTSP 协商、`_nvstream._tcp` mDNS、含 `PTYPE_HDR_INFO` `0x010e` 的 ENet 控制通道、RTP/FEC 音视频、键位映射）。
+- `crates/waydeck-server`：主服务端二进制（`waydeck-server`）与探测工具（`waydeck-probe`），包含：
+  - `compositor/`：无头 Smithay Wayland + XWayland 合成器、`wp_color_manager_v1`（`color_management.rs`）、`linux-dmabuf-v1`、`linux-drm-syncobj-v1`、光标隐藏、指针约束以及等比适配/焦点管理。
+  - `encode/`、`shaders/` 与 `csrc/`：Vulkan 计算着色器（`bgra_to_nv12.comp`、`test_pattern_nv12.comp`，由 `glslc` 编译），以及动态链接系统 FFmpeg、libva、libdrm、PipeWire、Opus 的 C 桥接层（`ffmpeg_vk_bridge.c`、`ffmpeg_vaapi_bridge.c`、`pipewire_opus_bridge.c`）。
+  - `input/`：虚拟 `wl_seat` 键鼠注入与带 `FF_RUMBLE` 震动回传的 `/dev/uinput` Xbox 360 手柄；通过 `bubblewrap`（`bwrap`）隔离宿主机物理手柄。
+  - `apps/` 与 `plugins/`：应用目录（`~/.config/waydeck/apps.toml`）、插件发现/仓库安装/本地创建/配置/卸载，以及基于 `rsvg-convert` 的 SVG/PNG 封面生成。
+  - `web/`：内置 HTTP 管理后台、配对接口/页面以及 Streamable HTTP MCP 端点（`/mcp`，默认端口 `47990`）。
+  - `mcp/`：Model Context Protocol 服务（Streamable HTTP + `waydeck-server mcp` stdio 代理/独立模式），提供串流调优、应用/插件管理以及隔离 Wayland 启动调试（`test_app_launch`，支持输入注入与截图交互调试会话）。
 
-### Related Repositories
+### 相关仓库
 
-- `waydeck-dev/waydeck-aur`: Single source of truth for Arch Linux `PKGBUILD` (`waydeck/PKGBUILD` and `waydeck.install`). The release workflow checks it out directly.
+- `waydeck-dev/waydeck-aur`：Arch Linux `PKGBUILD` 的唯一真源（`waydeck/PKGBUILD` 与 `waydeck.install`），发布工作流会直接检出使用。
 
-## Build & Test
+## 构建与测试
 
-1. **WebUI must be built before Rust** whenever `webui/` changes, because `crates/waydeck-server/src/web/mod.rs` embeds `webui/dist/index.html` at compile time:
+1. 只要改动了 `webui/`，**必须先构建 WebUI 再编译 Rust**，因为 `crates/waydeck-server/src/web/mod.rs` 会在编译期嵌入 `webui/dist/index.html`：
    ```bash
    cd webui && npm install --no-audit --no-fund && npm run build && cd ..
    ```
-2. **Rust build & tests**:
+2. **Rust 构建与测试**：
    ```bash
    cargo test --workspace
    cargo build --release --bin waydeck-server --bin waydeck-probe
    ```
-   Requires `clang`, `pkg-config`, `shaderc` (`glslc`), `libavcodec`, `libavutil`, `libva`, `libva-drm`, `libdrm`, `libpipewire-0.3`, `opus`, and `openssl`.
+   依赖：`clang`、`pkg-config`、`shaderc`（`glslc`）、`libavcodec`、`libavutil`、`libva`、`libva-drm`、`libdrm`、`libpipewire-0.3`、`opus`、`openssl`。
+   在本机编译前遵循 `adaptive-rust-build` 技能选择 CPU 模式（有游戏/重负载时用 `ecore`，否则用 `all`）。
 
-## Key Invariants & Pitfalls
+## 关键约束与常见坑
 
-- **Arch `PKGBUILD` `!lto`**: `waydeck-aur/waydeck/PKGBUILD` must keep `options=('!lto')`. `makepkg` defaults to GCC `-flto=auto`, which breaks linking `libwaydeck_native_bridges.a` with Rust `ld.lld` (`undefined symbol: pl_avvk_*`).
-- **User state separation**: Never overwrite `~/.config/waydeck/` or `~/.local/state/waydeck/` during upgrades or packaging hooks. Use `systemctl --user try-restart waydeck.service` rather than killing active streaming sessions.
-- **Shader & C bridge edits**: Changes to `crates/waydeck-server/shaders/*.comp` or `csrc/*` are compiled by `crates/waydeck-server/build.rs`. Run `cargo test` / `cargo build` after editing them to verify `glslc` and `cc` succeed.
-- **Documentation**: Keep `README.md`, `README.zh.md`, `docs/FEATURES.md`, and `docs/FEATURES.zh.md` accurate to implemented features only.
+- **Arch `PKGBUILD` 必须 `!lto`**：`waydeck-aur/waydeck/PKGBUILD` 必须保留 `options=('!lto')`。`makepkg` 默认启用 GCC `-flto=auto`，会导致 `libwaydeck_native_bridges.a` 与 Rust `ld.lld` 链接失败（`undefined symbol: pl_avvk_*`）。
+- **程序与用户状态严格分离**：升级或打包钩子绝不能覆盖 `~/.config/waydeck/` 与 `~/.local/state/waydeck/`。重启服务优先用 `systemctl --user try-restart waydeck.service`，不要在 post-install 中强杀活跃串流会话。
+- **着色器与 C 桥接改动**：修改 `crates/waydeck-server/shaders/*.comp` 或 `csrc/*` 后必须重新执行 `cargo test` / `cargo build`，确认 `glslc` 与 `cc` 均能通过。
+- **文档语言统一用中文**：`AGENT.md`、`docs/`（含 `docs/bugs/`）下的文档一律使用简体中文撰写；代码标识符、协议字段、原始日志与命令可保留英文。每篇 Bug 记录需包含现象、复现方式（如有）、排查过程、根因、修复方案与验证结果，并在 `docs/bugs/README.md` 中登记。对外英文入口 `README.md` 与 `README.zh.md` 保持双语对应；`docs/FEATURES.md` 与 `docs/FEATURES.zh.md` 均为中文内容，需同步更新。
+- **文档与实现一致**：`README.md`、`README.zh.md`、`docs/FEATURES.md` 与 `docs/FEATURES.zh.md` 只写已经实现并验证过的功能。
 
-## Versioning & Release Workflow
+## 版本与发布流程
 
-1. Bump `[workspace.package].version` in `Cargo.toml` and `"version"` in `webui/package.json` (and refresh `Cargo.lock`).
-2. **Always write a dedicated changelog / release-notes document** under `.github/release-notes/v<ver>.md` (e.g. `.github/release-notes/v0.2.0.md`) for every `v0.x` (and future) release — `.github/workflows/release.yml` automatically uses `.github/release-notes/${TAG}.md` as the GitHub Release body. Follow the bilingual format (English first, then Chinese) used in `v0.1.0.md` and `v0.2.0.md`.
-3. Update `pkgver` in `waydeck-aur/waydeck/PKGBUILD`, regenerate `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`), commit and push `waydeck-aur`.
-4. Commit and push `waydeck` `main`, then create and push tag `v<ver>` to trigger `.github/workflows/release.yml` (`.tar.gz`, `.deb`, `.rpm`, `.pkg.tar.zst`).
+1. 更新 `Cargo.toml` 中的 `[workspace.package].version` 与 `webui/package.json` 的 `"version"`（并刷新 `Cargo.lock`）。
+2. **每个 `v<版本>` 发布都必须编写独立的发布说明文档**，放在 `.github/release-notes/v<版本>.md`（例如 `.github/release-notes/v0.2.0.md`）——`.github/workflows/release.yml` 会自动把该文件作为 GitHub Release 正文。沿用 `v0.1.0.md` 与 `v0.2.0.md` 的中英双语格式（英文在前，中文在后）。
+3. 更新 `waydeck-aur/waydeck/PKGBUILD` 中的 `pkgver`，重新生成 `.SRCINFO`（`makepkg --printsrcinfo > .SRCINFO`），提交并推送 `waydeck-aur`。
+4. 提交并推送 `waydeck` 的 `main` 分支，然后创建并推送 `v<版本>` 标签以触发 `.github/workflows/release.yml`（生成 `.tar.gz`、`.deb`、`.rpm`、`.pkg.tar.zst`）。

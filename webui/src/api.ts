@@ -152,6 +152,64 @@ export interface PairedClientInfo {
   fingerprint: string
 }
 
+export interface McpToolInfo {
+  name: string
+  category: 'stream' | 'apps' | 'plugins' | 'debug' | string
+  description: string
+}
+
+export interface McpDebugEngineConfig {
+  drm_device: string
+  vulkan_device_index: number | null
+  default_enable_xwayland: boolean
+}
+
+export interface McpDebugSessionInfo {
+  session_id: string
+  target_id: string
+  target_title: string
+  wayland_display: string
+  x11_display: string | null
+  process_alive: boolean
+  age_secs: number
+  ttl_secs: number
+}
+
+export interface McpStatusResponse {
+  ok: boolean
+  enabled: boolean
+  auth_enabled: boolean
+  auth_token: string | null
+  config_path: string
+  protocol_version: string
+  web_port: number
+  executable_path: string
+  active_mcp_sessions: number
+  tool_count: number
+  tools: McpToolInfo[]
+  debug_engine: McpDebugEngineConfig
+  debug_sessions: McpDebugSessionInfo[]
+  message?: string
+}
+
+export interface McpConfigPatch {
+  enabled?: boolean
+  auth_token?: string
+  clear_auth_token?: boolean
+  drm_device?: string
+  vulkan_device_index?: number | null
+  default_enable_xwayland?: boolean
+}
+
+export interface McpTestResponse {
+  ok: boolean
+  latency_ms: number
+  protocol_version: string
+  tool_count: number
+  server_info: { name?: string; version?: string }
+  message: string
+}
+
 export interface ServerStatusResponse {
   hostname: string
   mode: string
@@ -265,4 +323,25 @@ export const api = {
     requestJson<{ ok: boolean; message: string }>('/api/control/stop-session', {
       method: 'POST',
     }),
+  getMcp: () => requestJson<McpStatusResponse>('/api/mcp'),
+  updateMcpConfig: (patch: McpConfigPatch) =>
+    requestJson<McpStatusResponse>('/api/mcp/config', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  testMcp: () =>
+    requestJson<McpTestResponse>('/api/mcp/test', {
+      method: 'POST',
+      body: '{}',
+    }),
+  stopMcpDebugSession: (sessionId: string) =>
+    requestJson<{ ok: boolean; message: string }>(
+      `/api/mcp/debug-sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    ),
+  stopAllMcpDebugSessions: () =>
+    requestJson<{ ok: boolean; stopped: number; message: string }>(
+      '/api/mcp/debug-sessions/stop-all',
+      { method: 'POST' },
+    ),
 }

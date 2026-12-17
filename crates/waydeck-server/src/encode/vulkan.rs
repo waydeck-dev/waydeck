@@ -103,6 +103,21 @@ struct BgraToYuvPush {
     cursor_x: i32,
     cursor_y: i32,
     src_transfer: u32,
+    src_is_linear: u32,
+    src_format: u32,
+    src_stride: u32,
+    src_offset: u32,
+}
+
+fn linear_format_mode(fourcc: u32) -> u32 {
+    match fourcc {
+        DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888 => 0, // BGRA8 in memory
+        DRM_FORMAT_XBGR8888 | DRM_FORMAT_ABGR8888 => 1, // RGBA8 in memory
+        DRM_FORMAT_ABGR2101010 | DRM_FORMAT_XBGR2101010 => 2,
+        DRM_FORMAT_ARGB2101010 | DRM_FORMAT_XRGB2101010 => 3,
+        DRM_FORMAT_ABGR16161616F | DRM_FORMAT_XBGR16161616F => 4,
+        _ => 0,
+    }
 }
 
 fn select_src_transfer(dst_fmt: PixelFormat, src_cs: SurfaceColorSpace) -> u32 {
@@ -343,6 +358,11 @@ pub struct VulkanZeroCopyEncoder {
     conv_pipe_layout: vk::PipelineLayout,
     conv_pipe: vk::Pipeline,
 
+    linear_ds_layout: vk::DescriptorSetLayout,
+    linear_ds: vk::DescriptorSet,
+    linear_pipe_layout: vk::PipelineLayout,
+    linear_pipe: vk::Pipeline,
+
     view_cache: Vec<CachedFrameViews>,
     shm: Option<ShmStaging>,
 }
@@ -385,6 +405,7 @@ impl VulkanZeroCopyEncoder {
         cfg: EncoderConfig,
         test_pattern_spv: &[u8],
         bgra_to_yuv_spv: &[u8],
+        linear_to_yuv_spv: &[u8],
     ) -> Result<Self> {
         let chosen = select_best_device(cfg.vulkan_device_index)?;
         let is_p010 = cfg.pixel_format.is_10bit();
@@ -512,7 +533,7 @@ impl VulkanZeroCopyEncoder {
                     .descriptor_count(4),
             ];
             let dp_ci = vk::DescriptorPoolCreateInfo::default()
-                .max_sets(4)
+                .max_sets(6)
                 .pool_sizes(&pool_sizes);
             let desc_pool = unsafe { device.create_descriptor_pool(&dp_ci, None) }?;
 
@@ -601,6 +622,48 @@ impl VulkanZeroCopyEncoder {
             }?;
             let conv_pipe = create_pipeline(&device, bgra_to_yuv_spv, conv_pl)?;
 
+            // Pipeline 2b: linear DMA-BUF path reads raw bytes through a storage buffer
+            // with the real stride/offset instead of a Vulkan LINEAR image's forced pitch.
+            let linear_bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            ];
+            let linear_dsl = unsafe {
+                device.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&linear_bindings),
+                    None,
+                )
+            }?;
+            let linear_ds = unsafe {
+                device.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(desc_pool)
+                        .set_layouts(&[linear_dsl]),
+                )
+            }?[0];
+            let linear_pl = unsafe {
+                device.create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&[linear_dsl])
+                        .push_constant_ranges(&conv_pcr),
+                    None,
+                )
+            }?;
+            let linear_pipe = create_pipeline(&device, linear_to_yuv_spv, linear_pl)?;
+
             Ok((
                 cmd_pool,
                 cmd_buf,
@@ -616,6 +679,10 @@ impl VulkanZeroCopyEncoder {
                 conv_ds,
                 conv_pl,
                 conv_pipe,
+                linear_dsl,
+                linear_ds,
+                linear_pl,
+                linear_pipe,
             ))
         };
 
@@ -634,6 +701,10 @@ impl VulkanZeroCopyEncoder {
             conv_ds,
             conv_pipe_layout,
             conv_pipe,
+            linear_ds_layout,
+            linear_ds,
+            linear_pipe_layout,
+            linear_pipe,
         ) = match init_vk() {
             Ok(v) => v,
             Err(e) => {
@@ -677,6 +748,10 @@ impl VulkanZeroCopyEncoder {
             conv_ds,
             conv_pipe_layout,
             conv_pipe,
+            linear_ds_layout,
+            linear_ds,
+            linear_pipe_layout,
+            linear_pipe,
             view_cache: Vec::with_capacity(16),
             shm: None,
         })
@@ -1062,58 +1137,91 @@ impl VulkanZeroCopyEncoder {
         }
         let t0 = Instant::now();
         let (src_fmt, swizzle_mode) = map_drm_fourcc(dmabuf.drm_fourcc);
-        let use_mod = dmabuf.drm_modifier != DRM_FORMAT_MOD_INVALID;
-
-        let mut layouts = [vk::SubresourceLayout::default(); 4];
-        for i in 0..dmabuf.num_planes as usize {
-            layouts[i].offset = dmabuf.offsets[i] as u64;
-            layouts[i].row_pitch = dmabuf.strides[i] as u64;
+        // DRM_FORMAT_MOD_LINEAR == 0 and DRM_FORMAT_MOD_INVALID means "no explicit modifier".
+        // Linear buffers (often emitted by XWayland/Wine after an output resize) go through
+        // the storage-buffer shader path: their real row pitch / offset are passed explicitly,
+        // because a Vulkan LINEAR image's implementation pitch (RADV: 6400 for 1564px BGRA)
+        // does not match tightly packed client buffers (6256/6272) and corrupts the picture.
+        let is_linear = dmabuf.drm_modifier == 0 || dmabuf.drm_modifier == DRM_FORMAT_MOD_INVALID;
+        if is_linear && dmabuf.num_planes != 1 {
+            bail!(
+                "linear DMA-BUF with {} planes is not supported",
+                dmabuf.num_planes
+            );
         }
-        let active_layouts = &layouts[..dmabuf.num_planes as usize];
+        let linear_buf_size = dmabuf.offsets[0] as u64
+            + (dmabuf.strides[0] as u64).saturating_mul(dmabuf.height as u64);
 
-        let mut ext_img_ci = vk::ExternalMemoryImageCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let mut mod_ci = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-            .drm_format_modifier(dmabuf.drm_modifier)
-            .plane_layouts(active_layouts);
+        let mut src_img = vk::Image::null();
+        if !is_linear {
+            let mut layouts = [vk::SubresourceLayout::default(); 4];
+            for i in 0..dmabuf.num_planes as usize {
+                layouts[i].offset = dmabuf.offsets[i] as u64;
+                layouts[i].row_pitch = dmabuf.strides[i] as u64;
+            }
+            let active_layouts = &layouts[..dmabuf.num_planes as usize];
 
-        let mut img_ci = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(src_fmt)
-            .extent(vk::Extent3D {
-                width: dmabuf.width,
-                height: dmabuf.height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(if use_mod {
-                vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
-            } else {
-                vk::ImageTiling::LINEAR
-            })
-            .usage(vk::ImageUsageFlags::SAMPLED)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .push_next(&mut ext_img_ci);
-        if use_mod {
-            img_ci = img_ci.push_next(&mut mod_ci);
+            let mut ext_img_ci = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let mut mod_ci = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+                .drm_format_modifier(dmabuf.drm_modifier)
+                .plane_layouts(active_layouts);
+            let img_ci = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(src_fmt)
+                .extent(vk::Extent3D {
+                    width: dmabuf.width,
+                    height: dmabuf.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(vk::ImageUsageFlags::SAMPLED)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut ext_img_ci)
+                .push_next(&mut mod_ci);
+
+            src_img = unsafe { self.device.create_image(&img_ci, None) }.with_context(|| {
+                format!(
+                    "vkCreateImage(DMA-BUF {}x{} fourcc=0x{:x} mod=0x{:x}) failed",
+                    dmabuf.width, dmabuf.height, dmabuf.drm_fourcc, dmabuf.drm_modifier,
+                )
+            })?;
         }
-
-        let src_img = unsafe { self.device.create_image(&img_ci, None) }.with_context(|| {
-            format!(
-                "vkCreateImage(DMA-BUF mod=0x{:x}) failed",
-                dmabuf.drm_modifier
-            )
-        })?;
 
         let mut src_mem = vk::DeviceMemory::null();
         let mut src_view = vk::ImageView::null();
+        let mut src_buf = vk::Buffer::null();
         let mut av_frame: *mut c_void = std::ptr::null_mut();
 
         let run = (|| -> Result<Option<ffi::PlEncodedPacket>> {
-            let mem_req = unsafe { self.device.get_image_memory_requirements(src_img) };
+            let (mem_type_bits, alloc_size) = if is_linear {
+                let mut ext_buf_ci = vk::ExternalMemoryBufferCreateInfo::default()
+                    .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let buf_ci = vk::BufferCreateInfo::default()
+                    .size(linear_buf_size.max(64))
+                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .push_next(&mut ext_buf_ci);
+                src_buf = unsafe { self.device.create_buffer(&buf_ci, None) }.with_context(|| {
+                    format!(
+                        "vkCreateBuffer(DMA-BUF {}x{} stride={} offset={} size={}) failed",
+                        dmabuf.width,
+                        dmabuf.height,
+                        dmabuf.strides[0],
+                        dmabuf.offsets[0],
+                        linear_buf_size
+                    )
+                })?;
+                let req = unsafe { self.device.get_buffer_memory_requirements(src_buf) };
+                (req.memory_type_bits, req.size)
+            } else {
+                let req = unsafe { self.device.get_image_memory_requirements(src_img) };
+                (req.memory_type_bits, req.size)
+            };
             let mut fd_props = vk::MemoryFdPropertiesKHR::default();
             unsafe {
                 self.ext_mem_fd.get_memory_fd_properties(
@@ -1125,22 +1233,23 @@ impl VulkanZeroCopyEncoder {
             .context("vkGetMemoryFdPropertiesKHR failed")?;
 
             let mem_type = self
-                .find_memory_type(
-                    mem_req.memory_type_bits & fd_props.memory_type_bits,
-                    vk::MemoryPropertyFlags::empty(),
-                )
+                .find_memory_type(mem_type_bits & fd_props.memory_type_bits, vk::MemoryPropertyFlags::empty())
                 .ok_or_else(|| anyhow!("no compatible Vulkan memory type for DMA-BUF"))?;
 
             let dup_fd = unsafe { libc::dup(dmabuf.fds[0]) };
             if dup_fd < 0 {
                 bail!("dup(dmabuf fd) failed");
             }
-            let mut ded_ai = vk::MemoryDedicatedAllocateInfo::default().image(src_img);
+            let mut ded_ai = if is_linear {
+                vk::MemoryDedicatedAllocateInfo::default().buffer(src_buf)
+            } else {
+                vk::MemoryDedicatedAllocateInfo::default().image(src_img)
+            };
             let mut imp_ai = vk::ImportMemoryFdInfoKHR::default()
                 .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
                 .fd(dup_fd);
             let alloc_ai = vk::MemoryAllocateInfo::default()
-                .allocation_size(mem_req.size)
+                .allocation_size(alloc_size)
                 .memory_type_index(mem_type)
                 .push_next(&mut ded_ai)
                 .push_next(&mut imp_ai);
@@ -1152,20 +1261,23 @@ impl VulkanZeroCopyEncoder {
                     return Err(e).context("vkAllocateMemory(DMA-BUF) failed");
                 }
             };
-            unsafe { self.device.bind_image_memory(src_img, src_mem, 0) }?;
-
-            let view_ci = vk::ImageViewCreateInfo::default()
-                .image(src_img)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(src_fmt)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            src_view = unsafe { self.device.create_image_view(&view_ci, None) }?;
+            if is_linear {
+                unsafe { self.device.bind_buffer_memory(src_buf, src_mem, 0) }?;
+            } else {
+                unsafe { self.device.bind_image_memory(src_img, src_mem, 0) }?;
+                let view_ci = vk::ImageViewCreateInfo::default()
+                    .image(src_img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(src_fmt)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    });
+                src_view = unsafe { self.device.create_image_view(&view_ci, None) }?;
+            }
 
             let mut wait_sem = vk::Semaphore::null();
             if let Some(sfd) = dmabuf.sync_fd {
@@ -1205,34 +1317,59 @@ impl VulkanZeroCopyEncoder {
             let num_imgs = if vkf.img[1] != vk::Image::null() { 2 } else { 1 };
             let (y_view, uv_view) = self.get_or_create_views(vkf)?;
 
-            let src_info = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
-                .image_view(src_view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let y_info = [vk::DescriptorImageInfo::default()
                 .image_view(y_view)
                 .image_layout(vk::ImageLayout::GENERAL)];
             let uv_info = [vk::DescriptorImageInfo::default()
                 .image_view(uv_view)
                 .image_layout(vk::ImageLayout::GENERAL)];
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.conv_ds)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&src_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.conv_ds)
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&y_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.conv_ds)
-                    .dst_binding(2)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&uv_info),
-            ];
-            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+            if is_linear {
+                let buf_info = [vk::DescriptorBufferInfo::default()
+                    .buffer(src_buf)
+                    .offset(0)
+                    .range(vk::WHOLE_SIZE)];
+                let writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.linear_ds)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&buf_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.linear_ds)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&y_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.linear_ds)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&uv_info),
+                ];
+                unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+            } else {
+                let src_info = [vk::DescriptorImageInfo::default()
+                    .sampler(self.sampler)
+                    .image_view(src_view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.conv_ds)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&src_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.conv_ds)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&y_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.conv_ds)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&uv_info),
+                ];
+                unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+            }
 
             let vkfc = unsafe { &*self.vkfc_ptr };
             if let Some(lock) = vkfc.lock_frame {
@@ -1251,41 +1388,63 @@ impl VulkanZeroCopyEncoder {
                             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                     )?;
 
-                    let src_barrier = [vk::ImageMemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                        .src_access_mask(vk::AccessFlags2::empty())
-                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                        .old_layout(vk::ImageLayout::GENERAL)
-                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                        .dst_queue_family_index(self.compute_qf)
-                        .image(src_img)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        })];
-                    self.device.cmd_pipeline_barrier2(
-                        self.cmd_buf,
-                        &vk::DependencyInfo::default().image_memory_barriers(&src_barrier),
-                    );
+                    if is_linear {
+                        let buf_barrier = [vk::BufferMemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                            .src_access_mask(vk::AccessFlags2::empty())
+                            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                            .dst_queue_family_index(self.compute_qf)
+                            .buffer(src_buf)
+                            .offset(0)
+                            .size(vk::WHOLE_SIZE)];
+                        self.device.cmd_pipeline_barrier2(
+                            self.cmd_buf,
+                            &vk::DependencyInfo::default().buffer_memory_barriers(&buf_barrier),
+                        );
+                    } else {
+                        let src_barrier = [vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                            .src_access_mask(vk::AccessFlags2::empty())
+                            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                            .old_layout(vk::ImageLayout::GENERAL)
+                            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                            .dst_queue_family_index(self.compute_qf)
+                            .image(src_img)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })];
+                        self.device.cmd_pipeline_barrier2(
+                            self.cmd_buf,
+                            &vk::DependencyInfo::default().image_memory_barriers(&src_barrier),
+                        );
+                    }
 
                     self.record_dst_barriers(vkf, num_imgs);
 
+                    let (pipe, pipe_layout, desc_set) = if is_linear {
+                        (self.linear_pipe, self.linear_pipe_layout, self.linear_ds)
+                    } else {
+                        (self.conv_pipe, self.conv_pipe_layout, self.conv_ds)
+                    };
                     self.device.cmd_bind_pipeline(
                         self.cmd_buf,
                         vk::PipelineBindPoint::COMPUTE,
-                        self.conv_pipe,
+                        pipe,
                     );
                     self.device.cmd_bind_descriptor_sets(
                         self.cmd_buf,
                         vk::PipelineBindPoint::COMPUTE,
-                        self.conv_pipe_layout,
+                        pipe_layout,
                         0,
-                        &[self.conv_ds],
+                        &[desc_set],
                         &[],
                     );
                     let push = BgraToYuvPush {
@@ -1301,10 +1460,18 @@ impl VulkanZeroCopyEncoder {
                             self.cfg.pixel_format,
                             dmabuf.color_space,
                         ),
+                        src_is_linear: u32::from(is_linear),
+                        src_format: if is_linear {
+                            linear_format_mode(dmabuf.drm_fourcc)
+                        } else {
+                            0
+                        },
+                        src_stride: dmabuf.strides[0],
+                        src_offset: dmabuf.offsets[0],
                     };
                     self.device.cmd_push_constants(
                         self.cmd_buf,
-                        self.conv_pipe_layout,
+                        pipe_layout,
                         vk::ShaderStageFlags::COMPUTE,
                         0,
                         as_u8_slice(&push),
@@ -1362,7 +1529,12 @@ impl VulkanZeroCopyEncoder {
             if src_view != vk::ImageView::null() {
                 self.device.destroy_image_view(src_view, None);
             }
-            self.device.destroy_image(src_img, None);
+            if src_img != vk::Image::null() {
+                self.device.destroy_image(src_img, None);
+            }
+            if src_buf != vk::Buffer::null() {
+                self.device.destroy_buffer(src_buf, None);
+            }
             if src_mem != vk::DeviceMemory::null() {
                 self.device.free_memory(src_mem, None);
             }
@@ -1686,6 +1858,10 @@ impl VulkanZeroCopyEncoder {
                         self.cfg.pixel_format,
                         SurfaceColorSpace::Sdr,
                     ),
+                    src_is_linear: 0,
+                    src_format: 0,
+                    src_stride: 0,
+                    src_offset: 0,
                 };
                 self.device.cmd_push_constants(
                     self.cmd_buf,
@@ -1758,6 +1934,9 @@ impl Drop for VulkanZeroCopyEncoder {
                 self.device.destroy_image_view(v.y_view, None);
                 self.device.destroy_image_view(v.uv_view, None);
             }
+            self.device.destroy_pipeline(self.linear_pipe, None);
+            self.device.destroy_pipeline_layout(self.linear_pipe_layout, None);
+            self.device.destroy_descriptor_set_layout(self.linear_ds_layout, None);
             self.device.destroy_pipeline(self.conv_pipe, None);
             self.device.destroy_pipeline_layout(self.conv_pipe_layout, None);
             self.device.destroy_descriptor_set_layout(self.conv_ds_layout, None);

@@ -16,6 +16,8 @@ use waydeck_server::plugins::PluginCatalog;
 use waydeck_server::audio::AudioSourceMode;
 use waydeck_server::encode::{probe_vulkan_devices, EncoderBackend, EncoderConfig, VideoEncoder};
 use waydeck_server::input::InputManagerConfig;
+use waydeck_server::mcp::debug_session::DebugEngineConfig;
+use waydeck_server::mcp::{run_stdio_mcp, StdioMcpOptions};
 use waydeck_server::session::{
     run_server, ResolutionPreset, ServerMode, ServerRuntimeConfig, TransportKind,
 };
@@ -210,6 +212,31 @@ enum Commands {
         admin_port: u16,
     },
 
+    /// Run a Model Context Protocol (MCP) server over stdio (proxies to running `waydeck-server run` or falls back to local standalone mode).
+    Mcp {
+        /// Base URL of a running `waydeck-server` management HTTP server (defaults to $WAYDECK_SERVER_URL or http://127.0.0.1:47990).
+        #[arg(long)]
+        server_url: Option<String>,
+        /// Run purely locally without connecting to a running `waydeck-server` daemon.
+        #[arg(long)]
+        standalone: bool,
+        /// Optional Bearer token when connecting to an authenticated Waydeck MCP endpoint (defaults to $WAYDECK_MCP_TOKEN).
+        #[arg(long)]
+        mcp_token: Option<String>,
+        /// Optional TOML app catalog path when running in standalone mode.
+        #[arg(long)]
+        apps_config: Option<PathBuf>,
+        /// DRM render node for isolated Wayland debug sessions in standalone mode.
+        #[arg(long, default_value = "/dev/dri/renderD129")]
+        drm_device: String,
+        /// Optional Vulkan physical device index for isolated debug sessions.
+        #[arg(long)]
+        vulkan_device: Option<i32>,
+        /// Disable XWayland by default in standalone debug sessions.
+        #[arg(long)]
+        no_xwayland: bool,
+    },
+
     /// Start the Waydeck streaming server.
     Run {
         #[arg(long, value_enum, default_value_t = CliMode::TestPattern)]
@@ -235,12 +262,18 @@ enum Commands {
         /// Maximum per-frame packet pacing window in microseconds.
         #[arg(long, default_value_t = 2500)]
         moonlight_max_pacing_us: u64,
-        /// Bind address for the embedded Sunshine-style Vue Web UI (defaults to `0.0.0.0:<moonlight_port + 1>`).
+        /// Bind address for the embedded Sunshine-style Vue Web UI & MCP server (defaults to `0.0.0.0:<moonlight_port + 1>`).
         #[arg(long)]
         web_bind: Option<SocketAddr>,
-        /// Disable the embedded Vue Web UI server.
+        /// Disable the embedded Vue Web UI & HTTP management server.
         #[arg(long)]
         no_web_ui: bool,
+        /// Disable the embedded Streamable HTTP MCP endpoint (`/mcp`).
+        #[arg(long)]
+        no_mcp: bool,
+        /// Optional Bearer token required on `Authorization: Bearer <token>` for `/mcp` requests (defaults to $WAYDECK_MCP_TOKEN).
+        #[arg(long)]
+        mcp_token: Option<String>,
         #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_SERVER_PORT}").parse().unwrap())]
         bind: SocketAddr,
         #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_DISCOVERY_PORT}").parse().unwrap())]
@@ -486,15 +519,25 @@ fn cmd_benchmark(
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let cli = Cli::parse();
+    let is_stdio_mcp = matches!(cli.command, Commands::Mcp { .. });
+
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if is_stdio_mcp {
+        // Stdio MCP reserves stdout exclusively for JSON-RPC frames; route all logs to stderr.
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .init();
+    }
 
     install_signal_handlers();
-    let cli = Cli::parse();
 
     match cli.command {
         Commands::ProbeGpu => cmd_probe_gpu(),
@@ -581,6 +624,34 @@ fn main() -> Result<()> {
                 bail!("server rejected PIN:\n{resp}");
             }
         }
+        Commands::Mcp {
+            server_url,
+            standalone,
+            mcp_token,
+            apps_config,
+            drm_device,
+            vulkan_device,
+            no_xwayland,
+        } => {
+            let resolved_url = server_url
+                .or_else(|| std::env::var("WAYDECK_SERVER_URL").ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "http://127.0.0.1:47990".to_owned());
+            let resolved_token = mcp_token
+                .or_else(|| std::env::var("WAYDECK_MCP_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
+            run_stdio_mcp(StdioMcpOptions {
+                server_url: resolved_url,
+                standalone,
+                mcp_token: resolved_token,
+                apps_config,
+                debug_cfg: DebugEngineConfig {
+                    drm_device,
+                    vulkan_device_index: vulkan_device,
+                    default_enable_xwayland: !no_xwayland,
+                },
+            })
+        }
         Commands::Run {
             mode,
             transport,
@@ -592,6 +663,8 @@ fn main() -> Result<()> {
             moonlight_max_pacing_us,
             web_bind,
             no_web_ui,
+            no_mcp,
+            mcp_token,
             bind,
             discovery_bind,
             no_discovery,
@@ -655,6 +728,10 @@ fn main() -> Result<()> {
                         SocketAddr::new(bind.ip(), moonlight_port.saturating_add(1))
                     }))
                 },
+                mcp_enabled: !no_mcp,
+                mcp_token: mcp_token
+                    .or_else(|| std::env::var("WAYDECK_MCP_TOKEN").ok())
+                    .filter(|s| !s.trim().is_empty()),
                 encoder_backend: match encoder {
                     CliBackend::Vulkan => EncoderBackend::Vulkan,
                     CliBackend::Vaapi => EncoderBackend::Vaapi,

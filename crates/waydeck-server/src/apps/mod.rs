@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -329,7 +330,7 @@ fn find_system_app_icon(id: &str) -> Option<PathBuf> {
     None
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -631,6 +632,202 @@ struct RunningApp {
     id: String,
     is_plugin: bool,
     child: Child,
+    _audio_isolation: Option<GamepadAudioIsolationGuard>,
+}
+
+/// Saved PipeWire/PulseAudio card profile so we can restore host gamepad audio devices
+/// (e.g. DualSense 4ch USB audio haptics) when the isolated session stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAudioCardProfile {
+    pub card_name: String,
+    pub previous_profile: String,
+}
+
+/// RAII guard that restores host gamepad PipeWire/PulseAudio card profiles on drop.
+#[derive(Debug)]
+pub struct GamepadAudioIsolationGuard {
+    saved_cards: Vec<SavedAudioCardProfile>,
+}
+
+impl Drop for GamepadAudioIsolationGuard {
+    fn drop(&mut self) {
+        restore_gamepad_audio_cards(&self.saved_cards);
+        let _ = std::fs::remove_file(isolated_audio_cards_state_path());
+    }
+}
+
+fn isolated_audio_cards_state_path() -> PathBuf {
+    default_state_dir().join("isolated-audio-cards.json")
+}
+
+fn set_pactl_card_profile(card_name: &str, profile: &str) -> bool {
+    Command::new("pactl")
+        .args(["set-card-profile", card_name, profile])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn restore_gamepad_audio_cards(cards: &[SavedAudioCardProfile]) {
+    for card in cards {
+        if set_pactl_card_profile(&card.card_name, &card.previous_profile) {
+            info!(
+                card = %card.card_name,
+                profile = %card.previous_profile,
+                "restored host gamepad PipeWire/PulseAudio card profile"
+            );
+        } else {
+            warn!(
+                card = %card.card_name,
+                profile = %card.previous_profile,
+                "failed restoring host gamepad PipeWire/PulseAudio card profile"
+            );
+        }
+    }
+}
+
+/// Restore any host gamepad PipeWire/PulseAudio card profiles left disabled by a prior crash.
+pub fn restore_leftover_gamepad_audio_cards() {
+    let path = isolated_audio_cards_state_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    if let Ok(cards) = serde_json::from_str::<Vec<SavedAudioCardProfile>>(&raw)
+        && !cards.is_empty()
+        && is_executable_available("pactl")
+    {
+        restore_gamepad_audio_cards(&cards);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+fn parse_hex_u16(s: &str) -> Option<u16> {
+    let trimmed = s.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u16::from_str_radix(hex, 16).ok()
+}
+
+fn parse_gamepad_audio_cards_from_pactl_json(
+    json_text: &str,
+    vid_pids: &[(u16, u16)],
+) -> Vec<SavedAudioCardProfile> {
+    let Ok(serde_json::Value::Array(cards)) = serde_json::from_str(json_text) else {
+        return Vec::new();
+    };
+    let mut matched = Vec::new();
+    for card in cards {
+        let Some(card_name) = card.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(active_profile) = card.get("active_profile").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if active_profile.is_empty() || active_profile == "off" {
+            continue;
+        }
+        let has_off_profile = card
+            .get("profiles")
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| m.contains_key("off"));
+        if !has_off_profile {
+            continue;
+        }
+
+        let props = card.get("properties");
+        let form_factor = props
+            .and_then(|p| p.get("device.form_factor"))
+            .and_then(|v| v.as_str());
+        let desc = props
+            .and_then(|p| p.get("device.description"))
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                props
+                    .and_then(|p| p.get("alsa.card_name"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("");
+        let vid = props
+            .and_then(|p| p.get("device.vendor.id"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_hex_u16);
+        let pid = props
+            .and_then(|p| p.get("device.product.id"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_hex_u16);
+
+        let matches_vid_pid = matches!((vid, pid), (Some(v), Some(p)) if vid_pids.contains(&(v, p)));
+        let is_gamepad_card = form_factor == Some("controller")
+            || matches_vid_pid
+            || looks_like_gamepad_name(desc)
+            || looks_like_gamepad_name(card_name);
+
+        if is_gamepad_card {
+            matched.push(SavedAudioCardProfile {
+                card_name: card_name.to_owned(),
+                previous_profile: active_profile.to_owned(),
+            });
+        }
+    }
+    matched
+}
+
+/// Temporarily set physical host gamepad PipeWire/PulseAudio cards (e.g. DualSense 4ch audio haptics)
+/// to `off` for the lifetime of the returned guard, so Proton (`winepulse.drv`) and PipeWire/PulseAudio
+/// apps inside `bwrap` cannot enumerate or send haptic audio to host controllers.
+pub fn isolate_host_gamepad_audio_cards(
+    vid_pids: &[(u16, u16)],
+) -> Option<GamepadAudioIsolationGuard> {
+    if !is_executable_available("pactl") {
+        return None;
+    }
+    let out = Command::new("pactl")
+        .args(["-f", "json", "list", "cards"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let json_text = String::from_utf8_lossy(&out.stdout);
+    let candidates = parse_gamepad_audio_cards_from_pactl_json(&json_text, vid_pids);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let state_dir = default_state_dir();
+    let _ = std::fs::create_dir_all(&state_dir);
+    let mut disabled = Vec::new();
+    for card in candidates {
+        if set_pactl_card_profile(&card.card_name, "off") {
+            info!(
+                card = %card.card_name,
+                previous_profile = %card.previous_profile,
+                "disabled host gamepad PipeWire/PulseAudio card during isolated session"
+            );
+            disabled.push(card);
+        } else {
+            warn!(
+                card = %card.card_name,
+                "failed disabling host gamepad PipeWire/PulseAudio card"
+            );
+        }
+    }
+    if disabled.is_empty() {
+        return None;
+    }
+    if let Ok(serialized) = serde_json::to_string(&disabled) {
+        let _ = std::fs::write(isolated_audio_cards_state_path(), serialized);
+    }
+    Some(GamepadAudioIsolationGuard {
+        saved_cards: disabled,
+    })
 }
 
 /// Host physical gamepads discovered from `/proc/bus/input/devices`, `/sys/class/hidraw`,
@@ -640,6 +837,8 @@ pub struct HostGamepadIsolation {
     /// Device nodes to mask via `bwrap --ro-bind /dev/null <node>`
     /// (e.g. `/dev/input/event13`, `/dev/input/js0`, `/dev/hidraw9`, `/dev/bus/usb/003/018`, `/dev/snd/pcmC3D0p`).
     pub masked_nodes: Vec<String>,
+    /// `(vendor_id, product_id)` pairs of discovered physical host gamepads.
+    pub vid_pids: Vec<(u16, u16)>,
     /// `0xVVVV/0xPPPP` pairs for `SDL_GAMECONTROLLER_IGNORE_DEVICES` / `SDL_JOYSTICK_IGNORE_DEVICES`.
     pub ignore_vid_pids: Vec<String>,
     /// True if a physical Sony DualSense/DualShock (`0x054c`) was detected on the host.
@@ -845,14 +1044,314 @@ pub fn discover_host_gamepad_isolation() -> HostGamepadIsolation {
     masked_nodes.retain(|p| Path::new(p).exists());
     masked_nodes.sort();
     let ignore_vid_pids = vid_pids
-        .into_iter()
+        .iter()
         .map(|(v, p)| format!("0x{v:04x}/0x{p:04x}"))
         .collect();
 
     HostGamepadIsolation {
         masked_nodes,
+        vid_pids,
         ignore_vid_pids,
         has_sony_gamepad,
+    }
+}
+
+pub fn validate_app_id(id: &str) -> Result<()> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("invalid app id `{id}` (allowed: ASCII alphanumeric, `-`, `_`, non-empty)");
+    }
+    Ok(())
+}
+
+pub fn app_log_path(app_id: &str) -> PathBuf {
+    default_state_dir().join("logs").join(format!("app-{app_id}.log"))
+}
+
+pub fn read_log_tail(path: &Path, max_lines: usize, max_bytes: usize) -> Result<String> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed reading log file {}", path.display()))?;
+    let slice = if bytes.len() > max_bytes {
+        &bytes[bytes.len() - max_bytes..]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    Ok(lines[start..].join("\n"))
+}
+
+pub struct AppSpawnSpec<'a> {
+    pub entry: &'a AppEntry,
+    pub wayland_display: &'a str,
+    pub x11_display: Option<&'a str>,
+    pub pipewire_sink: Option<&'a str>,
+    pub session_ctx: &'a SessionLaunchContext,
+    pub xdg_runtime_dir: Option<&'a Path>,
+    pub log_path: PathBuf,
+    pub extra_env: &'a BTreeMap<String, String>,
+    pub isolate_host_gamepads: bool,
+}
+
+pub struct SpawnedApp {
+    pub child: Child,
+    pub log_path: PathBuf,
+    pub used_bwrap: bool,
+    pub used_dbus_session: bool,
+    pub masked_gamepad_nodes: Vec<String>,
+    pub audio_isolation_guard: Option<GamepadAudioIsolationGuard>,
+}
+
+fn is_bwrap_usable() -> bool {
+    static BWRAP_USABLE: OnceLock<bool> = OnceLock::new();
+    *BWRAP_USABLE.get_or_init(|| {
+        if !is_executable_available("bwrap") {
+            return false;
+        }
+        let ok = Command::new("bwrap")
+            .args(["--dev-bind", "/", "/", "--", "/bin/true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            warn!("`bwrap` is installed but user namespaces are unavailable in this environment; continuing without bwrap mount isolation");
+        }
+        ok
+    })
+}
+
+/// Spawn an app/plugin inside an isolated Wayland (+ optional XWayland + PipeWire + D-Bus + bwrap)
+/// session with its own process group. Shared between production `AppManager::launch` and
+/// MCP isolated Wayland debug sessions so debug behavior matches live streaming 1:1.
+pub fn spawn_isolated_app(spec: &AppSpawnSpec<'_>) -> Result<SpawnedApp> {
+    let entry = spec.entry;
+    if !is_executable_available(&entry.command) {
+        bail!("executable `{}` is not installed or not executable on this host", entry.command);
+    }
+
+    let gp_iso = if spec.isolate_host_gamepads {
+        discover_host_gamepad_isolation()
+    } else {
+        HostGamepadIsolation::default()
+    };
+    let audio_isolation_guard = if spec.isolate_host_gamepads {
+        isolate_host_gamepad_audio_cards(&gp_iso.vid_pids)
+    } else {
+        None
+    };
+    let use_dbus_wrap = entry.isolated_dbus && is_executable_available("dbus-run-session");
+
+    // Break the 120s `plasma_waitforname` D-Bus hang and silence noisy/broken headless
+    // D-Bus services (FUSE Documents portal, KDE Connect, KSplash) inside `dbus-run-session`.
+    let mut dbus_service_overrides: Vec<(PathBuf, &'static str)> = Vec::new();
+    if use_dbus_wrap {
+        let state_dir = default_state_dir();
+        let _ = std::fs::create_dir_all(&state_dir);
+        for (svc_name, host_path) in [
+            (
+                "org.freedesktop.Notifications",
+                "/usr/share/dbus-1/services/org.kde.plasma.Notifications.service",
+            ),
+            (
+                "org.freedesktop.portal.Documents",
+                "/usr/share/dbus-1/services/org.freedesktop.portal.Documents.service",
+            ),
+            (
+                "org.kde.kdeconnect",
+                "/usr/share/dbus-1/services/org.kde.kdeconnect.service",
+            ),
+            (
+                "org.kde.KSplash",
+                "/usr/share/dbus-1/services/org.kde.KSplash.service",
+            ),
+        ] {
+            if Path::new(host_path).exists()
+                && !dbus_service_overrides.iter().any(|(_, hp)| *hp == host_path)
+            {
+                let stub_path = state_dir.join(format!("{svc_name}.stub.service"));
+                let _ = std::fs::write(
+                    &stub_path,
+                    format!("[D-BUS Service]\nName={svc_name}\nExec=/bin/false\n"),
+                );
+                dbus_service_overrides.push((stub_path, host_path));
+            }
+        }
+    }
+
+    let use_bwrap = (!gp_iso.masked_nodes.is_empty() || !dbus_service_overrides.is_empty())
+        && is_bwrap_usable();
+
+    let mut cmd = if use_bwrap {
+        let mut c = Command::new("bwrap");
+        c.args(["--die-with-parent", "--dev-bind", "/", "/"]);
+        for node in &gp_iso.masked_nodes {
+            c.args(["--ro-bind", "/dev/null", node]);
+        }
+        for (stub_path, host_path) in &dbus_service_overrides {
+            c.arg("--ro-bind").arg(stub_path).arg(host_path);
+        }
+        c.arg("--");
+        if use_dbus_wrap {
+            c.arg("dbus-run-session").arg("--");
+        }
+        c.arg(&entry.command).args(&entry.args);
+        c
+    } else if use_dbus_wrap {
+        let mut c = Command::new("dbus-run-session");
+        c.arg("--").arg(&entry.command).args(&entry.args);
+        c
+    } else {
+        let mut c = Command::new(&entry.command);
+        c.args(&entry.args);
+        c
+    };
+
+    if !gp_iso.ignore_vid_pids.is_empty() {
+        let ignore_list = gp_iso.ignore_vid_pids.join(",");
+        cmd.env("SDL_GAMECONTROLLER_IGNORE_DEVICES", &ignore_list);
+        cmd.env("SDL_JOYSTICK_IGNORE_DEVICES", &ignore_list);
+        cmd.env("PROTON_ENABLE_HIDRAW", "0");
+        cmd.env("PROTON_DISABLE_HIDRAW", "1");
+        if gp_iso.has_sony_gamepad {
+            cmd.env("SDL_JOYSTICK_HIDAPI_PS5", "0");
+            cmd.env("SDL_JOYSTICK_HIDAPI_PS4", "0");
+        }
+    }
+    if !gp_iso.masked_nodes.is_empty() {
+        info!(
+            app_id = %entry.id,
+            use_bwrap,
+            masked = ?gp_iso.masked_nodes,
+            ignore_vid_pids = ?gp_iso.ignore_vid_pids,
+            "isolated physical host gamepads from session app (only Waydeck Xbox 360 visible)"
+        );
+    }
+
+    if let Some(parent) = spec.log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let (stdout_cfg, stderr_cfg) = match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&spec.log_path)
+    {
+        Ok(f) => match f.try_clone() {
+            Ok(f2) => (Stdio::from(f), Stdio::from(f2)),
+            Err(_) => (Stdio::from(f), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
+
+    if let Some(ref wd) = entry.working_dir
+        && !wd.trim().is_empty()
+    {
+        cmd.current_dir(wd);
+    }
+
+    for var in [
+        "QML_IMPORT_PATH",
+        "QML2_IMPORT_PATH",
+        "DMS_SHELL_DIR",
+        "NIRI_SOCKET",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "SWAYSOCK",
+        "I3SOCK",
+    ] {
+        cmd.env_remove(var);
+    }
+
+    if let Some(rt_dir) = spec.xdg_runtime_dir {
+        cmd.env("XDG_RUNTIME_DIR", rt_dir);
+    }
+    cmd.env("WAYLAND_DISPLAY", spec.wayland_display);
+    if let Some(xd) = spec.x11_display {
+        cmd.env("DISPLAY", xd);
+    } else {
+        cmd.env_remove("DISPLAY");
+    }
+    if let Some(sink) = spec.pipewire_sink {
+        cmd.env("PULSE_SINK", sink);
+        cmd.env("PIPEWIRE_NODE", sink);
+        cmd.env("SDL_AUDIODRIVER", "pulseaudio");
+        cmd.env("PULSE_PROP_node.dont_reconnect", "true");
+    }
+    cmd.env("XDG_SESSION_TYPE", "wayland");
+    cmd.env("XDG_CURRENT_DESKTOP", "Waydeck");
+    cmd.env("GDK_BACKEND", "wayland,x11");
+    cmd.env("QT_QPA_PLATFORM", "wayland;xcb");
+    cmd.env("SDL_VIDEODRIVER", "wayland,x11");
+    cmd.env("GTK_USE_PORTAL", "0");
+
+    if let Some(w) = spec.session_ctx.width {
+        cmd.env("WAYDECK_SESSION_WIDTH", w.to_string());
+    }
+    if let Some(h) = spec.session_ctx.height {
+        cmd.env("WAYDECK_SESSION_HEIGHT", h.to_string());
+    }
+    if let Some(fps) = spec.session_ctx.fps {
+        cmd.env("WAYDECK_SESSION_FPS", fps.to_string());
+    }
+    if let Some(port) = spec.session_ctx.web_port {
+        cmd.env("WAYDECK_WEB_PORT", port.to_string());
+    }
+
+    for (k, v) in &entry.env {
+        cmd.env(k, v);
+    }
+    for (k, v) in spec.extra_env {
+        cmd.env(k, v);
+    }
+
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("failed spawning `{}` ({})", entry.title, entry.command))?;
+
+    Ok(SpawnedApp {
+        child,
+        log_path: spec.log_path.clone(),
+        used_bwrap: use_bwrap,
+        used_dbus_session: use_dbus_wrap,
+        masked_gamepad_nodes: gp_iso.masked_nodes,
+        audio_isolation_guard,
+    })
+}
+
+/// Terminate a child process and its entire process group cleanly (`SIGTERM` -> poll -> `SIGKILL`).
+pub fn terminate_process_group(child: &mut Child) {
+    let pgid = -(child.id() as libc::pid_t);
+    unsafe {
+        libc::kill(pgid, libc::SIGTERM);
+    }
+    for _ in 0..10 {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if let Ok(None) = child.try_wait() {
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
+        }
+        let _ = child.wait();
     }
 }
 
@@ -866,6 +1365,7 @@ pub struct AppManager {
 
 impl AppManager {
     pub fn new(catalog: AppCatalog, plugins: PluginCatalog) -> Self {
+        restore_leftover_gamepad_audio_cards();
         Self {
             catalog,
             plugins,
@@ -957,181 +1457,19 @@ impl AppManager {
         // Stop any previously running launcher/game cleanly first.
         let _ = self.stop();
 
-        // Isolate physical host gamepads (e.g. DualSense plugged into host PC) from this session
-        // via an unprivileged `bwrap` mount namespace + `SDL_GAMECONTROLLER_IGNORE_DEVICES` so games
-        // ONLY see Waydeck's virtual Xbox 360 controller and send FF_RUMBLE back to Moonlight!
-        let gp_iso = discover_host_gamepad_isolation();
-        let use_dbus_wrap = entry.isolated_dbus && is_executable_available("dbus-run-session");
-
-        // Break the 120s `plasma_waitforname` D-Bus hang and silence noisy/broken headless
-        // D-Bus services (FUSE Documents portal, KDE Connect, KSplash) inside `dbus-run-session`.
-        let mut dbus_service_overrides: Vec<(PathBuf, &'static str)> = Vec::new();
-        if use_dbus_wrap {
-            let state_dir = default_state_dir();
-            let _ = std::fs::create_dir_all(&state_dir);
-            for (svc_name, host_path) in [
-                (
-                    "org.freedesktop.Notifications",
-                    "/usr/share/dbus-1/services/org.kde.plasma.Notifications.service",
-                ),
-                (
-                    "org.freedesktop.portal.Documents",
-                    "/usr/share/dbus-1/services/org.freedesktop.portal.Documents.service",
-                ),
-                (
-                    "org.kde.kdeconnect",
-                    "/usr/share/dbus-1/services/org.kde.kdeconnect.service",
-                ),
-                (
-                    "org.kde.KSplash",
-                    "/usr/share/dbus-1/services/org.kde.KSplash.service",
-                ),
-            ] {
-                if Path::new(host_path).exists() {
-                    let stub_path = state_dir.join(format!("{svc_name}.stub.service"));
-                    let _ = std::fs::write(
-                        &stub_path,
-                        format!("[D-BUS Service]\nName={svc_name}\nExec=/bin/false\n"),
-                    );
-                    dbus_service_overrides.push((stub_path, host_path));
-                }
-            }
-        }
-
-        let use_bwrap = (!gp_iso.masked_nodes.is_empty() || !dbus_service_overrides.is_empty())
-            && is_executable_available("bwrap");
-
-        let mut cmd = if use_bwrap {
-            let mut c = Command::new("bwrap");
-            c.args(["--die-with-parent", "--dev-bind", "/", "/"]);
-            for node in &gp_iso.masked_nodes {
-                c.args(["--ro-bind", "/dev/null", node]);
-            }
-            for (stub_path, host_path) in &dbus_service_overrides {
-                c.arg("--ro-bind").arg(stub_path).arg(host_path);
-            }
-            c.arg("--");
-            if use_dbus_wrap {
-                c.arg("dbus-run-session").arg("--");
-            }
-            c.arg(&entry.command).args(&entry.args);
-            c
-        } else if use_dbus_wrap {
-            let mut c = Command::new("dbus-run-session");
-            c.arg("--").arg(&entry.command).args(&entry.args);
-            c
-        } else {
-            let mut c = Command::new(&entry.command);
-            c.args(&entry.args);
-            c
-        };
-        if !gp_iso.ignore_vid_pids.is_empty() {
-            let ignore_list = gp_iso.ignore_vid_pids.join(",");
-            cmd.env("SDL_GAMECONTROLLER_IGNORE_DEVICES", &ignore_list);
-            cmd.env("SDL_JOYSTICK_IGNORE_DEVICES", &ignore_list);
-            // Prevent Proton / dwproton-ds from bypassing evdev/SDL to open host hidraw controllers directly.
-            cmd.env("PROTON_ENABLE_HIDRAW", "0");
-            if gp_iso.has_sony_gamepad {
-                cmd.env("SDL_JOYSTICK_HIDAPI_PS5", "0");
-                cmd.env("SDL_JOYSTICK_HIDAPI_PS4", "0");
-            }
-        }
-        if !gp_iso.masked_nodes.is_empty() {
-            info!(
-                app_id = %entry.id,
-                use_bwrap,
-                masked = ?gp_iso.masked_nodes,
-                ignore_vid_pids = ?gp_iso.ignore_vid_pids,
-                "isolated physical host gamepads from session app (only Waydeck Xbox 360 visible)"
-            );
-        }
-        let app_log_dir = default_state_dir().join("logs");
-        let _ = std::fs::create_dir_all(&app_log_dir);
-        let app_log_path = app_log_dir.join(format!("app-{}.log", entry.id));
-        let (stdout_cfg, stderr_cfg) = match std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&app_log_path)
-        {
-            Ok(f) => match f.try_clone() {
-                Ok(f2) => (Stdio::from(f), Stdio::from(f2)),
-                Err(_) => (Stdio::from(f), Stdio::null()),
-            },
-            Err(_) => (Stdio::null(), Stdio::null()),
-        };
-        cmd.stdin(Stdio::null())
-            .stdout(stdout_cfg)
-            .stderr(stderr_cfg);
-
-        if let Some(ref wd) = entry.working_dir {
-            cmd.current_dir(wd);
-        }
-
-        // Strip host desktop shell / compositor environment overrides (e.g. Niri + dms-plasma-shell)
-        // so headless apps and nested KDE Plasma never load host QML shims or talk to host compositors.
-        for var in [
-            "QML_IMPORT_PATH",
-            "QML2_IMPORT_PATH",
-            "DMS_SHELL_DIR",
-            "NIRI_SOCKET",
-            "HYPRLAND_INSTANCE_SIGNATURE",
-            "SWAYSOCK",
-            "I3SOCK",
-        ] {
-            cmd.env_remove(var);
-        }
-
-        // Headless Wayland + XWayland + PipeWire isolation (works with zero host desktop!).
-        cmd.env("WAYLAND_DISPLAY", wayland_display);
-        if let Some(xd) = x11_display {
-            cmd.env("DISPLAY", xd);
-        } else {
-            cmd.env_remove("DISPLAY");
-        }
-        if let Some(sink) = pipewire_sink {
-            cmd.env("PULSE_SINK", sink);
-            cmd.env("PIPEWIRE_NODE", sink);
-            cmd.env("SDL_AUDIODRIVER", "pulseaudio");
-            cmd.env("PULSE_PROP_node.dont_reconnect", "true");
-        }
-        cmd.env("XDG_SESSION_TYPE", "wayland");
-        cmd.env("XDG_CURRENT_DESKTOP", "Waydeck");
-        cmd.env("GDK_BACKEND", "wayland,x11");
-        cmd.env("QT_QPA_PLATFORM", "wayland;xcb");
-        cmd.env("SDL_VIDEODRIVER", "wayland,x11");
-        // Avoid desktop-specific portal hangs when running completely headless without a desktop shell.
-        cmd.env("GTK_USE_PORTAL", "0");
-
-        if let Some(w) = session_ctx.width {
-            cmd.env("WAYDECK_SESSION_WIDTH", w.to_string());
-        }
-        if let Some(h) = session_ctx.height {
-            cmd.env("WAYDECK_SESSION_HEIGHT", h.to_string());
-        }
-        if let Some(fps) = session_ctx.fps {
-            cmd.env("WAYDECK_SESSION_FPS", fps.to_string());
-        }
-        if let Some(port) = session_ctx.web_port {
-            cmd.env("WAYDECK_WEB_PORT", port.to_string());
-        }
-
-        for (k, v) in &entry.env {
-            cmd.env(k, v);
-        }
-
-        // Own process group so stopping the launcher also cleanly tears down any child game processes.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("failed spawning `{}` ({})", entry.title, entry.command))?;
-        let pid = child.id();
+        let empty_extra = BTreeMap::new();
+        let spawned = spawn_isolated_app(&AppSpawnSpec {
+            entry: &entry,
+            wayland_display,
+            x11_display,
+            pipewire_sink,
+            session_ctx,
+            xdg_runtime_dir: None,
+            log_path: app_log_path(&entry.id),
+            extra_env: &empty_extra,
+            isolate_host_gamepads: true,
+        })?;
+        let pid = spawned.child.id();
 
         info!(
             app_id = %entry.id,
@@ -1147,7 +1485,8 @@ impl AppManager {
         self.running = Some(RunningApp {
             id: entry.id.clone(),
             is_plugin,
-            child,
+            child: spawned.child,
+            _audio_isolation: spawned.audio_isolation_guard,
         });
 
         Ok(AppStatus {
@@ -1185,23 +1524,8 @@ impl AppManager {
     /// Terminate the currently running app and its entire process group cleanly.
     pub fn stop(&mut self) -> Option<AppStatus> {
         let mut running = self.running.take()?;
-        let pgid = -(running.child.id() as libc::pid_t);
         info!(app_id = %running.id, pid = running.child.id(), "stopping headless app process group");
-        unsafe {
-            libc::kill(pgid, libc::SIGTERM);
-        }
-        for _ in 0..10 {
-            if let Ok(Some(_)) = running.child.try_wait() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        if let Ok(None) = running.child.try_wait() {
-            unsafe {
-                libc::kill(pgid, libc::SIGKILL);
-            }
-            let _ = running.child.wait();
-        }
+        terminate_process_group(&mut running.child);
         Some(AppStatus {
             app_id: running.id,
             state: AppLifecycleState::Exited,
@@ -1270,5 +1594,56 @@ H: Handlers=event30 js2
         assert!(!nodes.contains(&"/dev/input/event30".to_owned()));
         assert!(!nodes.contains(&"/dev/input/js2".to_owned()));
         assert_eq!(vid_pids, vec![(0x054c, 0x0ce6)]);
+    }
+
+    #[test]
+    fn pactl_json_parser_matches_dualsense_and_skips_dac() {
+        let sample = r#"[
+          {
+            "name": "alsa_card.usb-Sony_Interactive_Entertainment_DualSense_Wireless_Controller-00",
+            "active_profile": "Direct",
+            "profiles": {
+              "off": {},
+              "Direct": {}
+            },
+            "properties": {
+              "device.form_factor": "controller",
+              "device.vendor.id": "0x054c",
+              "device.product.id": "0x0ce6",
+              "device.description": "DualSense wireless controller (PS5)"
+            }
+          },
+          {
+            "name": "alsa_card.usb-TTGK_Technology_NICEHCK_NK1_Ultra-00",
+            "active_profile": "output:analog-stereo",
+            "profiles": {
+              "off": {},
+              "output:analog-stereo": {}
+            },
+            "properties": {
+              "device.vendor.id": "0x3302",
+              "device.product.id": "0x332d",
+              "device.description": "NICEHCK NK1 Ultra"
+            }
+          },
+          {
+            "name": "alsa_card.pci-0000_04_00.1",
+            "active_profile": "off",
+            "profiles": {
+              "off": {}
+            },
+            "properties": {
+              "device.form_factor": "controller"
+            }
+          }
+        ]"#;
+        let matched = parse_gamepad_audio_cards_from_pactl_json(sample, &[(0x054c, 0x0ce6)]);
+        assert_eq!(
+            matched,
+            vec![SavedAudioCardProfile {
+                card_name: "alsa_card.usb-Sony_Interactive_Entertainment_DualSense_Wireless_Controller-00".into(),
+                previous_profile: "Direct".into(),
+            }]
+        );
     }
 }
