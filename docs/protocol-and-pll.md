@@ -49,9 +49,11 @@
 - `RTT = (t4 - t1) - (t3 - t2)`
 - `offset = ((t2 - t1) + (t3 - t4)) / 2`（取 RTT 最小滑动窗口中的低抖动样本平滑滤波，过滤 Wi-Fi 突发队列尖峰）
 
-### 2. 客户端 `CAMetalDisplayLink` 相位上报
+### 2. 客户端上屏相位上报（仅支持该能力的原生协议客户端）
 
-在 macOS 客户端，每次 `gpui` 触发渲染周期（由 `CAMetalDisplayLink` 唤醒）并提交 `CVPixelBuffer` 上屏时，客户端采集：
+> 当前第一优先级客户端为原版 Moonlight，其协议不包含上屏相位反馈；在 Moonlight 下服务端停用积分项，退化为按目标刷新率平稳释放的固定节拍。以下机制仅在启用 `VSYNC_PHASE_FEEDBACK` 能力的原生协议通道（实验性 `NativeUdpTransport`）下生效。
+
+支持该能力的客户端在每次渲染周期提交上屏帧时，采集：
 - `target_vsync_ts`：本次或下一次目标上屏时间（转换至服务端时钟域）
 - `frame_ready_ts`：本帧完成网络组帧与 `VideoToolbox` 硬解的时间戳
 - `margin_us = target_vsync_ts - frame_ready_ts`（本帧距离错过显示器 VSync 还剩多少安全余量）
@@ -76,25 +78,25 @@ $$e = \text{margin}_{\text{target}} - m$$
 
 1. **禁止周期性大 IDR 关键帧**：传统 1~2 秒一个的 IDR 帧体积可达 P 帧的 5~10 倍，在 5GHz Wi-Fi 或 Tailscale 链路上极易瞬间塞满发送队列造成几帧连卡。Waydeck 仅在连接建立或收到明确重置请求时发 IDR，正常流中通过分片级 FEC + **`Intra-Refresh`**（渐进宏块/CTU 刷新）平滑码率曲线。
 2. **Slice / FEC 自适应**：局域网 5GHz/有线直连（RTT < 3ms，丢包 ≈ 0%）下默认仅开极低开销（如每帧 1~2 个 XOR 恢复包），仅在检测到真实丢包上升时动态提高 FEC 比率与触发 `NACK`/参考帧刷新。
-3. **客户端迟到帧策略**：一旦某帧完整到达并硬解完成，若未落后最新帧，**哪怕略微错过了原本预定的 VSync 槽位，也在下一轮 `CAMetalDisplayLink` 立即展示**，并同时把正相位误差送回服务端 PLL 纠偏，绝不人为堆积 2~3 帧旧缓冲。
+3. **客户端迟到帧策略**：一旦某帧完整到达并硬解完成，若未落后最新帧，**哪怕略微错过了原本预定的 VSync 槽位，也在下一次显示周期立即展示**，并同时把正相位误差送回服务端 PLL 纠偏，绝不人为堆积 2~3 帧旧缓冲（Moonlight 客户端自身即遵循该低延迟呈现策略）。
 
 ---
 
-## 五、`SessionTransport` 抽象与第三方客户端兼容回退（Moonlight）
+## 五、`SessionTransport` 抽象与客户端能力协商（第一优先级：Moonlight）
 
-为了保证**自有客户端优先打磨**的同时不失去多端回退能力，服务端核心（合成、编码、音频、输入）只面向统一的 `SessionTransport` 接口交互，并通过能力位（`TransportCapabilities`）动态决定是否启用高级特性。
+**原版 Moonlight 是 Waydeck 的第一优先级客户端**：服务端核心（合成、编码、音频、输入）只面向统一的 `SessionTransport` 接口交互，由 `waydeck-compat-moonlight` 官方前端接入 Moonlight / GameStream 协议，并通过能力位（`TransportCapabilities`）动态决定是否启用高级特性。原生 UDP 传输仅作为协议预研/实验性通道保留。
 
 ### 1. 能力分级与优雅降级矩阵
 
-| 能力维度 | 主路线：Waydeck 原生协议 + GPUI 客户端 | 回退路线：Moonlight / GameStream 兼容前端 |
+| 能力维度 | 第一优先级：Moonlight / GameStream 前端 | 实验性：Waydeck 原生 UDP 通道 |
 | --- | --- | --- |
-| **宿主渲染与硬编** | `smithay` Direct Scanout + Vulkan Compute + `hevc_vulkan`（~2ms 零拷贝） | **完全一致（共享同一核心管线）** |
-| **视频编码格式** | HEVC（Phase 1 `420f` / Phase 2 `P010`）、可选 AV1 | HEVC / H.264 / AV1（按 Moonlight 握手协商） |
-| **帧节拍调度** | **Virtual VSync PLL**（按客户端 `margin_us` 动态调频调相） | **宿主固定节拍（Free-Run / Fixed Period）**，按目标刷新率平稳释放 `wl_surface.frame` |
-| **关键帧与抗丢包** | 自适应 XOR/FEC + `Intra-Refresh`（仅建连或显式重置发 IDR） | 标准 Moonlight RS-FEC + 按客户端 IDR 请求触发关键帧 |
-| **音频与外设** | PipeWire + Opus（2.5/5ms）；高频键鼠 + Xbox 手柄 + 震动 | PipeWire + Opus；映射 ENet 控制/输入包至同一 `uinput` 会话 |
-| **遥测与诊断** | 精确 5 段延迟（`render/encode/net/decode/margin`）与 PLL 偏移曲线 | 仅保留宿主侧基础统计（编码耗时、帧率、码率、丢包请求计数） |
-| **安全与配对** | 局域网明文 PoC → 后续预留轻量加密/鉴权（适配 Tailscale 1280B MTU） | 标准 GameStream HTTPS TLS + PIN 配对流程 |
+| **宿主渲染与硬编** | `smithay` Direct Scanout + Vulkan Compute + `hevc_vulkan`（~2ms 零拷贝） | 完全一致（共享同一核心管线） |
+| **视频编码格式** | HEVC / H.264 / AV1（按 Moonlight 握手协商） | HEVC（420f / P010）、可选 AV1 |
+| **帧节拍调度** | **宿主固定节拍（Free-Run / Fixed Period）**，按目标刷新率平稳释放 `wl_surface.frame` | 可选 Virtual VSync PLL（按客户端 `margin_us` 动态调频调相） |
+| **关键帧与抗丢包** | 标准 Moonlight RS-FEC + 按客户端 IDR 请求触发关键帧 | 自适应 XOR/FEC + `Intra-Refresh` |
+| **音频与外设** | PipeWire + Opus；映射 ENet 控制/输入包至同一虚拟 seat / uinput 会话 | PipeWire + Opus（2.5/5ms）；高频键鼠 + Xbox 手柄 + 震动 |
+| **遥测与诊断** | 保留宿主侧统计（编码耗时、帧率、码率、丢包/请求计数）并通过服务端内嵌 OSD 展示 | 5 段延迟（`render/encode/net/decode/margin`）与 PLL 偏移曲线 |
+| **安全与配对** | 标准 GameStream HTTPS TLS + PIN 配对流程 | 局域网明文 PoC（未启用产品化） |
 
 ### 2. 设计约束：不让兼容层污染主协议
 1. **独立的 Crate 边界**：所有 HTTPS/RTSP/ENet/RTP 与 RS-FEC 适配逻辑隔离在 `waydeck-compat-moonlight`（可选 Cargo Feature），不进入 `waydeck-proto` 与 `waydeck-sync`。

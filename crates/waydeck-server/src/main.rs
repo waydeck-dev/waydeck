@@ -115,7 +115,7 @@ enum CliCodec {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliPixelFormat {
-    /// NV12 8-bit Full-Range BT.601 (`420f` — zero-fork macOS gpui::surface contract)
+    /// NV12 8-bit Full-Range BT.601 (`420f`)
     Nv12Bt601Full,
     /// NV12 8-bit Limited-Range BT.709
     Nv12Bt709,

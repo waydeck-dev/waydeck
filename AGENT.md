@@ -6,6 +6,8 @@
 
 `waydeck` 是一个面向 Linux 的无头 Wayland 游戏串流服务端（基于 Smithay），兼容 Moonlight 客户端，并内嵌 Vue 3 管理后台（`webui/dist/index.html` 通过 `include_str!` 编译进 `waydeck-server`）。
 
+**客户端第一优先级：原版 Moonlight**（Moonlight / GameStream 协议，覆盖全平台）。本仓库不维护、也不绑定独立/自研 GUI 客户端；任何叠加在串流画面上的交互 UI（如浮动工具栏、虚拟键盘等）都必须是**客户端无关**的——由服务端合成进视频帧并统一接管输入，随流下发，任何 Moonlight 客户端都能直接使用。
+
 ### 工作区 crate 划分
 
 - `crates/waydeck-proto`：线协议类型（`HdrMetadata`、`PixelFormat`、`VideoCodec`、`ControlMessage`、`InputEvent`）、Reed-Solomon FEC 以及音视频分包组帧。

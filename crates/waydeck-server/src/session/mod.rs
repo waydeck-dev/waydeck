@@ -42,7 +42,7 @@ use crate::web::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
-    /// Moonlight / GameStream compatible host transport (primary first receiver client).
+    /// Moonlight / GameStream compatible host transport (primary client: original Moonlight).
     Moonlight,
     /// Waydeck native UDP transport (with Virtual VSync PLL & 5-stage telemetry).
     Native,

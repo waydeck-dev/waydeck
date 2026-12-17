@@ -22,11 +22,10 @@ impl VideoCodec {
     }
 }
 
-/// Color / pixel format contract aligned with `docs/client-gpui-ely.md` §2.2.
+/// Color / pixel format contract for the NV12/P010 pipeline (Moonlight and native transport).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum PixelFormat {
-    /// Phase 1 zero-fork macOS `gpui::surface()` contract:
     /// NV12 8-bit Full-Range (`420f`), BT.601 (`bt470bg`, `color_range=pc`).
     Nv12FullBt601 = 0,
     /// NV12 8-bit Limited-Range, BT.709.
@@ -267,7 +266,8 @@ pub struct BitrateHint {
     pub rtt_us: u32,
 }
 
-/// Periodic host-side telemetry snapshot for the client HUD (and Moonlight fallback stats).
+/// Periodic host-side telemetry snapshot (consumed by the experimental native transport and
+/// the server-side OSD; Moonlight sessions only report host stats via the OSD/WebUI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ServerTelemetry {
     pub render_us: u32,

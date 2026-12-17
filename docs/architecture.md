@@ -25,16 +25,19 @@
 
 ---
 
-## 三、四层系统架构
+## 三、系统架构（Moonlight 第一优先级）
+
+> **客户端第一优先级：原版 Moonlight（Moonlight / GameStream 协议）**。所有串流体验改进（包括画面内 OSD 工具栏、虚拟键盘、实时调优等）都必须做成**客户端无关的服务端能力**，随视频画面一起下发、随输入通道统一交互，不绑定任何特定客户端。
 
 ```text
 +------------------------------------------+   +----------------------------------+
-|  Primary Client (Rust + Ely-GPUI)        |   |  Fallback 3rd-Party Clients      |
-|  - VideoToolbox -> gpui::surface()       |   |  - 原版 Moonlight (Win/iOS/TV等)  |
-|  - 5段延迟曲线 HUD + VSync 相位反馈       |   |  - 零分发成本，标准画质/输入/音频 |
+|  Primary Client: 原版 Moonlight           |   |  Prototype / Future Clients      |
+|  - Win / macOS / Linux / iOS / Android   |   |  - Waydeck Native UDP (实验性)    |
+|    / Android TV 全平台开箱即用             |   |  - Ch0~Ch3 + PLL + Intra-Refresh |
+|  - 零分发成本，标准配对/画质/输入/音频       |   |  - 仅作协议预研，非发布重点         |
 +--------------------+---------------------+   +----------------+-----------------+
-                     | Waydeck Native UDP                     | HTTPS/RTSP/ENet/RTP
-                     | (Ch0~Ch3 + PLL + Intra-Refresh)          | (GameStream 兼容子集)
+                     | HTTPS/RTSP/ENet/RTP                    | Waydeck Native UDP
+                     | (GameStream 协议子集)                    | (Ch0~Ch3 + PLL)
                      v                                          v
 +---------------------------------------------------------------------------------+
 |                    SessionTransport 抽象边界 (Capability Negotiation)            |
@@ -48,7 +51,7 @@
 |  - waydeck-compositor: Smithay Headless Wayland + XWayland                    |
 |    * 虚拟 wl_output 精确匹配客户端分辨率/刷新率 (e.g. 2560x1664@60Hz)            |
 |    * Direct Scanout: 跳过桌面绘制, DMA-BUF + sync_file 直达 GPU 队列             |
-|    * Frame Pacer: 原生客户端走 Virtual VSync PLL；第三方回退走宿主固定节拍       |
+|    * Frame Pacer: Moonlight 会话走宿主固定节拍；原生协议可选 Virtual VSync PLL   |
 |  - waydeck-encode: Vulkan Compute (BGRA→NV12/P010) + hevc_vulkan              |
 |    * 全程驻留 RX 9070 GRE 显存，async_depth=1, tune=ull, rc_mode=cbr            |
 |  - waydeck-audio: PipeWire 虚拟 Sink -> libopus 编码                          |
@@ -70,11 +73,13 @@
 - 宿主机 `FFmpeg n9.1`（`libavutil 61.19`）已原生编译开启 `--enable-vulkan --enable-libdrm --enable-libopus`，支持 `AVVulkanFramesContext` 与 `hevc_vulkan`（含 `async_depth=1`、`tune=ull`、`usage=stream`、`content=rendered`、`rc_mode=cbr`）。
 - 我们用 Rust `ash` 通过 `VK_EXT_external_memory_dma_buf` + `VK_EXT_image_drm_modifier` 导入合成器 `DMA-BUF`，在 RX 9070 GRE 上执行轻量 Compute Shader 完成色彩空间与格式转换（`BGRA → NV12 420f` / `P010`），再通过 `AVVulkanFramesContext` 零拷贝交由 `hevc_vulkan` 编码，同时保留 `hevc_vaapi` 作为可切换后端。
 
-### 3. 为什么客户端采用 `Ely-GPUI-Components`？
-- **跨平台原生性能与现代桌面 UI 兼顾**：GPUI 底层在 macOS 直连 Metal + `CAMetalDisplayLink`（`gpui-pre-apple`），在 Linux/Windows 走 `wgpu`/DirectX；`Ely-GPUI-Components` 提供了高质量桌面级控件、明暗主题体系与图表原语（可直接绘制实时 5 段延迟波形图、码率监控面板、会话配置表单），且代码架构纯 Rust，未来非常适合交给社区扩展 Linux/Windows 客户端。
-- **已验证的视频零拷贝通路**：检查 `gpui-pre` 源码确认其 macOS 渲染管线内置 `gpui::surface(CFRetained<CVPixelBuffer>)`，通过 `CVMetalTextureCache` 直接将双平面 YCbCr `CVPixelBuffer` 绑定至 Metal 渲染管线，零 CPU 拷贝、零额外纹理上传开销。
+### 3. 为什么把原版 Moonlight 作为第一优先级客户端？
+- **零分发与全平台开箱即用**：Moonlight 已覆盖 macOS、Windows、Linux、iOS / iPadOS、Android 与 Android TV / Apple TV，配对、解码、音频、键鼠/手柄、HDR 均由成熟客户端完成，Waydeck 无需维护独立客户端即可让所有设备直接开玩。
+- **服务端专注核心价值**：把工程投入集中在无头合成器、零拷贝硬编、弱网 ABR、会话隔离与内置管理/MCP 上，而不是重复建设客户端 UI 与各平台解码/输入适配。
+- **功能与客户端解耦**：需要叠加在串流画面上的能力（如浮动工具栏、虚拟键盘、实时参数显示与调整）一律由服务端合成进视频帧并统一接管输入，任何 Moonlight 客户端都能获得一致体验，不依赖客户端改造。
+- **回归清晰**：Moonlight 是外部稳定参照，便于直接做 A/B 延迟与顺滑度对照；`SessionTransport` 抽象继续保留，`waydeck-compat-moonlight` 是唯一官方收口的前端。
 
-### 4. 为什么要预留 `SessionTransport` 与 Moonlight 兼容回退？
-- **不把鸡蛋放在多端分发的篮子里**：自研协议与 `Ely-GPUI-Components` 客户端始终是**第一优先级**，承担全链路 PLL 锁相与原生体验；但 Windows / iOS / Android / Apple TV 等端短期内不可能全量维护。
-- **零成本共享宿主机核心**：把 `smithay`、Vulkan Compute、`hevc_vulkan`、PipeWire、`uinput` 与协议层通过 `SessionTransport` 解耦后，只需挂一个独立的 `waydeck-compat-moonlight` 前端，就能让**原版 Moonlight** 直接复用宿主机原生零拷贝管线——既解决了未覆盖平台“临时/应急可玩”的问题，也能作为客观基准与自研客户端做 A/B 延迟/顺滑度对照。
-- **优雅降级边界明确**：第三方客户端接入时，核心管线**不引入额外拷贝或降级为软件编码**，仅在调度层平滑回退（固定节奏 `wl_surface.frame`、禁用 PLL 相位反馈与 5 段遥测、按需启用兼容 IDR/RS-FEC 语义）。
+### 4. 为什么保留 `SessionTransport` 抽象与原生 UDP 传输？
+- **架构解耦**：把 `smithay`、Vulkan Compute、`hevc_vulkan`、PipeWire、`uinput` 与协议层通过 `SessionTransport` 隔离，`waydeck-compat-moonlight` 作为第一优先级前端复用同一套宿主核心。
+- **客户端无关的宿主核心**：Moonlight 接入时**不引入额外拷贝或降级为软件编码**，仅在调度层按能力位选择固定节拍 `wl_surface.frame`（`vsync_phase_feedback == false`）；原生 UDP 传输仅作为协议预研/实验性通道保留，不是当前产品重点，也不会与任何自研 GUI 客户端绑定。
+- **未来扩展留白**：若后续引入 Phase 反馈或 Intra-Refresh 等增强，可继续沿用 `SessionTransport` 能力协商，而不影响 Moonlight 主路径。

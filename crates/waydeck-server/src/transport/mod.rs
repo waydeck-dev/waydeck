@@ -19,9 +19,10 @@ pub use udp::{NativeUdpConfig, NativeUdpTransport};
 
 /// Capability negotiation matrix (`docs/protocol-and-pll.md` §5.1).
 ///
-/// Native Waydeck clients unlock the full feature set (Virtual VSync PLL, Intra-Refresh,
-/// 5-stage telemetry, adaptive FEC, haptic rumble). Third-party fallback transports (e.g.
-/// `waydeck-compat-moonlight`) set `vsync_phase_feedback = false`, cleanly bypassing the PLL
+/// Original Moonlight (the primary supported client) uses fixed-period pacing with standard
+/// RS-FEC and IDR-on-request. The experimental native UDP transport can opt into the full
+/// feature set (Virtual VSync PLL, Intra-Refresh, 5-stage telemetry, adaptive FEC, rumble);
+/// `waydeck-compat-moonlight` sets `vsync_phase_feedback = false`, cleanly bypassing the PLL
 /// into fixed-period pacing without touching the zero-copy GPU encode core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransportCapabilities {
@@ -109,7 +110,8 @@ pub enum TransportEvent {
 /// Protocol-agnostic server transport contract (`docs/architecture.md` §3).
 ///
 /// Decouples the host streaming core (Smithay + Vulkan Compute + `hevc_vulkan` + PipeWire + uinput)
-/// from wire protocol implementations (`NativeUdpTransport` primary, `waydeck-compat-moonlight` fallback).
+/// from wire protocol implementations (primary: `waydeck-compat-moonlight` for original Moonlight;
+/// experimental: `NativeUdpTransport`).
 pub trait SessionTransport: Send + Sync {
     fn server_capabilities(&self) -> ServerCapabilities;
     fn active_session(&self) -> Option<SessionConfig>;

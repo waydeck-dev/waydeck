@@ -47,12 +47,6 @@
 - **内置显示器**：`Built-in Retina Display`
   - 物理分辨率：`2560 × 1664`
   - 当前 AppKit 逻辑视图尺寸：`(1470.0, 956.0)`，缩放因子 `2.0`，`maxFPS: 60`
-- **本地工具链**：`/usr/bin/clang++`、`/usr/bin/swiftc`、`/usr/bin/xcodebuild`、`rustc 1.90.0`（编译最新 `Ely-GPUI-Components` 前需升级至 `1.100+`）
+- **本地工具链**：`/usr/bin/clang++`、`/usr/bin/swiftc`、`/usr/bin/xcodebuild`、`rustc 1.90.0`
+- **客户端选择**：直接使用原版 **Moonlight**（macOS / iOS / Android / Windows / Linux 全平台），项目不维护独立客户端。
 
----
-
-## 三、GPUI Surface 渲染契约（基于本地 `gpui-pre 0.3.12` 源码验证）
-
-- `gpui::surface(CFRetained<CVPixelBuffer>)` 底层通过 `CVMetalTextureCache` 直接采样渲染双平面 `CVPixelBuffer`。
-- 当前 `gpui-pre-apple` 的 `draw_surfaces` 校验像素格式为 `kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`（`420f`），`surface_fragment` 着色器内置 **BT.601 Full-Range** 转换矩阵。
-- Milestone 1 拉取 `gpui-pre =0.3.16` 后应第一时间复核对应版本 `draw_surfaces` 与 `shaders.metal` 是否保持一致（或已扩展 10-bit / BT.709）。

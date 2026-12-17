@@ -125,7 +125,7 @@ static int vk_open_codec(PlAvVkContext *ctx, char *err_buf, size_t err_buf_len) 
 
     switch (cfg->pixel_format) {
         case PL_PIXFMT_NV12_BT601_FULL:
-            /* Phase 1 zero-fork macOS gpui::surface() contract (`420f`, BT.601 Full-Range) */
+            /* NV12 8-bit Full-Range (`420f`, BT.601 Full-Range) */
             new_avctx->color_range = AVCOL_RANGE_JPEG;
             new_avctx->colorspace = AVCOL_SPC_BT470BG;
             new_avctx->color_primaries = AVCOL_PRI_BT470BG;
