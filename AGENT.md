@@ -4,7 +4,7 @@
 
 ## 项目概述
 
-`waydeck` 是一个面向 Linux 的无头 Wayland 游戏串流服务端（基于 Smithay），兼容 Moonlight 客户端，并内嵌 Vue 3 管理后台（`webui/dist/index.html` 通过 `include_str!` 编译进 `waydeck-server`）。
+`waydeck` 是一个面向 Linux 的无头 Wayland 游戏串流服务端（基于 Smithay），兼容 Moonlight 客户端，并内嵌 Vue 3 管理后台（`webui/dist/index.html` 通过 `include_str!` 编译进 `waydeck-core`）。服务入口由常驻监管进程 `waydeckd` 承担，负责拉起并保活 `waydeck-core`（详见 `docs/process-split.md`）。
 
 **客户端第一优先级：原版 Moonlight**（Moonlight / GameStream 协议，覆盖全平台）。本仓库不维护、也不绑定独立/自研 GUI 客户端；任何叠加在串流画面上的交互 UI（如浮动工具栏、虚拟键盘等）都必须是**客户端无关**的——由服务端合成进视频帧并统一接管输入，随流下发，任何 Moonlight 客户端都能直接使用。
 
@@ -13,13 +13,14 @@
 - `crates/waydeck-proto`：线协议类型（`HdrMetadata`、`PixelFormat`、`VideoCodec`、`ControlMessage`、`InputEvent`）、Reed-Solomon FEC 以及音视频分包组帧。
 - `crates/waydeck-sync`：时钟同步（`ClockPing`/`ClockPong`）、软件 PLL 帧节拍器（`FramePacer`）以及 WAN/LAN 自适应码率与码控策略（`AdaptiveLinkController`）。
 - `crates/waydeck-compat-moonlight`：Moonlight / GameStream 兼容层（HTTP/HTTPS 配对、RTSP 协商、`_nvstream._tcp` mDNS、含 `PTYPE_HDR_INFO` `0x010e` 的 ENet 控制通道、RTP/FEC 音视频、键位映射）。
-- `crates/waydeck-server`：主服务端二进制（`waydeck-server`）与探测工具（`waydeck-probe`），包含：
+- `crates/waydeckd`：监管进程二进制（`waydeckd`），作为服务唯一入口解析参数、拉起 `waydeck-core`、提供崩溃退避重启、进程组信号转发与可选 HTTP 健康检查；不链接 Smithay/FFmpeg/Vulkan，见 `docs/process-split.md`。
+- `crates/waydeck-server`：核心库与串流核心二进制（`waydeck-core`）及探测工具（`waydeck-probe`），包含：
   - `compositor/`：无头 Smithay Wayland + XWayland 合成器、`wp_color_manager_v1`（`color_management.rs`）、`linux-dmabuf-v1`、`linux-drm-syncobj-v1`、光标隐藏、指针约束以及等比适配/焦点管理。
   - `encode/`、`shaders/` 与 `csrc/`：Vulkan 计算着色器（`bgra_to_nv12.comp`、`test_pattern_nv12.comp`，由 `glslc` 编译），以及动态链接系统 FFmpeg、libva、libdrm、PipeWire、Opus 的 C 桥接层（`ffmpeg_vk_bridge.c`、`ffmpeg_vaapi_bridge.c`、`pipewire_opus_bridge.c`）。
   - `input/`：虚拟 `wl_seat` 键鼠注入与带 `FF_RUMBLE` 震动回传的 `/dev/uinput` Xbox 360 手柄；通过 `bubblewrap`（`bwrap`）隔离宿主机物理手柄。
   - `apps/` 与 `plugins/`：应用目录（`~/.config/waydeck/apps.toml`）、插件发现/仓库安装/本地创建/配置/卸载，以及基于 `rsvg-convert` 的 SVG/PNG 封面生成。
   - `web/`：内置 HTTP 管理后台、配对接口/页面以及 Streamable HTTP MCP 端点（`/mcp`，默认端口 `47990`）。
-  - `mcp/`：Model Context Protocol 服务（Streamable HTTP + `waydeck-server mcp` stdio 代理/独立模式），提供串流调优、应用/插件管理以及隔离 Wayland 启动调试（`test_app_launch`，支持输入注入与截图交互调试会话）。
+  - `mcp/`：Model Context Protocol 服务（Streamable HTTP + `waydeck-core mcp` stdio 代理/独立模式），提供串流调优、应用/插件管理以及隔离 Wayland 启动调试（`test_app_launch`，支持输入注入与截图交互调试会话）。
 
 ### 相关仓库
 
@@ -34,7 +35,7 @@
 2. **Rust 构建与测试**：
    ```bash
    cargo test --workspace
-   cargo build --release --bin waydeck-server --bin waydeck-probe
+   cargo build --release --bin waydeckd --bin waydeck-core --bin waydeck-probe
    ```
    依赖：`clang`、`pkg-config`、`shaderc`（`glslc`）、`libavcodec`、`libavutil`、`libva`、`libva-drm`、`libdrm`、`libpipewire-0.3`、`opus`、`openssl`。
    在本机编译前遵循 `adaptive-rust-build` 技能选择 CPU 模式（有游戏/重负载时用 `ecore`，否则用 `all`）。
@@ -44,6 +45,7 @@
 - **Arch `PKGBUILD` 必须 `!lto`**：`waydeck-aur/waydeck/PKGBUILD` 必须保留 `options=('!lto')`。`makepkg` 默认启用 GCC `-flto=auto`，会导致 `libwaydeck_native_bridges.a` 与 Rust `ld.lld` 链接失败（`undefined symbol: pl_avvk_*`）。
 - **程序与用户状态严格分离**：升级或打包钩子绝不能覆盖 `~/.config/waydeck/` 与 `~/.local/state/waydeck/`。重启服务优先用 `systemctl --user try-restart waydeck.service`，不要在 post-install 中强杀活跃串流会话。
 - **着色器与 C 桥接改动**：修改 `crates/waydeck-server/shaders/*.comp` 或 `csrc/*` 后必须重新执行 `cargo test` / `cargo build`，确认 `glslc` 与 `cc` 均能通过。
+- **`wayland-backend` 本地补丁**：`[patch.crates-io]` 将 `wayland-backend 0.3.17` 指向 `vendor/wayland-backend/`，修复服务端对象创建回调后 `map.with(...).unwrap()` 导致合成器线程 panic 的问题（见 `vendor/wayland-backend/PATCHES.md` 与 `docs/bugs/2026-12-18-steam-bigpicture-stream-exit-on-launch.md`）。升级该 crate 后需确认上游是否已包含同等修复，再决定是否移除补丁。
 - **文档语言统一用中文**：`AGENT.md`、`docs/`（含 `docs/bugs/`）下的文档一律使用简体中文撰写；代码标识符、协议字段、原始日志与命令可保留英文。每篇 Bug 记录需包含现象、复现方式（如有）、排查过程、根因、修复方案与验证结果，并在 `docs/bugs/README.md` 中登记。对外英文入口 `README.md` 与 `README.zh.md` 保持双语对应；`docs/FEATURES.md` 与 `docs/FEATURES.zh.md` 均为中文内容，需同步更新。
 - **文档与实现一致**：`README.md`、`README.zh.md`、`docs/FEATURES.md` 与 `docs/FEATURES.zh.md` 只写已经实现并验证过的功能。
 

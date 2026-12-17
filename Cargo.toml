@@ -5,6 +5,7 @@ members = [
     "crates/waydeck-sync",
     "crates/waydeck-compat-moonlight",
     "crates/waydeck-server",
+    "crates/waydeckd",
 ]
 
 [workspace.package]

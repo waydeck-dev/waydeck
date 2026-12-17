@@ -1,13 +1,15 @@
 [Unit]
-Description=Waydeck headless Wayland game streaming server
+Description=Waydeck supervisor daemon (waydeckd + waydeck-core)
 After=graphical-session.target pipewire.service
 Wants=pipewire.service
 
 [Service]
 Type=simple
 Environment=RUST_LOG=info
+# Optional: enable HTTP hang detection on the embedded management API
+#Environment=WAYDECK_HEALTH_URL=http://127.0.0.1:47990/api/status
 EnvironmentFile=-%h/.config/waydeck/env
-ExecStart=/usr/bin/waydeck-server run --mode compositor --transport moonlight --moonlight-port 47989 --web-bind 0.0.0.0:47990
+ExecStart=/usr/bin/waydeckd run --mode compositor --transport moonlight --moonlight-port 47989 --web-bind 0.0.0.0:47990
 Restart=on-failure
 RestartSec=2
 

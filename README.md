@@ -40,8 +40,9 @@
 - **Moonlight First** — Original Moonlight is the primary client, working out of the box on macOS, Windows, Linux, iOS, Android, and TV with custom box-art covers; in-stream enhancements (e.g. floating toolbar) are server-composited and client-agnostic.
 - **Isolated Audio & Input** — Dedicated PipeWire + Opus virtual sink, virtual Xbox 360 gamepad with `FF_RUMBLE`, `bwrap` host gamepad isolation, and automatic cursor hiding.
 - **Embedded WebUI & Plugins** — Built-in Vue 3 console (`http://127.0.0.1:47990/`) for PIN pairing, tuning, hot-reloadable apps, and plugin management.
-- **In-Stream Floating Toolbar** — Server-composited floating button (draggable, half-hidden and translucent at screen edges, revealed on click) offering live rate-control strategy / resolution preset switching, real-time bitrate, resolution, refresh rate, latency and network quality readouts, plus a virtual keyboard; any click elsewhere collapses it, fully client-agnostic.
-- **Built-in MCP Server & Isolated App Debugging** — Native Model Context Protocol support over Streamable HTTP (`http://127.0.0.1:47990/mcp`) and stdio (`waydeck-server mcp`) for live streaming tuning, app/plugin management, and testing app startups inside isolated ephemeral Wayland sessions with window/frame telemetry, logs, input injection, and PNG screenshots.
+- **In-Stream Floating Toolbar** — Server-composited floating button (draggable, half-hidden and translucent at screen edges, revealed on click) offering live rate-control strategy / resolution preset switching, real-time bitrate, resolution, refresh rate, latency and network quality readouts, a virtual keyboard, and an optional compact top-center stats HUD toggled from the toolbar; any click elsewhere collapses it, fully client-agnostic. Moonlight's requested bitrate is treated as the total video + FEC + audio budget so actual egress stays within the client cap.
+- **Supervisor Daemon** — `waydeckd` launches and keeps `waydeck-core` alive with exponential-backoff restarts and optional HTTP hang detection, so a crashed streaming process recovers quickly instead of leaving the ports offline (see `docs/process-split.md`).
+- **Built-in MCP Server & Isolated App Debugging** — Native Model Context Protocol support over Streamable HTTP (`http://127.0.0.1:47990/mcp`) and stdio (`waydeck-core mcp`) for live streaming tuning, app/plugin management, and testing app startups inside isolated ephemeral Wayland sessions with window/frame telemetry, logs, input injection, and PNG screenshots.
 
 For full technical details, see **[docs/FEATURES.md](docs/FEATURES.md)**.
 
@@ -50,8 +51,8 @@ For full technical details, see **[docs/FEATURES.md](docs/FEATURES.md)**.
 ### 1. Build & run the server
 
 ```bash
-cargo build --release --bin waydeck-server
-./target/release/waydeck-server run --mode compositor
+cargo build --release --bin waydeckd --bin waydeck-core --bin waydeck-probe
+./target/release/waydeckd run --mode compositor
 ```
 
 ### 2. Pair with Moonlight
@@ -59,7 +60,7 @@ cargo build --release --bin waydeck-server
 1. Open **Moonlight** on your phone, tablet, laptop, or TV and select the host.
 2. Submit the 4-digit pairing PIN shown by Moonlight using either method:
    - **Web UI**: open `http://127.0.0.1:47990/`
-   - **CLI**: `waydeck-server moonlight-pin <PIN>`
+   - **CLI**: `waydeck-core moonlight-pin <PIN>`
 3. Pick an app or desktop session and start playing.
 
 ## Supported Clients
@@ -75,7 +76,8 @@ cargo build --release --bin waydeck-server
 ```text
 waydeck/
 ├── crates/
-│   ├── waydeck-server/           # Wayland streaming server & built-in web UI
+│   ├── waydeckd/                 # Supervisor daemon (entry point & keep-alive)
+│   ├── waydeck-server/           # waydeck-core: Wayland streaming server & built-in web UI
 │   ├── waydeck-compat-moonlight/ # Moonlight / GameStream compatibility layer
 │   ├── waydeck-proto/            # Wire protocol & packet handling
 │   └── waydeck-sync/             # Clock sync & frame pacing

@@ -84,3 +84,9 @@
 - **架构解耦**：把 `smithay`、Vulkan Compute、`hevc_vulkan`、PipeWire、`uinput` 与协议层通过 `SessionTransport` 隔离，`waydeck-compat-moonlight` 作为第一优先级前端复用同一套宿主核心。
 - **客户端无关的宿主核心**：Moonlight 接入时**不引入额外拷贝或降级为软件编码**，仅在调度层按能力位选择固定节拍 `wl_surface.frame`（`vsync_phase_feedback == false`）；原生 UDP 传输仅作为协议预研/实验性通道保留，不是当前产品重点，也不会与任何自研 GUI 客户端绑定。
 - **未来扩展留白**：若后续引入 Phase 反馈或 Intra-Refresh 等增强，可继续沿用 `SessionTransport` 能力协商，而不影响 Moonlight 主路径。
+
+---
+
+## 五、进程级高可用：waydeckd + waydeck-core
+
+上文描述的是**单进程内部的模块架构**。为隔离串流卡死/合成器 panic 带来的端口失联风险，服务入口已拆分为常驻监管进程 `waydeckd`：它不参与合成与编码，只负责拉起 `waydeck-core`、检测退出与健康状态、按指数退避重启并转发停机信号。第一阶段保持 `waydeck-core` 内部模块划分不变，后续按 `docs/process-split.md` 的规划逐步拆出管理面与音视频/输入进程。

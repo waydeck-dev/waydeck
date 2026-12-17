@@ -6,7 +6,7 @@ license.workspace = true
 build = "build.rs"
 
 [[bin]]
-name = "waydeck-server"
+name = "waydeck-core"
 path = "src/main.rs"
 
 [[bin]]

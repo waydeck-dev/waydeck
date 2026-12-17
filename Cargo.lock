@@ -1665,6 +1665,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "waydeckd"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "wayland-backend"
 version = "0.3.17"
 dependencies = [

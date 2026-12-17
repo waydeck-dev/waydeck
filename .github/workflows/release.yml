@@ -78,7 +78,7 @@ jobs:
           npm run build
 
       - name: Build release binaries
-        run: cargo build --locked --release --bin waydeck-server --bin waydeck-probe
+        run: cargo build --locked --release --bin waydeckd --bin waydeck-core --bin waydeck-probe
 
       - name: Create portable tarball
         env:
@@ -86,7 +86,8 @@ jobs:
         run: |
           STAGE="dist/waydeck-${VERSION}-x86_64-linux"
           mkdir -p "$STAGE/systemd" "$STAGE/deploy"
-          install -m755 target/release/waydeck-server "$STAGE/"
+          install -m755 target/release/waydeckd "$STAGE/"
+          install -m755 target/release/waydeck-core "$STAGE/"
           install -m755 target/release/waydeck-probe "$STAGE/"
           install -m644 packaging/systemd/waydeck.service "$STAGE/systemd/"
           install -m644 deploy/apps.example.toml deploy/99-waydeck-uinput.rules "$STAGE/deploy/"

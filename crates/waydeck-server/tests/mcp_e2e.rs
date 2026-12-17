@@ -196,7 +196,7 @@ args = ["-c", "echo ok"]
     let sid = sid.expect("Mcp-Session-Id header");
     assert_eq!(
         init_body.unwrap()["result"]["serverInfo"]["name"],
-        "waydeck-server"
+        "waydeck-core"
     );
 
     let (st_notif, _, notif_body) = mcp_post(
@@ -656,7 +656,7 @@ command = "sh"
 
 #[test]
 fn mcp_plugin_crud_and_launch_test_via_stdio_standalone() {
-    let bin = env!("CARGO_BIN_EXE_waydeck-server");
+    let bin = env!("CARGO_BIN_EXE_waydeck-core");
     let work = make_temp_dir("plugin-mcp");
     let apps_path = work.join("apps.toml");
     std::fs::write(&apps_path, "apps = []\n").unwrap();
@@ -769,7 +769,7 @@ fn mcp_plugin_crud_and_launch_test_via_stdio_standalone() {
 
 #[test]
 fn mcp_stdio_subcommand_proxies_to_live_http_and_standalone_fallback() {
-    let bin = env!("CARGO_BIN_EXE_waydeck-server");
+    let bin = env!("CARGO_BIN_EXE_waydeck-core");
     let work = make_temp_dir("stdio");
     let apps_path = work.join("apps.toml");
     std::fs::write(
@@ -830,7 +830,7 @@ command = "sh"
         reader.read_line(&mut line).unwrap();
         let init: Value = serde_json::from_str(&line).expect("pure JSON-RPC on stdout");
         assert_eq!(init["id"], 1);
-        assert_eq!(init["result"]["serverInfo"]["name"], "waydeck-server");
+        assert_eq!(init["result"]["serverInfo"]["name"], "waydeck-core");
 
         writeln!(
             stdin,

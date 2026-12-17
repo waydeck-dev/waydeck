@@ -312,8 +312,9 @@ impl HeadlessCompositorHandle {
                 // `client.map.with(child_id).unwrap()` during client teardown). Because the
                 // calloop handle is kept alive in a cycle, the dead compositor's command
                 // channel stays open and every tick times out forever instead of failing.
-                // For the live compositor, force a clean process exit so systemd restarts
-                // the service (Restart=on-failure) instead of leaving a zombie compositor.
+                // For the live compositor, force a clean process exit so waydeckd (or
+                // systemd as a last resort) restarts the service instead of leaving
+                // a zombie compositor.
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_compositor_loop(
                         cfg,
@@ -333,7 +334,7 @@ impl HeadlessCompositorHandle {
                     Err(_) => {
                         error!(
                             is_debug_compositor,
-                            "Wayland compositor thread panicked; exiting for systemd restart"
+                            "Wayland compositor thread panicked; exiting for supervisor restart"
                         );
                         if !is_debug_compositor {
                             std::process::exit(1);

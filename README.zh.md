@@ -40,8 +40,9 @@
 - **以 Moonlight 为第一优先级客户端** — 开箱即用支持 macOS、Windows、Linux、iOS、Android 与电视端原版 Moonlight，支持自定义封面与系统图标生成；串流内增强（如浮动工具栏）由服务端合成进画面，客户端无关。
 - **音频与外设隔离** — 独立 PipeWire + Opus 虚拟音频、支持 `FF_RUMBLE` 震动的虚拟 Xbox 360 手柄、`bwrap` 宿主机手柄隔离以及软件光标自动隐藏。
 - **内置 WebUI 与插件体系** — 内嵌 Vue 3 管理后台（`http://127.0.0.1:47990/`），支持 PIN 配对、参数调优、应用热加载与插件在线安装管理。
-- **串流画面内浮动工具栏** — 服务端合成的浮动按钮（可拖动、贴边半隐藏半透明、点击显现），提供串流策略/分辨率实时调整、实时码率/分辨率/刷新率/延迟/网络质量显示与虚拟键盘；点击其他区域即收回，客户端无关。
-- **内置 MCP 服务与独立 Wayland 应用调试** — 原生提供 Streamable HTTP（`http://127.0.0.1:47990/mcp`）与 Stdio（`waydeck-server mcp`）双模式 MCP 接口，支持 AI Agent 实时调整串流参数、管理应用与插件，并通过独立隔离的 Wayland 会话测试应用能否正常启动（采集窗口/帧提交、日志、截图及交互输入）。
+- **串流画面内浮动工具栏** — 服务端合成的浮动按钮（可拖动、贴边半隐藏半透明、点击显现），提供串流策略/分辨率实时调整、实时码率/分辨率/刷新率/延迟/网络质量显示、虚拟键盘，以及可在工具栏内开关的顶部居中精简信息浮窗；点击其他区域即收回，客户端无关。Moonlight 客户端申请的码率按视频 + FEC + 音频总预算处理，实际输出不会突破客户端上限。
+- **监管进程与保活自愈** — `waydeckd` 作为服务入口拉起并监控 `waydeck-core`，提供指数退避重启与可选 HTTP 卡死检测，避免串流进程退出后整个串流端口长期失联（见 `docs/process-split.md`）。
+- **内置 MCP 服务与独立 Wayland 应用调试** — 原生提供 Streamable HTTP（`http://127.0.0.1:47990/mcp`）与 Stdio（`waydeck-core mcp`）双模式 MCP 接口，支持 AI Agent 实时调整串流参数、管理应用与插件，并通过独立隔离的 Wayland 会话测试应用能否正常启动（采集窗口/帧提交、日志、截图及交互输入）。
 
 完整特性与技术细节请参阅 **[docs/FEATURES.zh.md](docs/FEATURES.zh.md)**。
 
@@ -50,8 +51,8 @@
 ### 1. 编译并启动服务端
 
 ```bash
-cargo build --release --bin waydeck-server
-./target/release/waydeck-server run --mode compositor
+cargo build --release --bin waydeckd --bin waydeck-core --bin waydeck-probe
+./target/release/waydeckd run --mode compositor
 ```
 
 ### 2. Moonlight 配对
@@ -59,7 +60,7 @@ cargo build --release --bin waydeck-server
 1. 在手机、平板、电脑或电视上打开 **Moonlight**，找到宿主机并点击配对；
 2. 通过以下任意一种方式输入 Moonlight 显示的 4 位 PIN 码：
    - **网页界面**：访问 `http://127.0.0.1:47990/`
-   - **命令行**：`waydeck-server moonlight-pin <PIN>`
+   - **命令行**：`waydeck-core moonlight-pin <PIN>`
 3. 选择应用或桌面会话即可开始游玩。
 
 ## 支持客户端
@@ -75,7 +76,8 @@ cargo build --release --bin waydeck-server
 ```text
 waydeck/
 ├── crates/
-│   ├── waydeck-server/           # Wayland 串流服务端与内置管理界面
+│   ├── waydeckd/                 # 监管守护进程（服务入口与保活）
+│   ├── waydeck-server/           # waydeck-core：Wayland 串流核心与内置管理界面
 │   ├── waydeck-compat-moonlight/ # Moonlight / GameStream 兼容层
 │   ├── waydeck-proto/            # 传输协议与封包
 │   └── waydeck-sync/             # 时钟同步与帧节拍控制

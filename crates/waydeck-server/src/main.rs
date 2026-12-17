@@ -155,8 +155,8 @@ impl From<CliPixelFormat> for PixelFormat {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "waydeck-server",
-    about = "Waydeck host streaming server (Smithay headless Wayland + zero-copy Vulkan Compute/hevc_vulkan + Virtual VSync PLL)"
+    name = "waydeck-core",
+    about = "Waydeck core streaming server (Smithay headless Wayland + zero-copy Vulkan Compute/hevc_vulkan + Virtual VSync PLL); supervised by waydeckd"
 )]
 struct Cli {
     #[command(subcommand)]

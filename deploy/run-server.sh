@@ -5,8 +5,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/waydeck"
 LOG_DIR="$STATE_DIR/logs"
 LOG_FILE="$LOG_DIR/server.log"
-PID_FILE="$STATE_DIR/server.pid"
-BIN="$REPO_ROOT/target/release/waydeck-server"
+PID_FILE="$STATE_DIR/waydeckd.pid"
+BIN="$REPO_ROOT/target/release/waydeckd"
 WEB_PORT="${WAYDECK_WEB_PORT:-47990}"
 ML_PORT="${WAYDECK_MOONLIGHT_PORT:-47989}"
 MODE="${WAYDECK_MODE:-compositor}"
@@ -31,7 +31,7 @@ stop_server() {
     local pid
     pid="$(cat "$PID_FILE" 2>/dev/null || true)"
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      echo "Stopping waydeck-server (pid $pid)..."
+      echo "Stopping waydeckd (pid $pid)..."
       kill -TERM "$pid" 2>/dev/null || true
       for _ in $(seq 1 20); do
         if ! kill -0 "$pid" 2>/dev/null; then
@@ -46,13 +46,13 @@ stop_server() {
     rm -f "$PID_FILE"
   fi
   # Clean up any stray manually started instance holding our binary path
-  pkill -TERM -x waydeck-server 2>/dev/null || true
+  pkill -TERM -x waydeckd 2>/dev/null || true
   sleep 0.2
 }
 
 start_server() {
   if [[ ! -x "$BIN" ]]; then
-    echo "Binary not found at $BIN. Build with: cargo build --release --bin waydeck-server" >&2
+    echo "Binary not found at $BIN. Build with: cargo build --release --bin waydeckd --bin waydeck-core --bin waydeck-probe" >&2
     exit 1
   fi
   stop_server
@@ -70,12 +70,12 @@ start_server() {
 
   for _ in $(seq 1 30); do
     if ! kill -0 "$pid" 2>/dev/null; then
-      echo "waydeck-server exited early! Last log lines:" >&2
+      echo "waydeckd exited early! Last log lines:" >&2
       tail -n 30 "$LOG_FILE" >&2 || true
       exit 1
     fi
     if curl -fsS "http://127.0.0.1:$WEB_PORT/api/status" >/dev/null 2>&1; then
-      echo "waydeck-server running (pid=$pid)"
+      echo "waydeckd running (pid=$pid)"
       echo "  Web UI : http://127.0.0.1:$WEB_PORT/"
       echo "  MCP    : http://127.0.0.1:$WEB_PORT/mcp"
       echo "  Log    : $LOG_FILE"
@@ -84,7 +84,7 @@ start_server() {
     sleep 0.15
   done
 
-  echo "waydeck-server started (pid=$pid), check logs at $LOG_FILE"
+  echo "waydeckd started (pid=$pid), check logs at $LOG_FILE"
 }
 
 show_status() {
@@ -92,13 +92,13 @@ show_status() {
     local pid
     pid="$(cat "$PID_FILE" 2>/dev/null || true)"
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      echo "waydeck-server is running (pid=$pid)"
+      echo "waydeckd is running (pid=$pid)"
       curl -fsS "http://127.0.0.1:$WEB_PORT/api/status" || true
       echo ""
       return 0
     fi
   fi
-  echo "waydeck-server is not running"
+  echo "waydeckd is not running"
   return 1
 }
 

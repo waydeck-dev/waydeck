@@ -544,7 +544,7 @@ impl McpState {
                         "resources": { "subscribe": false, "listChanged": false },
                     },
                     "serverInfo": {
-                        "name": "waydeck-server",
+                        "name": "waydeck-core",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
                     "instructions": MCP_SERVER_INSTRUCTIONS,
@@ -993,7 +993,7 @@ args = ["-c", "echo hi"]
         assert!(resp.session_id.is_some());
         let body: Value = serde_json::from_str(&resp.body).unwrap();
         assert_eq!(body["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(body["result"]["serverInfo"]["name"], "waydeck-server");
+        assert_eq!(body["result"]["serverInfo"]["name"], "waydeck-core");
 
         // Notification returns 202 Accepted with empty body
         let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });

@@ -14,8 +14,12 @@ homepage: "https://github.com/waydeck-dev/waydeck"
 license: "MIT OR Apache-2.0"
 
 contents:
-  - src: target/release/waydeck-server
-    dst: /usr/bin/waydeck-server
+  - src: target/release/waydeckd
+    dst: /usr/bin/waydeckd
+    file_info:
+      mode: 0755
+  - src: target/release/waydeck-core
+    dst: /usr/bin/waydeck-core
     file_info:
       mode: 0755
   - src: target/release/waydeck-probe
