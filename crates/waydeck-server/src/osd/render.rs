@@ -275,14 +275,13 @@ pub(super) fn render_frame(state: &OsdState, layout: &UiLayout, w: u32, h: u32, 
     let Some(mut pm) = PixmapMut::from_bytes(out.as_mut_slice(), w, h) else {
         return;
     };
-    let u = layout.u;
-
-    // 1. Panels underneath, floating button on top.
+    // 1. Panels underneath, floating button on top. Each surface scales uniformly with the
+    // negotiated native output resolution (buttons keep the base unit scale).
     if let Some(main) = &layout.main_panel {
-        draw_main_panel(&mut pm, w, h, u, state, main);
+        draw_main_panel(&mut pm, w, h, main.scale, state, main);
     }
     if let Some(kb) = &layout.keyboard {
-        draw_keyboard(&mut pm, w, h, u, state, kb);
+        draw_keyboard(&mut pm, w, h, kb.scale, state, kb);
     }
     draw_button(&mut pm, w, h, layout, state);
 }

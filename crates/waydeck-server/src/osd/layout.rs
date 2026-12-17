@@ -20,6 +20,11 @@ pub const RESOLUTION_OPTIONS: [(&str, &str); 4] = [
 ];
 
 pub const DOCKED_ALPHA: f32 = 0.45;
+/// Reference design size (at unit scale 1.0) for proportional scaling of the full-height
+/// side drawer and the virtual keyboard against the negotiated native output resolution.
+pub const MAIN_PANEL_REF_W: f32 = 440.0;
+pub const MAIN_PANEL_REF_H: f32 = 482.0;
+pub const KEYBOARD_REF_W: f32 = 1040.0;
 /// How close (in button diameters) the button must be released near an edge to snap-dock.
 const DOCK_SNAP_FACTOR: f32 = 1.6;
 
@@ -228,6 +233,8 @@ pub struct ChipLayout {
 
 #[derive(Clone, Debug)]
 pub struct MainPanelLayout {
+    /// Uniform scale for all controls & text (derived from the native output width).
+    pub scale: f32,
     pub rect: RectF,
     pub inner: RectF,
     pub title_rect: RectF,
@@ -249,6 +256,8 @@ pub struct KeyboardKeyLayout {
 
 #[derive(Clone, Debug)]
 pub struct KeyboardLayout {
+    /// Uniform scale for all keys & text (derived from the native output width).
+    pub scale: f32,
     pub rect: RectF,
     pub inner: RectF,
     pub header_rect: RectF,
@@ -341,12 +350,14 @@ pub fn compute_layout(p: &LayoutParams) -> UiLayout {
         Panel::Closed => {}
         Panel::Main => {
             let panel = build_main_panel(p, w, h, u, rendered_center, r);
-            ui.content_rect = ui.content_rect.union(&panel.rect.inflate(26.0 * u));
+            ui.content_rect = ui
+                .content_rect
+                .union(&panel.rect.inflate(26.0 * panel.scale));
             ui.main_panel = Some(panel);
         }
         Panel::Keyboard => {
             let kb = build_keyboard(p, w, h, u);
-            ui.content_rect = ui.content_rect.union(&kb.rect.inflate(26.0 * u));
+            ui.content_rect = ui.content_rect.union(&kb.rect.inflate(26.0 * kb.scale));
             ui.keyboard = Some(kb);
         }
     }
@@ -367,20 +378,40 @@ fn build_main_panel(
     button_center: (f32, f32),
     r: f32,
 ) -> MainPanelLayout {
-    let panel_w = 440.0 * u;
-    let pad = 22.0 * u;
-    let title_h = 34.0 * u;
-    let title_gap = 8.0 * u;
-    let caption_h = 18.0 * u;
-    let caption_gap = 6.0 * u;
-    let chip_h = 42.0 * u;
-    let section_gap = 18.0 * u;
-    let kb_btn_h = 46.0 * u;
-    let stats_caption_h = 18.0 * u;
-    let stats_row_h = 28.0 * u;
+    // Full-height side drawer: width = 2/5 of the negotiated native output resolution,
+    // height = entire screen height. All controls, spacing and text share a single uniform
+    // scale `pu` derived from the native output width so nothing stretches disproportionately.
+    let panel_w = w * 0.4;
+    let mut pu = panel_w / MAIN_PANEL_REF_W;
+    if pu * MAIN_PANEL_REF_H > h * 0.96 {
+        pu = (h * 0.96) / MAIN_PANEL_REF_H;
+    }
+
+    let gap = 14.0 * u;
+    let margin = 10.0 * u;
+    let mut x = if button_center.0 < w * 0.5 {
+        button_center.0 + r + gap
+    } else {
+        button_center.0 - r - gap - panel_w
+    };
+    x = x.clamp(margin, (w - panel_w - margin).max(margin));
+    let rect = RectF::new(x, 0.0, panel_w, h);
+
+    let mut pad = 22.0 * pu;
+    let title_h = 34.0 * pu;
+    let title_gap = 8.0 * pu;
+    let caption_h = 18.0 * pu;
+    let caption_gap = 6.0 * pu;
+    let chip_h = 42.0 * pu;
+    let mut section_gap = 18.0 * pu;
+    let kb_btn_h = 46.0 * pu;
+    let stats_caption_h = 18.0 * pu;
     let stats_rows = 5.0;
-    let inner_w = panel_w - 2.0 * pad;
-    let panel_h = pad
+    let mut stats_row_h = 28.0 * pu;
+
+    // Absorb leftover vertical space into padding/section gaps/stat rows so the full-height
+    // drawer feels balanced without stretching the (uniformly scaled) text.
+    let natural = 2.0 * pad
         + title_h
         + title_gap
         + caption_h
@@ -395,21 +426,14 @@ fn build_main_panel(
         + section_gap
         + stats_caption_h
         + caption_gap
-        + stats_rows * stats_row_h
-        + pad;
+        + stats_rows * stats_row_h;
+    let extra = (h - natural).max(0.0);
+    pad += extra * 0.15; // top + bottom => 0.30 of extra
+    section_gap += extra * 0.14; // 3 gaps => 0.42 of extra
+    stats_row_h += extra * 0.056; // 5 rows => 0.28 of extra
 
-    let gap = 14.0 * u;
-    let margin = 10.0 * u;
-    let mut x = if button_center.0 < w * 0.5 {
-        button_center.0 + r + gap
-    } else {
-        button_center.0 - r - gap - panel_w
-    };
-    x = x.clamp(margin, (w - panel_w - margin).max(margin));
-    let mut y = button_center.1 - panel_h * 0.5;
-    y = y.clamp(margin, (h - panel_h - margin).max(margin));
-    let rect = RectF::new(x, y, panel_w, panel_h);
-    let inner = RectF::new(x + pad, y + pad, inner_w, panel_h - 2.0 * pad);
+    let inner_w = panel_w - 2.0 * pad;
+    let inner = RectF::new(x + pad, pad, inner_w, h - 2.0 * pad);
 
     let mut cursor_y = inner.y;
     let title_rect = RectF::new(inner.x, cursor_y, inner_w, title_h);
@@ -418,7 +442,7 @@ fn build_main_panel(
     let strategy_caption = RectF::new(inner.x, cursor_y, inner_w, caption_h);
     cursor_y += caption_h + caption_gap;
     let mut regions = Vec::new();
-    let chip_gap = 10.0 * u;
+    let chip_gap = 10.0 * pu;
     let n = STRATEGY_OPTIONS.len() as f32;
     let chip_w = (inner_w - chip_gap * (n - 1.0)) / n;
     let mut strategy_chips = Vec::new();
@@ -437,7 +461,7 @@ fn build_main_panel(
 
     let resolution_caption = RectF::new(inner.x, cursor_y, inner_w, caption_h);
     cursor_y += caption_h + caption_gap;
-    let res_gap = 8.0 * u;
+    let res_gap = 8.0 * pu;
     let rn = RESOLUTION_OPTIONS.len() as f32;
     let res_w = (inner_w - res_gap * (rn - 1.0)) / rn;
     let mut resolution_chips = Vec::new();
@@ -463,6 +487,7 @@ fn build_main_panel(
     let stats_rect = RectF::new(inner.x, cursor_y, inner_w, stats_rows * stats_row_h);
 
     MainPanelLayout {
+        scale: pu,
         rect,
         inner,
         title_rect,
@@ -478,19 +503,32 @@ fn build_main_panel(
 }
 
 fn build_keyboard(_p: &LayoutParams, w: f32, h: f32, u: f32) -> KeyboardLayout {
-    let pad = 16.0 * u;
-    let header_h = 32.0 * u;
-    let header_gap = 10.0 * u;
-    let key_gap = 7.0 * u;
-    let key_h = 48.0 * u;
-    let bottom_margin = 30.0 * u;
-    let kb_w = (w - 16.0 * u)
-        .min(1040.0 * u)
-        .max(320.0 * u)
-        .min(w - 8.0 * u);
-    let inner_w = kb_w - 2.0 * pad;
+    // Enlarged virtual keyboard: 90% of the negotiated native output width, with all keys
+    // and labels scaled uniformly by `ku`. Clamp down only if it would exceed screen height.
+    let kb_w = (w * 0.90).max(320.0 * u).min(w - 8.0 * u);
     let rows = ROWS.len() as f32;
-    let kb_h = pad + header_h + header_gap + rows * key_h + (rows - 1.0) * key_gap + pad;
+    let kb_h_for = |ku: f32| -> f32 {
+        let pad = 16.0 * ku;
+        let header_h = 32.0 * ku;
+        let header_gap = 10.0 * ku;
+        let key_gap = 7.0 * ku;
+        let key_h = 48.0 * ku;
+        2.0 * pad + header_h + header_gap + rows * key_h + (rows - 1.0) * key_gap
+    };
+    let mut ku = kb_w / KEYBOARD_REF_W;
+    let max_kb_h = h * 0.92;
+    if kb_h_for(ku) > max_kb_h {
+        ku *= max_kb_h / kb_h_for(ku);
+    }
+
+    let pad = 16.0 * ku;
+    let header_h = 32.0 * ku;
+    let header_gap = 10.0 * ku;
+    let key_gap = 7.0 * ku;
+    let key_h = 48.0 * ku;
+    let bottom_margin = 30.0 * ku;
+    let inner_w = kb_w - 2.0 * pad;
+    let kb_h = kb_h_for(ku);
     let x = (w - kb_w) * 0.5;
     let y = (h - kb_h - bottom_margin).max(6.0 * u);
     let rect = RectF::new(x, y, kb_w, kb_h);
@@ -522,6 +560,7 @@ fn build_keyboard(_p: &LayoutParams, w: f32, h: f32, u: f32) -> KeyboardLayout {
     }
 
     KeyboardLayout {
+        scale: ku,
         rect,
         inner,
         header_rect,

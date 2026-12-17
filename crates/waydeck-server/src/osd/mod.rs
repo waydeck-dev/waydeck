@@ -801,6 +801,63 @@ mod tests {
     }
 
     #[test]
+    fn main_panel_is_full_height_two_fifths_width_and_scales_with_native_resolution() {
+        for (w, h) in [(2560u32, 1664u32), (1920, 1080), (1280, 720)] {
+            let mut osd = OsdState::new(w, h);
+            click_button(&mut osd);
+            let layout = osd.layout();
+            let panel = layout.main_panel.expect("main panel");
+            assert!(
+                (panel.rect.w - w as f32 * 0.4).abs() < 0.5,
+                "panel width must be 2/5 of native width: {} vs {}",
+                panel.rect.w,
+                w as f32 * 0.4
+            );
+            assert!(
+                (panel.rect.h - h as f32).abs() < 0.5,
+                "panel height must cover full screen"
+            );
+            assert!(panel.rect.y.abs() < 0.5);
+            assert!(panel.rect.x >= -0.5 && panel.rect.right() <= w as f32 + 0.5);
+            // Stats must stay inside the panel vertically.
+            assert!(panel.stats_rect.bottom() <= h as f32);
+            // Scale must grow with the negotiated resolution (text & controls scale together).
+            let expected = (w as f32 * 0.4 / layout::MAIN_PANEL_REF_W)
+                .min(h as f32 * 0.96 / layout::MAIN_PANEL_REF_H);
+            assert!((panel.scale - expected).abs() < 1e-3);
+        }
+        let s1 = {
+            let mut o = OsdState::new(1280, 720);
+            click_button(&mut o);
+            o.layout().main_panel.unwrap().scale
+        };
+        let s2 = {
+            let mut o = OsdState::new(2560, 1664);
+            click_button(&mut o);
+            o.layout().main_panel.unwrap().scale
+        };
+        assert!(s2 > s1 * 1.9, "scale should scale ~2x with native width");
+    }
+
+    #[test]
+    fn virtual_keyboard_is_enlarged_and_proportional() {
+        let mut osd = OsdState::new(2560, 1664);
+        click_button(&mut osd);
+        let kb_btn = osd.layout().main_panel.as_ref().unwrap().keyboard_btn;
+        let _ = osd.pointer_button(0, true, kb_btn.x + 10.0, kb_btn.y + 10.0);
+        let _ = osd.pointer_button(0, false, kb_btn.x + 10.0, kb_btn.y + 10.0);
+        let kb = osd.layout().keyboard.expect("keyboard");
+        assert!((kb.rect.w - 2560.0 * 0.90).abs() < 0.5);
+        assert!(kb.rect.bottom() <= 1664.0);
+        assert!(
+            kb.scale > 2.0,
+            "keyboard must be enlarged at native 2560x1664"
+        );
+        let last_key_bottom = kb.keys.iter().map(|k| k.rect.bottom()).fold(0.0, f32::max);
+        assert!(last_key_bottom <= kb.rect.bottom());
+    }
+
+    #[test]
     fn screen_resize_keeps_button_geometry_valid() {
         let mut osd = new_osd();
         osd.on_screen_resize(1280, 832);
