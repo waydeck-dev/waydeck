@@ -227,19 +227,20 @@ vec3 apply_cursor(vec3 rgb, uint x, uint y) {
 }
 
 // Blends the premultiplied SDR UI overlay over the already color-converted frame.
-// For HDR10 PQ output the UI color is mapped into BT.2020 PQ anchored at 203-nit white.
+//
+// In HDR10 PQ output, a physical 203-nit SDR-reference white maps to PQ ~0.58, which
+// clients tone-map to mid-gray (~0.69) while HDR game highlights reach near-white. The UI
+// is authored in display space, so treating its sRGB code values directly as PQ code
+// values preserves the designed contrast: white UI -> full PQ code (bright white after
+// client tone-mapping), dark panel background -> low PQ code (still dark), instead of
+// crushing every glyph to dim gray.
 vec3 apply_overlay(vec3 rgb, float u, float v) {
     vec4 ov = textureLod(overlay_tex, vec2(u, v), 0.0);
     if (ov.a <= 0.0) {
         return rgb;
     }
-    vec3 ui_rgb = ov.rgb / max(ov.a, 1e-5);
-    if (pc.color_mode == 3u) {
-        vec3 lin709 = srgb_to_linear(clamp(ui_rgb, 0.0, 1.0));
-        vec3 lin2020 = max(bt709_to_bt2020(lin709), vec3(0.0));
-        ui_rgb = linear_to_pq(lin2020 * (203.0 / 10000.0));
-    }
-    return ui_rgb * ov.a + rgb * (1.0 - ov.a);
+    vec3 ui = clamp(ov.rgb / max(ov.a, 1e-5), 0.0, 1.0);
+    return ui * ov.a + rgb * (1.0 - ov.a);
 }
 
 vec3 fetch_rgb(uint x, uint y) {

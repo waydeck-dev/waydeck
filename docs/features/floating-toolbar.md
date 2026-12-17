@@ -159,3 +159,5 @@ Moonlight Client ──视频/输入──▶ waydeck-server
 2. **UI 自身抗量化**（`osd/render.rs`）：优先加载 Noto Sans CJK Bold / DejaVu Sans Bold 粗体字形；主面板与虚拟键盘改为完全不透明实色底；描边、分隔线、键帽边界加粗并提高对比度，次要文字与提示字号同步增大。
 
 验证：`cargo test --workspace` 全绿（新增 `osd_boost_*`、`panel_open_tracks_expanded_state`、`rendered_panel_has_opaque_background_and_bold_bright_text` 单测）；1920×1080 渲染预览确认粗体文字、不透明底与键帽边界清晰，无裁切或错位。
+
+**HDR10 文字发灰修复（同日）**：实机发现 HDR10 PQ（`P010Bt2020`）串流下游戏清晰而 OSD 文字发灰发虚。根因是 `draw_text` 写预乘 RGBA 时 alpha 通道漏乘 255（文字 alpha 仅 1/255），SDR 下被着色器反预乘/再预乘抵消、HDR 分支则将其暴露；且 203-nit SDR 参考白映射到 PQ ≈0.58 相对 HDR 游戏高光偏暗。修复 `draw_text` 的 alpha 计算，并让 `apply_overlay` 在 HDR 下以显示空间码值直接叠加 UI；详见 `docs/bugs/2026-12-18-hdr-osd-text-washed-out.md`。

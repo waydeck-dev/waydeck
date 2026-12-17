@@ -7,3 +7,4 @@
 - [2026-12-17 串流输出被卡在 ~32 FPS，且串流中切换分辨率档位后服务端停止出帧](2026-12-17-streaming-32fps-pacer-and-dmabuf-linear-resize.md)
 - [2026-12-17 XWayland 游戏黑屏：Smithay `sequences_to_ignore` 吞掉所有 X11 事件](2026-12-17-xwayland-black-screen-smithay-sequence-ignore.md)
 - [2026-12-17 串流游戏内手柄无输入：Wine `winedevice` 未枚举虚拟 Xbox 360 手柄（非 GameSir 协议问题）](2026-12-17-wine-virtual-gamepad-enumeration-missing.md)
+- [2026-12-18 HDR10 串流下 OSD 控件文字发灰发虚：文字预乘 alpha 漏乘 255 + 203-nit PQ 映射压暗 UI](2026-12-18-hdr-osd-text-washed-out.md)

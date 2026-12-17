@@ -825,7 +825,14 @@ mod tests {
         let total = pixels.len();
         let opaque = pixels.clone().filter(|p| p[3] == 255).count();
         let bright = pixels
+            .clone()
             .filter(|p| p[3] == 255 && p[0] > 240 && p[1] > 240 && p[2] > 240)
+            .count();
+        // Premultiplied RGBA invariant: alpha must never be smaller than the brightest
+        // RGB channel. White text with alpha=1 is hidden in SDR (unpremultiply and
+        // re-premultiply cancel out) but collapses glyph contrast in the HDR10 PQ path.
+        let invalid_premul = pixels
+            .filter(|p| (p[3] as i32) + 2 < p[0].max(p[1]).max(p[2]) as i32)
             .count();
         // Main panel covers 2/5 of the full-height canvas; allow for rounded corners/shadow.
         assert!(
@@ -835,6 +842,10 @@ mod tests {
         assert!(
             bright > 200,
             "bold bright text must survive quantization: {bright} bright pixels"
+        );
+        assert_eq!(
+            invalid_premul, 0,
+            "overlay pixels must be validly premultiplied"
         );
     }
 

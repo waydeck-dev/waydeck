@@ -257,7 +257,8 @@ fn draw_text(
                     buf[idx] = (sr + buf[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
                     buf[idx + 1] = (sg + buf[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
                     buf[idx + 2] = (sb + buf[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                    buf[idx + 3] = (ca * a + buf[idx + 3] as f32 * inv)
+                    // Alpha is stored in 0..255 like the RGB channels; `ca` is 0..1.
+                    buf[idx + 3] = (ca * 255.0 * a + buf[idx + 3] as f32 * inv)
                         .round()
                         .clamp(0.0, 255.0) as u8;
                 });
