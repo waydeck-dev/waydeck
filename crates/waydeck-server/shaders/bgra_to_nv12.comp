@@ -226,20 +226,22 @@ vec3 apply_cursor(vec3 rgb, uint x, uint y) {
     return rgb;
 }
 
-// Blends the premultiplied SDR UI overlay over the already color-converted frame.
+// Blends the premultiplied UI overlay over the already color-converted frame.
 //
-// In HDR10 PQ output, a physical 203-nit SDR-reference white maps to PQ ~0.58, which
-// clients tone-map to mid-gray (~0.69) while HDR game highlights reach near-white. The UI
-// is authored in display space, so treating its sRGB code values directly as PQ code
-// values preserves the designed contrast: white UI -> full PQ code (bright white after
-// client tone-mapping), dark panel background -> low PQ code (still dark), instead of
-// crushing every glyph to dim gray.
+// The UI is authored in display sRGB code values (soft white-green surfaces, deep green
+// ink). For HDR10 PQ output we inject those display values as PQ codes scaled to the
+// 203-nit SDR reference white (SDR_WHITE_PQ ~= 0.58): a linear scale preserves the
+// authored contrast ratio while keeping light surfaces at a comfortable brightness
+// instead of clipping to full-code (10,000-nit) glare, and matches the software cursor.
 vec3 apply_overlay(vec3 rgb, float u, float v) {
     vec4 ov = textureLod(overlay_tex, vec2(u, v), 0.0);
     if (ov.a <= 0.0) {
         return rgb;
     }
     vec3 ui = clamp(ov.rgb / max(ov.a, 1e-5), 0.0, 1.0);
+    if (pc.color_mode == 3u) {
+        ui *= SDR_WHITE_PQ;
+    }
     return ui * ov.a + rgb * (1.0 - ov.a);
 }
 

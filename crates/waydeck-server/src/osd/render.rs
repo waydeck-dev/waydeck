@@ -83,15 +83,20 @@ fn rgb(r: u8, g: u8, b: u8, a: f32) -> Color {
     Color::from_rgba8(r, g, b, (a * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
-/// High-contrast palette: flat opaque fills and bright foregrounds resist 4:2:0 chroma
-/// subsampling and coarse quantization at low game bitrates.
-const C_TEXT: (u8, u8, u8) = (255, 255, 255);
-const C_SECONDARY: (u8, u8, u8) = (202, 212, 228);
-const C_MUTED: (u8, u8, u8) = (172, 184, 204);
-const C_ACCENT: (u8, u8, u8) = (108, 166, 255);
-const C_GOOD: (u8, u8, u8) = (104, 232, 172);
-const C_WARN: (u8, u8, u8) = (255, 206, 112);
-const C_BAD: (u8, u8, u8) = (255, 128, 128);
+/// Soft white + green palette. Authored in display sRGB code values: light opaque
+/// surfaces with deep forest-green ink and mid-luminance green accents. In HDR10 PQ
+/// output the shader scales these display values to a comfortable ~200-nit ceiling,
+/// so neither full-code white nor saturated blue glare next to HDR game highlights.
+const C_TEXT: (u8, u8, u8) = (24, 58, 40);
+const C_SECONDARY: (u8, u8, u8) = (58, 92, 72);
+const C_MUTED: (u8, u8, u8) = (96, 126, 106);
+const C_ACCENT: (u8, u8, u8) = (52, 152, 92);
+const C_GOOD: (u8, u8, u8) = (34, 132, 76);
+const C_WARN: (u8, u8, u8) = (166, 112, 22);
+const C_BAD: (u8, u8, u8) = (188, 62, 62);
+const C_SURFACE: (u8, u8, u8) = (238, 244, 236);
+const C_SURFACE_ALT: (u8, u8, u8) = (230, 239, 228);
+const C_ON_ACCENT: (u8, u8, u8) = (255, 255, 255);
 
 fn solid(color: Color) -> Paint<'static> {
     let mut p = Paint::default();
@@ -312,13 +317,13 @@ fn draw_shadow_rect(pm: &mut PixmapMut, r: RectF, radius: f32, u: f32) {
         pm,
         RectF::new(r.x - 6.0 * u, r.y + 8.0 * u, r.w + 12.0 * u, r.h + 8.0 * u),
         radius + 6.0 * u,
-        rgb(0, 0, 0, 0.16),
+        rgb(16, 40, 26, 0.12),
     );
     fill_round_rect(
         pm,
         RectF::new(r.x - 3.0 * u, r.y + 4.0 * u, r.w + 6.0 * u, r.h + 4.0 * u),
         radius + 3.0 * u,
-        rgb(0, 0, 0, 0.20),
+        rgb(16, 40, 26, 0.16),
     );
 }
 
@@ -335,26 +340,26 @@ fn draw_button(pm: &mut PixmapMut, w: u32, h: u32, layout: &UiLayout, state: &Os
         cx,
         cy + 2.0 * layout.u,
         r + 12.0 * layout.u,
-        rgb(0, 0, 0, 0.10 * a),
+        rgb(16, 40, 26, 0.08 * a),
     );
     fill_circle(
         pm,
         cx,
         cy + 1.5 * layout.u,
         r + 6.0 * layout.u,
-        rgb(0, 0, 0, 0.16 * a),
+        rgb(16, 40, 26, 0.14 * a),
     );
 
     let bg = if active {
-        rgb(30, 38, 54, 0.96 * a)
+        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.96 * a)
     } else {
-        rgb(21, 25, 34, 0.92 * a)
+        rgb(C_SURFACE.0, C_SURFACE.1, C_SURFACE.2, 0.94 * a)
     };
     fill_circle(pm, cx, cy, r, bg);
     let border = if active {
-        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 1.0 * a)
+        rgb(C_ON_ACCENT.0, C_ON_ACCENT.1, C_ON_ACCENT.2, 0.90 * a)
     } else {
-        rgb(255, 255, 255, 0.42 * a)
+        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.85 * a)
     };
     if let Some(circle) = PathBuilder::from_circle(cx, cy, r - 1.4 * layout.u) {
         let stroke = Stroke {
@@ -373,8 +378,16 @@ fn draw_button(pm: &mut PixmapMut, w: u32, h: u32, layout: &UiLayout, state: &Os
     // "Tune / sliders" glyph: three horizontal tracks with accent knobs.
     let half = r * 0.52;
     let lw = (r * 0.13).max(2.2);
-    let track = rgb(255, 255, 255, 0.96 * a);
-    let knob = rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 1.0 * a);
+    let track = if active {
+        rgb(C_ON_ACCENT.0, C_ON_ACCENT.1, C_ON_ACCENT.2, 0.96 * a)
+    } else {
+        rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2, 0.88 * a)
+    };
+    let knob = if active {
+        rgb(C_TEXT.0, C_TEXT.1, C_TEXT.2, 1.0 * a)
+    } else {
+        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 1.0 * a)
+    };
     let ys = [cy - r * 0.36, cy, cy + r * 0.36];
     let knob_x = [cx + half * 0.42, cx - half * 0.45, cx + half * 0.08];
     for i in 0..3 {
@@ -397,8 +410,19 @@ fn draw_main_panel(
 ) {
     let radius = 18.0 * u;
     draw_shadow_rect(pm, panel.rect, radius, u);
-    fill_round_rect(pm, panel.rect, radius, rgb(14, 17, 24, 1.0));
-    stroke_round_rect(pm, panel.rect, radius, rgb(255, 255, 255, 0.28), 2.0 * u);
+    fill_round_rect(
+        pm,
+        panel.rect,
+        radius,
+        rgb(C_SURFACE.0, C_SURFACE.1, C_SURFACE.2, 1.0),
+    );
+    stroke_round_rect(
+        pm,
+        panel.rect,
+        radius,
+        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.55),
+        2.2 * u,
+    );
 
     // Title row.
     let title_size = 23.0 * u;
@@ -465,16 +489,16 @@ fn draw_main_panel(
             pm,
             kb,
             kb_radius,
-            rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.22),
+            rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.20),
         );
     } else {
-        fill_round_rect(pm, kb, kb_radius, rgb(255, 255, 255, 0.06));
+        fill_round_rect(pm, kb, kb_radius, rgb(255, 255, 255, 0.78));
     }
     stroke_round_rect(
         pm,
         kb,
         kb_radius,
-        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.80),
+        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.72),
         2.0 * u,
     );
     // Keyboard glyph.
@@ -483,12 +507,24 @@ fn draw_main_panel(
     let icon_x = kb.x + 16.0 * u;
     let icon_y = kb.y + (kb.h - icon_h) * 0.5;
     let icon_rect = RectF::new(icon_x, icon_y, icon_w, icon_h);
-    stroke_round_rect(pm, icon_rect, 4.0 * u, rgb(170, 205, 255, 0.98), 2.2 * u);
+    stroke_round_rect(
+        pm,
+        icon_rect,
+        4.0 * u,
+        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.98),
+        2.2 * u,
+    );
     for row in 0..2 {
         for col in 0..4 {
             let dx = icon_x + (5.0 + col as f32 * 5.0) * u;
             let dy = icon_y + (5.5 + row as f32 * 4.5) * u;
-            fill_circle(pm, dx, dy, 1.5 * u, rgb(210, 226, 255, 0.98));
+            fill_circle(
+                pm,
+                dx,
+                dy,
+                1.5 * u,
+                rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.95),
+            );
         }
     }
     let kb_label_size = 18.0 * u;
@@ -556,7 +592,7 @@ fn draw_main_panel(
                 panel.stats_rect.right(),
                 sep_y,
                 1.5 * u,
-                rgb(255, 255, 255, 0.18),
+                rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.26),
             );
         }
     }
@@ -574,23 +610,30 @@ fn draw_chip(pm: &mut PixmapMut, w: u32, h: u32, u: f32, state: &OsdState, chip:
             pm,
             chip.rect,
             radius,
-            rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.95),
+            rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.98),
         );
     } else if hovered {
-        fill_round_rect(pm, chip.rect, radius, rgb(255, 255, 255, 0.16));
+        fill_round_rect(
+            pm,
+            chip.rect,
+            radius,
+            rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.18),
+        );
     } else {
-        fill_round_rect(pm, chip.rect, radius, rgb(255, 255, 255, 0.075));
+        fill_round_rect(pm, chip.rect, radius, rgb(255, 255, 255, 0.82));
     }
     if !chip.active {
-        stroke_round_rect(pm, chip.rect, radius, rgb(255, 255, 255, 0.24), 1.6 * u);
+        stroke_round_rect(
+            pm,
+            chip.rect,
+            radius,
+            rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.34),
+            1.6 * u,
+        );
     }
     let size = 17.5 * u;
     let baseline = chip.rect.y + chip.rect.h * 0.5 + size * 0.36;
-    let color = if chip.active {
-        (255u8, 255u8, 255u8)
-    } else {
-        C_TEXT
-    };
+    let color = if chip.active { C_ON_ACCENT } else { C_TEXT };
     let text = fit_text(chip.label, size, chip.rect.w - 10.0 * u);
     draw_text(
         pm.data_mut(),
@@ -662,8 +705,19 @@ fn draw_keyboard(
 ) {
     let radius = 18.0 * u;
     draw_shadow_rect(pm, kb.rect, radius, u);
-    fill_round_rect(pm, kb.rect, radius, rgb(12, 15, 22, 1.0));
-    stroke_round_rect(pm, kb.rect, radius, rgb(255, 255, 255, 0.28), 2.0 * u);
+    fill_round_rect(
+        pm,
+        kb.rect,
+        radius,
+        rgb(C_SURFACE_ALT.0, C_SURFACE_ALT.1, C_SURFACE_ALT.2, 1.0),
+    );
+    stroke_round_rect(
+        pm,
+        kb.rect,
+        radius,
+        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.55),
+        2.2 * u,
+    );
 
     let header_size = 18.0 * u;
     let header_base = kb.header_rect.y + kb.header_rect.h * 0.74;
@@ -702,27 +756,27 @@ fn draw_keyboard(
         let r = kl.rect;
 
         let (bg, fg) = if pressed {
-            (
-                rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.98),
-                (255, 255, 255),
-            )
+            (rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.98), C_ON_ACCENT)
         } else if sticky_shift {
-            (
-                rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.85),
-                (255, 255, 255),
-            )
+            (rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.88), C_ON_ACCENT)
         } else if hovered {
-            (rgb(255, 255, 255, 0.18), C_TEXT)
+            (rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.24), C_TEXT)
         } else {
             match def.kind {
-                KeyKind::Char => (rgb(255, 255, 255, 0.16), C_TEXT),
-                _ => (rgb(255, 255, 255, 0.11), C_SECONDARY),
+                KeyKind::Char => (rgb(255, 255, 255, 0.92), C_TEXT),
+                _ => (rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.12), C_SECONDARY),
             }
         };
         let key_radius = 8.0 * u;
         fill_round_rect(pm, r, key_radius, bg);
         if !pressed && !sticky_shift {
-            stroke_round_rect(pm, r, key_radius, rgb(255, 255, 255, 0.24), 1.6 * u);
+            stroke_round_rect(
+                pm,
+                r,
+                key_radius,
+                rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.32),
+                1.6 * u,
+            );
         }
         if def.kind == KeyKind::Shift && state.shift_on {
             fill_circle(
@@ -730,7 +784,7 @@ fn draw_keyboard(
                 r.right() - 7.0 * u,
                 r.y + 7.0 * u,
                 2.6 * u,
-                rgb(255, 255, 255, 0.95),
+                rgb(C_ON_ACCENT.0, C_ON_ACCENT.1, C_ON_ACCENT.2, 0.98),
             );
         }
 

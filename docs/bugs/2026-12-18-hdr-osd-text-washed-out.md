@@ -30,3 +30,7 @@ Moonlight 以 `P010Bt2020`（`hdr=true`）串流时，游戏画面清晰锐利�
 
 - 新增单元测试 `rendered_panel_has_opaque_background_and_bold_bright_text` 中的预乘不变量断言（`alpha >= max(R,G,B) - 2`），`cargo test --workspace` 全绿。
 - 用 `VideoEncoder` 分别以 `P010Bt2020`（HDR10 PQ）与 `Nv12FullBt601`（SDR）编码 OSD 帧并 FFmpeg 解码：HDR 下标题与高亮按钮文字恢复纯白锐利、暗底保持深色，SDR 无回归。
+
+## 后续：白绿配色与 HDR 眩光（同日）
+
+修复 alpha 后实机反馈黑蓝配色（深黑底 + 满码值白字 + 高饱和亮蓝）在 HDR 游戏高光旁过于晃眼。随后将 OSD 改为柔和白绿配色（浅白绿底 + 深墨绿字 + 中等亮度绿强调），并让 `apply_overlay` 在 HDR10 PQ 分支对 UI 显示码值做线性缩放 `ui *= SDR_WHITE_PQ`（约 0.58，203-nit 上限，与软件光标一致）——与最初被移除的「sRGB→线性→BT.2020→PQ 映射」不同，线性码值缩放不会抬亮暗部，因此既保住文字对比度，又消除了满码值白板眩光。详见 `docs/features/floating-toolbar.md` 第八节。

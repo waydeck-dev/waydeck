@@ -817,19 +817,29 @@ mod tests {
     }
 
     #[test]
-    fn rendered_panel_has_opaque_background_and_bold_bright_text() {
+    fn rendered_panel_has_opaque_white_green_palette_and_valid_premul() {
         let mut osd = new_osd();
         click_button(&mut osd);
         let frame = osd.next_overlay_frame().expect("menu frame");
         let pixels = frame.pixels.chunks_exact(4);
         let total = pixels.len();
         let opaque = pixels.clone().filter(|p| p[3] == 255).count();
-        let bright = pixels
+        let light_surface = pixels
             .clone()
-            .filter(|p| p[3] == 255 && p[0] > 240 && p[1] > 240 && p[2] > 240)
+            .filter(|p| p[3] == 255 && p[0] > 225 && p[1] > 230 && p[2] > 220)
+            .count();
+        let dark_green_ink = pixels
+            .clone()
+            .filter(|p| p[3] == 255 && p[0] < 80 && p[1] < 110 && p[2] < 90)
+            .count();
+        let green_accent = pixels
+            .clone()
+            .filter(|p| {
+                p[3] == 255 && p[1] as i32 > p[0] as i32 + 40 && p[1] as i32 > p[2] as i32 + 20
+            })
             .count();
         // Premultiplied RGBA invariant: alpha must never be smaller than the brightest
-        // RGB channel. White text with alpha=1 is hidden in SDR (unpremultiply and
+        // RGB channel. Text alpha=1/255 is hidden in SDR (unpremultiply and
         // re-premultiply cancel out) but collapses glyph contrast in the HDR10 PQ path.
         let invalid_premul = pixels
             .filter(|p| (p[3] as i32) + 2 < p[0].max(p[1]).max(p[2]) as i32)
@@ -840,8 +850,16 @@ mod tests {
             "panel background must be fully opaque: {opaque}/{total}"
         );
         assert!(
-            bright > 200,
-            "bold bright text must survive quantization: {bright} bright pixels"
+            light_surface * 3 > total,
+            "panel surface must be soft light white-green: {light_surface}/{total}"
+        );
+        assert!(
+            dark_green_ink > 200,
+            "bold dark-green text must survive quantization: {dark_green_ink} ink pixels"
+        );
+        assert!(
+            green_accent > 200,
+            "green accents must be present: {green_accent} accent pixels"
         );
         assert_eq!(
             invalid_premul, 0,

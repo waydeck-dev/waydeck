@@ -122,7 +122,7 @@ Moonlight Client ──视频/输入──▶ waydeck-server
 
 - **模块**：`crates/waydeck-server/src/osd/`（`mod.rs` 状态机与输入路由、`layout.rs` 布局/热区、`render.rs` 渲染、`keyboard.rs` 键盘布局）。
 - **合成器**：`CompositorConfig::enable_osd` + `HeadlessCompositorHandle::osd()`；`handle_input` 先经 OSD 判定，被消费的事件不转发给游戏；独立 `osd_pointer` 在相对指针锁定时仍可移动，悬停按钮时临时显示软件光标；虚拟键盘通过 `send_key_raw` 注入 `wl_seat`。
-- **编码**：`shaders/bgra_to_nv12.comp` 新增 `binding = 3` 覆盖纹理与 `overlay_on`；`VulkanZeroCopyEncoder` 维护覆盖纹理 + 暂存缓冲，在编码命令缓冲内完成上传/布局转换，仅上传脏矩形；HDR10 PQ 输出把 UI 颜色映射到 BT.2020 PQ（203 nit 参考白）。
+- **编码**：`shaders/bgra_to_nv12.comp` 新增 `binding = 3` 覆盖纹理与 `overlay_on`；`VulkanZeroCopyEncoder` 维护覆盖纹理 + 暂存缓冲，在编码命令缓冲内完成上传/布局转换，仅上传脏矩形；HDR10 PQ 输出把 UI 显示码值线性缩放到 203-nit SDR 参考白（PQ ≈ 0.58）上限，保持设计对比度并避免满码值刺眼。
 - **会话**：OSD 动作转成 `WebCommand::UpdateConfig` 走与 WebUI/MCP 相同的热更新路径；250ms 遥测窗口统计实测码率/帧率/宿主管线延迟/3 秒丢包事件并推送 `OsdStats`；应用静止时按需触发重绘唤醒（`request_repaint`）；新会话自动复位为停靠折叠态；编码器重建后重新推送整幅覆盖层。
 - **CLI**：`--no-osd` 关闭。
 
@@ -158,6 +158,14 @@ Moonlight Client ──视频/输入──▶ waydeck-server
    - 与 ABR 回退/恢复、WebUI/MCP 热更新叠加而不互相覆盖；OSD 统计中「目标码率」显示当前生效值。
 2. **UI 自身抗量化**（`osd/render.rs`）：优先加载 Noto Sans CJK Bold / DejaVu Sans Bold 粗体字形；主面板与虚拟键盘改为完全不透明实色底；描边、分隔线、键帽边界加粗并提高对比度，次要文字与提示字号同步增大。
 
-验证：`cargo test --workspace` 全绿（新增 `osd_boost_*`、`panel_open_tracks_expanded_state`、`rendered_panel_has_opaque_background_and_bold_bright_text` 单测）；1920×1080 渲染预览确认粗体文字、不透明底与键帽边界清晰，无裁切或错位。
+验证：`cargo test --workspace` 全绿（新增 `osd_boost_*`、`panel_open_tracks_expanded_state`、`rendered_panel_has_opaque_white_green_palette_and_valid_premul` 单测）；1920×1080 渲染预览确认粗体文字、不透明底与键帽边界清晰，无裁切或错位。
 
 **HDR10 文字发灰修复（同日）**：实机发现 HDR10 PQ（`P010Bt2020`）串流下游戏清晰而 OSD 文字发灰发虚。根因是 `draw_text` 写预乘 RGBA 时 alpha 通道漏乘 255（文字 alpha 仅 1/255），SDR 下被着色器反预乘/再预乘抵消、HDR 分支则将其暴露；且 203-nit SDR 参考白映射到 PQ ≈0.58 相对 HDR 游戏高光偏暗。修复 `draw_text` 的 alpha 计算，并让 `apply_overlay` 在 HDR 下以显示空间码值直接叠加 UI；详见 `docs/bugs/2026-12-18-hdr-osd-text-washed-out.md`。
+
+### 八、白绿配色与 HDR 舒适亮度（2026-12-18）
+
+原黑蓝配色（深黑底 + 满码值白字 + 高饱和亮蓝）在 HDR10 PQ 下与游戏高光相邻时过于刺眼。改为柔和白绿配色：
+
+- `osd/render.rs`：面板/键盘改为浅白绿不透明底（`C_SURFACE` / `C_SURFACE_ALT`），文字改为深墨绿（`C_TEXT` / `C_SECONDARY` / `C_MUTED`），强调色与高亮按钮/键帽改为中等亮度叶绿色（`C_ACCENT` / `C_GOOD`），绿底上用柔白字（`C_ON_ACCENT`）；警告/较差状态使用浅底可读的琥珀与暗红。
+- `shaders/bgra_to_nv12.comp`：`apply_overlay` 在 HDR10 PQ 分支对 UI 显示码值做线性缩放 `ui *= SDR_WHITE_PQ`（≈0.58，203-nit 上限，与软件光标亮度一致）。线性缩放保留原设计对比度，避免 gamma/PQ 曲线转换压亮暗部，同时消除满码值白板眩光。
+- 测试改为断言浅白绿不透明底、深绿文字与绿色强调同时存在，并保留预乘 RGBA 不变量校验；用真实 `VideoEncoder` + FFmpeg 解码分别验证 SDR / HDR10 PQ 双路径的主菜单与虚拟键盘，白绿配色清晰、高亮绿底白字柔和可读、无裁切错位。
