@@ -8,6 +8,7 @@ use tracing::debug;
 
 use crate::compositor::SurfaceColorSpace;
 use crate::encode::{ffi, DmabufDescriptor, EncoderConfig, VulkanDeviceInfo};
+use crate::osd::OverlayFrame;
 
 const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
@@ -107,6 +108,7 @@ struct BgraToYuvPush {
     src_format: u32,
     src_stride: u32,
     src_offset: u32,
+    overlay_on: u32,
 }
 
 fn linear_format_mode(fourcc: u32) -> u32 {
@@ -317,6 +319,177 @@ struct ShmStaging {
     img_layout: vk::ImageLayout,
 }
 
+/// Full-canvas RGBA8 overlay texture (server OSD) + host-visible staging buffer.
+struct OverlayTexture {
+    width: u32,
+    height: u32,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    staging_buf: vk::Buffer,
+    staging_mem: vk::DeviceMemory,
+    staging_mapped: *mut u8,
+    staging_size: u64,
+    /// Image must be cleared to transparent before the next partial upload.
+    pending_full_clear: bool,
+}
+
+// SAFETY: only touched by the single encoding thread that owns the encoder.
+unsafe impl Send for OverlayTexture {}
+
+fn pick_memory_type(
+    instance: &ash::Instance,
+    phys_dev: vk::PhysicalDevice,
+    type_bits: u32,
+    required: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    let props = unsafe { instance.get_physical_device_memory_properties(phys_dev) };
+    (0..props.memory_type_count).find(|&i| {
+        (type_bits & (1 << i)) != 0
+            && props.memory_types[i as usize]
+                .property_flags
+                .contains(required)
+    })
+}
+
+fn create_overlay_texture(
+    device: &ash::Device,
+    instance: &ash::Instance,
+    phys_dev: vk::PhysicalDevice,
+    width: u32,
+    height: u32,
+) -> Result<OverlayTexture> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let image = unsafe {
+        device.create_image(
+            &vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED),
+            None,
+        )
+    }
+    .context("vkCreateImage(OSD overlay) failed")?;
+    let ireq = unsafe { device.get_image_memory_requirements(image) };
+    let itype = pick_memory_type(
+        instance,
+        phys_dev,
+        ireq.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )
+    .or_else(|| pick_memory_type(instance, phys_dev, ireq.memory_type_bits, vk::MemoryPropertyFlags::empty()))
+    .ok_or_else(|| anyhow!("no compatible memory type for OSD overlay image"))?;
+    let memory = match unsafe {
+        device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(ireq.size)
+                .memory_type_index(itype),
+            None,
+        )
+    } {
+        Ok(m) => m,
+        Err(e) => {
+            unsafe { device.destroy_image(image, None) };
+            return Err(e).context("vkAllocateMemory(OSD overlay) failed");
+        }
+    };
+    unsafe { device.bind_image_memory(image, memory, 0) }?;
+    let view = match unsafe {
+        device.create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }),
+            None,
+        )
+    } {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            return Err(e).context("vkCreateImageView(OSD overlay) failed");
+        }
+    };
+
+    // Staging buffer sized for the full dirty rectangle (worst case: whole canvas).
+    let staging_size = (width as u64) * (height as u64) * 4;
+    let staging_buf = unsafe {
+        device.create_buffer(
+            &vk::BufferCreateInfo::default()
+                .size(staging_size)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE),
+            None,
+        )
+    }?;
+    let breq = unsafe { device.get_buffer_memory_requirements(staging_buf) };
+    let btype = pick_memory_type(
+        instance,
+        phys_dev,
+        breq.memory_type_bits,
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    )
+    .or_else(|| pick_memory_type(instance, phys_dev, breq.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE))
+    .ok_or_else(|| anyhow!("no host-visible memory type for OSD staging buffer"))?;
+    let staging_mem = unsafe {
+        device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(breq.size)
+                .memory_type_index(btype),
+            None,
+        )
+    }?;
+    unsafe { device.bind_buffer_memory(staging_buf, staging_mem, 0) }?;
+    let staging_mapped = unsafe {
+        device.map_memory(staging_mem, 0, staging_size, vk::MemoryMapFlags::empty())
+    }? as *mut u8;
+
+    Ok(OverlayTexture {
+        width,
+        height,
+        image,
+        memory,
+        view,
+        staging_buf,
+        staging_mem,
+        staging_mapped,
+        staging_size,
+        pending_full_clear: true,
+    })
+}
+
+fn destroy_overlay_texture(device: &ash::Device, tex: OverlayTexture) {
+    unsafe {
+        device.unmap_memory(tex.staging_mem);
+        device.destroy_buffer(tex.staging_buf, None);
+        device.free_memory(tex.staging_mem, None);
+        device.destroy_image_view(tex.view, None);
+        device.destroy_image(tex.image, None);
+        device.free_memory(tex.memory, None);
+    }
+}
+
 pub struct VulkanZeroCopyEncoder {
     cfg: EncoderConfig,
     gpu_name: String,
@@ -325,6 +498,11 @@ pub struct VulkanZeroCopyEncoder {
     is_p010: bool,
     color_mode: u32,
     cursor_pos: (i32, i32),
+    overlay: OverlayTexture,
+    overlay_has_content: bool,
+    overlay_pending_frame: Option<OverlayFrame>,
+    /// Dirty rectangle `[x, y, w, h]` staged for upload in the next command buffer.
+    overlay_upload: Option<[u32; 4]>,
 
     avvk_ctx: *mut c_void,
     hw_dev_raw: *mut c_void,
@@ -530,7 +708,7 @@ impl VulkanZeroCopyEncoder {
                     .descriptor_count(8),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .descriptor_count(4),
+                    .descriptor_count(8),
             ];
             let dp_ci = vk::DescriptorPoolCreateInfo::default()
                 .max_sets(6)
@@ -594,6 +772,11 @@ impl VulkanZeroCopyEncoder {
                     .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
             ];
             let conv_dsl = unsafe {
                 device.create_descriptor_set_layout(
@@ -638,6 +821,11 @@ impl VulkanZeroCopyEncoder {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(2)
                     .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE),
             ];
@@ -713,6 +901,35 @@ impl VulkanZeroCopyEncoder {
             }
         };
 
+        // Placeholder 1x1 transparent overlay texture so binding 3 is always valid for the
+        // shader's static sampler declaration (real frames recreate it to output size).
+        let overlay = match create_overlay_texture(&device, &instance, phys_dev, 1, 1) {
+            Ok(t) => t,
+            Err(e) => {
+                unsafe { ffi::pl_avvk_destroy(avvk_ctx) };
+                return Err(e);
+            }
+        };
+        {
+            let ov_info = [vk::DescriptorImageInfo::default()
+                .sampler(sampler)
+                .image_view(overlay.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(conv_ds)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&ov_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(linear_ds)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&ov_info),
+            ];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+
         Ok(Self {
             cfg,
             gpu_name: chosen.name,
@@ -721,6 +938,10 @@ impl VulkanZeroCopyEncoder {
             is_p010,
             color_mode,
             cursor_pos: (-1, -1),
+            overlay,
+            overlay_has_content: false,
+            overlay_pending_frame: None,
+            overlay_upload: None,
             avvk_ctx,
             hw_dev_raw,
             vkdev_ptr,
@@ -771,6 +992,183 @@ impl VulkanZeroCopyEncoder {
 
     pub fn set_cursor_pos(&mut self, pos: Option<(i32, i32)>) {
         self.cursor_pos = pos.unwrap_or((-1, -1));
+    }
+
+    /// Queues a dirty OSD overlay rectangle for upload with the next encoded frame.
+    pub fn set_overlay_frame(&mut self, frame: OverlayFrame) {
+        self.overlay_pending_frame = Some(frame);
+    }
+
+    fn prepare_overlay(&mut self) -> Result<()> {
+        let Some(frame) = self.overlay_pending_frame.take() else {
+            return Ok(());
+        };
+        let [dx, dy, dw, dh] = frame.dirty;
+        if dw == 0 || dh == 0 || dx + dw > frame.width || dy + dh > frame.height {
+            return Ok(());
+        }
+        let expected = (dw as usize) * (dh as usize) * 4;
+        if frame.pixels.len() < expected {
+            bail!(
+                "OSD overlay dirty pixels too small: {} < {}",
+                frame.pixels.len(),
+                expected
+            );
+        }
+        if self.overlay.width != frame.width || self.overlay.height != frame.height {
+            let next = create_overlay_texture(
+                &self.device,
+                &self.instance,
+                self.phys_dev,
+                frame.width,
+                frame.height,
+            )?;
+            let old = std::mem::replace(&mut self.overlay, next);
+            destroy_overlay_texture(&self.device, old);
+            let ov_info = [vk::DescriptorImageInfo::default()
+                .sampler(self.sampler)
+                .image_view(self.overlay.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.conv_ds)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&ov_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.linear_ds)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&ov_info),
+            ];
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+            self.overlay.pending_full_clear = true;
+        }
+        if expected as u64 > self.overlay.staging_size {
+            bail!("OSD overlay dirty rect exceeds staging capacity");
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                frame.pixels.as_ptr(),
+                self.overlay.staging_mapped,
+                expected,
+            );
+        }
+        self.overlay_upload = Some(frame.dirty);
+        self.overlay_has_content = true;
+        Ok(())
+    }
+
+    /// Records the overlay upload (barriers + optional clear + buffer->image copy) in the
+    /// current command buffer. Must be called after `begin_command_buffer`.
+    fn record_overlay_upload(&self) {
+        let Some([dx, dy, dw, dh]) = self.overlay_upload else {
+            return;
+        };
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let buf_bar = [vk::BufferMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::HOST)
+            .src_access_mask(vk::AccessFlags2::HOST_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .buffer(self.overlay.staging_buf)
+            .offset(0)
+            .size(vk::WHOLE_SIZE)];
+        unsafe {
+            self.device.cmd_pipeline_barrier2(
+                self.cmd_buf,
+                &vk::DependencyInfo::default().buffer_memory_barriers(&buf_bar),
+            );
+        }
+        let old_layout = if self.overlay.pending_full_clear {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        };
+        let b1 = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::empty())
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(self.overlay.image)
+            .subresource_range(range)];
+        unsafe {
+            self.device.cmd_pipeline_barrier2(
+                self.cmd_buf,
+                &vk::DependencyInfo::default().image_memory_barriers(&b1),
+            );
+        }
+        if self.overlay.pending_full_clear {
+            let clear = vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 0.0],
+            };
+            unsafe {
+                self.device.cmd_clear_color_image(
+                    self.cmd_buf,
+                    self.overlay.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+            }
+        }
+        let copy = [vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .buffer_row_length(0)
+            .buffer_image_height(0)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_offset(vk::Offset3D {
+                x: dx as i32,
+                y: dy as i32,
+                z: 0,
+            })
+            .image_extent(vk::Extent3D {
+                width: dw,
+                height: dh,
+                depth: 1,
+            })];
+        unsafe {
+            self.device.cmd_copy_buffer_to_image(
+                self.cmd_buf,
+                self.overlay.staging_buf,
+                self.overlay.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy,
+            );
+        }
+        let b2 = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .image(self.overlay.image)
+            .subresource_range(range)];
+        unsafe {
+            self.device.cmd_pipeline_barrier2(
+                self.cmd_buf,
+                &vk::DependencyInfo::default().image_memory_barriers(&b2),
+            );
+        }
+    }
+
+    fn finish_overlay_upload(&mut self) {
+        self.overlay_upload = None;
+        self.overlay.pending_full_clear = false;
     }
 
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<()> {
@@ -1135,6 +1533,7 @@ impl VulkanZeroCopyEncoder {
         if dmabuf.num_planes == 0 || dmabuf.num_planes > 4 {
             bail!("invalid DMA-BUF plane count {}", dmabuf.num_planes);
         }
+        self.prepare_overlay()?;
         let t0 = Instant::now();
         let (src_fmt, swizzle_mode) = map_drm_fourcc(dmabuf.drm_fourcc);
         // DRM_FORMAT_MOD_LINEAR == 0 and DRM_FORMAT_MOD_INVALID means "no explicit modifier".
@@ -1387,6 +1786,7 @@ impl VulkanZeroCopyEncoder {
                         &vk::CommandBufferBeginInfo::default()
                             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                     )?;
+                    self.record_overlay_upload();
 
                     if is_linear {
                         let buf_barrier = [vk::BufferMemoryBarrier2::default()
@@ -1468,6 +1868,7 @@ impl VulkanZeroCopyEncoder {
                         },
                         src_stride: dmabuf.strides[0],
                         src_offset: dmabuf.offsets[0],
+                        overlay_on: u32::from(self.overlay_has_content),
                     };
                     self.device.cmd_push_constants(
                         self.cmd_buf,
@@ -1491,6 +1892,7 @@ impl VulkanZeroCopyEncoder {
                 unsafe { unlock(self.hw_frames_raw, vkf) };
             }
             sub_res?;
+            self.finish_overlay_upload();
             let compute_us = t0.elapsed().as_micros() as u64;
 
             let mut pkt = ffi::PlEncodedPacket::default();
@@ -1675,6 +2077,7 @@ impl VulkanZeroCopyEncoder {
         let t0 = Instant::now();
         let (vk_fmt, swizzle_mode) = map_drm_fourcc(drm_fourcc);
         self.ensure_shm(width, height, vk_fmt)?;
+        self.prepare_overlay()?;
 
         let (shm_buf, shm_img, shm_view, old_layout) = {
             let s = self.shm.as_mut().unwrap();
@@ -1769,6 +2172,7 @@ impl VulkanZeroCopyEncoder {
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
+                self.record_overlay_upload();
 
                 let b1 = [vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -1862,6 +2266,7 @@ impl VulkanZeroCopyEncoder {
                     src_format: 0,
                     src_stride: 0,
                     src_offset: 0,
+                    overlay_on: u32::from(self.overlay_has_content),
                 };
                 self.device.cmd_push_constants(
                     self.cmd_buf,
@@ -1890,6 +2295,7 @@ impl VulkanZeroCopyEncoder {
             unsafe { ffi::pl_avvk_free_frame(av_frame) };
             return Err(e);
         }
+        self.finish_overlay_upload();
 
         let mut pkt = ffi::PlEncodedPacket::default();
         let rc = unsafe {
@@ -1930,6 +2336,10 @@ impl Drop for VulkanZeroCopyEncoder {
             // Close AVCodecContext first so all encoder jobs finish before releasing views/pipelines.
             ffi::pl_avvk_close_codec(self.avvk_ctx);
             self.destroy_shm();
+            // `OverlayTexture` owns raw Vulkan handles without a Drop impl; a bitwise read is
+            // safe here and matches the manual teardown of the other GPU resources.
+            let overlay = std::ptr::read(&self.overlay);
+            destroy_overlay_texture(&self.device, overlay);
             for v in self.view_cache.drain(..) {
                 self.device.destroy_image_view(v.y_view, None);
                 self.device.destroy_image_view(v.uv_view, None);

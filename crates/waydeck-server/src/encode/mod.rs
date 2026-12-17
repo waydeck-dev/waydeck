@@ -223,6 +223,14 @@ impl VideoEncoder {
         }
     }
 
+    /// Uploads a dirty OSD overlay rectangle to be composited into subsequent encoded frames
+    /// (Vulkan backend only; VAAPI fallback ignores the overlay).
+    pub fn set_overlay_frame(&mut self, frame: crate::osd::OverlayFrame) {
+        if let InnerEncoder::Vulkan(vk) = &mut self.inner {
+            vk.set_overlay_frame(frame);
+        }
+    }
+
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<()> {
         match &mut self.inner {
             InnerEncoder::Vulkan(vk) => vk.set_bitrate_kbps(bitrate_kbps)?,

@@ -40,6 +40,7 @@
 - **Moonlight First** — Original Moonlight is the primary client, working out of the box on macOS, Windows, Linux, iOS, Android, and TV with custom box-art covers; in-stream enhancements (e.g. floating toolbar) are server-composited and client-agnostic.
 - **Isolated Audio & Input** — Dedicated PipeWire + Opus virtual sink, virtual Xbox 360 gamepad with `FF_RUMBLE`, `bwrap` host gamepad isolation, and automatic cursor hiding.
 - **Embedded WebUI & Plugins** — Built-in Vue 3 console (`http://127.0.0.1:47990/`) for PIN pairing, tuning, hot-reloadable apps, and plugin management.
+- **In-Stream Floating Toolbar** — Server-composited floating button (draggable, half-hidden and translucent at screen edges, revealed on click) offering live rate-control strategy / resolution preset switching, real-time bitrate, resolution, refresh rate, latency and network quality readouts, plus a virtual keyboard; any click elsewhere collapses it, fully client-agnostic.
 - **Built-in MCP Server & Isolated App Debugging** — Native Model Context Protocol support over Streamable HTTP (`http://127.0.0.1:47990/mcp`) and stdio (`waydeck-server mcp`) for live streaming tuning, app/plugin management, and testing app startups inside isolated ephemeral Wayland sessions with window/frame telemetry, logs, input injection, and PNG screenshots.
 
 For full technical details, see **[docs/FEATURES.md](docs/FEATURES.md)**.

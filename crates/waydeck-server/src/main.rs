@@ -338,6 +338,9 @@ enum Commands {
         session_timeout_secs: u64,
         #[arg(long)]
         max_frames: Option<u64>,
+        /// Disable the server-composited floating toolbar (OSD) in compositor streaming sessions.
+        #[arg(long)]
+        no_osd: bool,
     },
 }
 
@@ -694,6 +697,7 @@ fn main() -> Result<()> {
             fixed_pacing,
             session_timeout_secs,
             max_frames,
+            no_osd,
         } => {
             let running = Arc::new(AtomicBool::new(true));
             let r_watcher = Arc::clone(&running);
@@ -768,6 +772,7 @@ fn main() -> Result<()> {
                 force_fixed_pacing: fixed_pacing,
                 session_timeout_secs,
                 max_frames,
+                osd_enabled: !no_osd,
             };
             run_server(runtime_cfg, running)
         }

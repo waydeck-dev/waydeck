@@ -54,6 +54,7 @@
 |    * Frame Pacer: Moonlight 会话走宿主固定节拍；原生协议可选 Virtual VSync PLL   |
 |  - waydeck-encode: Vulkan Compute (BGRA→NV12/P010) + hevc_vulkan              |
 |    * 全程驻留 RX 9070 GRE 显存，async_depth=1, tune=ull, rc_mode=cbr            |
+|  - waydeck-osd: 服务端合成进视频流的浮动工具栏 + 虚拟键盘 (客户端无关)          |
 |  - waydeck-audio: PipeWire 虚拟 Sink -> libopus 编码                          |
 |  - waydeck-input: /dev/uinput 虚拟键鼠 & xpad 手柄 (udev/seat 隔离)           |
 +---------------------------------------------------------------------------------+

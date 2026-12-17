@@ -434,6 +434,7 @@ pub fn run_one_shot_launch_test(
         fps_num: fps,
         fps_den: 1,
         enable_xwayland: req.enable_xwayland,
+        enable_osd: false,
     })
     .context("failed starting isolated Wayland debug compositor")?;
 
@@ -1087,6 +1088,7 @@ impl DebugSessionManager {
                 fps_num: fps,
                 fps_den: 1,
                 enable_xwayland,
+                enable_osd: false,
             })
             .context("failed starting isolated Wayland debug compositor")?,
         );

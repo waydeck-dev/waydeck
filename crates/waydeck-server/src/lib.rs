@@ -4,6 +4,7 @@ pub mod compositor;
 pub mod encode;
 pub mod input;
 pub mod mcp;
+pub mod osd;
 pub mod plugins;
 pub mod session;
 pub mod transport;

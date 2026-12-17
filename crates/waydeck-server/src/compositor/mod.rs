@@ -107,6 +107,7 @@ use smithay::{
 use tracing::{debug, error, info, warn};
 
 use crate::encode::{query_vulkan_drm_modifiers, DmabufDescriptor};
+use crate::osd::{KeyInject, OsdHandle, OsdState};
 
 #[derive(Debug, Clone)]
 pub struct CompositorConfig {
@@ -118,6 +119,8 @@ pub struct CompositorConfig {
     pub fps_num: u32,
     pub fps_den: u32,
     pub enable_xwayland: bool,
+    /// Enable the server-composited stream OSD (floating toolbar + virtual keyboard).
+    pub enable_osd: bool,
 }
 
 /// Frame captured by the headless Wayland compositor at a `FramePacer` tick.
@@ -277,6 +280,7 @@ pub struct HeadlessCompositorHandle {
     x11_display: Arc<Mutex<Option<String>>>,
     cursor_pos_packed: Arc<AtomicU64>,
     has_syncobj: bool,
+    osd: Option<OsdHandle>,
     cmd_tx: calloop_channel::Sender<CompositorCmd>,
     frame_notify_rx: crossbeam_channel::Receiver<()>,
     thread: Option<JoinHandle<()>>,
@@ -292,6 +296,10 @@ impl HeadlessCompositorHandle {
         // Start hidden until pointer activity arrives (avoids a stray arrow in gamepad-only games).
         let cursor_pos_packed = Arc::new(AtomicU64::new(CURSOR_HIDDEN_SENTINEL));
         let cursor_pos_bg = Arc::clone(&cursor_pos_packed);
+        let osd = cfg
+            .enable_osd
+            .then(|| Arc::new(Mutex::new(OsdState::new(cfg.width, cfg.height))));
+        let osd_bg = osd.clone();
 
         let is_debug_compositor = cfg
             .socket_name
@@ -313,6 +321,7 @@ impl HeadlessCompositorHandle {
                         ready_tx.clone(),
                         x11_display_bg,
                         cursor_pos_bg,
+                        osd_bg,
                         frame_notify_tx,
                     )
                 }));
@@ -349,6 +358,7 @@ impl HeadlessCompositorHandle {
             x11_display,
             cursor_pos_packed,
             has_syncobj,
+            osd,
             cmd_tx,
             frame_notify_rx,
             thread: Some(thread),
@@ -375,6 +385,11 @@ impl HeadlessCompositorHandle {
 
     pub fn has_syncobj(&self) -> bool {
         self.has_syncobj
+    }
+
+    /// Shared stream OSD state (floating toolbar), when enabled for this compositor.
+    pub fn osd(&self) -> Option<OsdHandle> {
+        self.osd.clone()
     }
 
     /// Driven by `FramePacer` (Virtual VSync PLL or Fixed Period):
@@ -465,6 +480,12 @@ impl HeadlessCompositorHandle {
     /// Wakes an already-running app on Moonlight resume (`is_resume=true`) so it immediately
     /// produces a fresh frame (or re-emits cached SHM) for the new session's initial IDR.
     pub fn wake_for_resume(&self) {
+        let _ = self.cmd_tx.send(CompositorCmd::WakeForResume);
+    }
+
+    /// Requests a fresh frame from the active client / re-emits cached SHM so OSD-only updates
+    /// become visible even when the underlying app is otherwise static.
+    pub fn request_repaint(&self) {
         let _ = self.cmd_tx.send(CompositorCmd::WakeForResume);
     }
 
@@ -993,6 +1014,10 @@ struct CompositorStateInner {
     frame_notify_tx: crossbeam_channel::Sender<()>,
     seat: Seat<Self>,
     pointer_pos: Point<f64, Logical>,
+    /// Independent virtual pointer for the OSD so it stays usable while a game holds a
+    /// relative pointer lock (which freezes `pointer_pos` to keep the client pointer still).
+    osd_pointer: Point<f64, Logical>,
+    osd: Option<OsdHandle>,
     cursor_pos_shared: Arc<AtomicU64>,
     cursor_dirty: bool,
     cursor_has_pointer_activity: bool,
@@ -1258,14 +1283,36 @@ impl CompositorStateInner {
         locked
     }
 
+    fn osd_pointer_tuple(&self) -> (f32, f32) {
+        (self.osd_pointer.x as f32, self.osd_pointer.y as f32)
+    }
+
+    /// Locks the OSD briefly to query whether it needs the software cursor visible while
+    /// the game holds a relative pointer lock (hovering the button / open panel / dragging).
+    fn osd_wants_cursor(&self) -> bool {
+        let Some(ref osd) = self.osd else {
+            return false;
+        };
+        let (px, py) = self.osd_pointer_tuple();
+        osd.lock().unwrap().wants_cursor(px, py)
+    }
+
     fn sync_cursor_shared(&mut self) {
-        let visible = self.cursor_has_pointer_activity
+        let locked = self.is_active_pointer_locked();
+        let osd_cursor = locked && self.osd_wants_cursor();
+        let visible = (self.cursor_has_pointer_activity
             && self.cursor_client_visible
             && !self.cursor_surface_transparent
-            && !self.is_active_pointer_locked();
+            && !locked)
+            || osd_cursor;
+        let cursor_pos = if osd_cursor {
+            self.osd_pointer
+        } else {
+            self.pointer_pos
+        };
         let next = if visible {
-            let x = self.pointer_pos.x.round().max(0.0) as u32 as u64;
-            let y = self.pointer_pos.y.round().max(0.0) as u32 as u64;
+            let x = cursor_pos.x.round().max(0.0) as u32 as u64;
+            let y = cursor_pos.y.round().max(0.0) as u32 as u64;
             (x << 32) | y
         } else {
             CURSOR_HIDDEN_SENTINEL
@@ -1481,6 +1528,42 @@ impl CompositorStateInner {
         }
     }
 
+    /// Raw key injection into the isolated `wl_seat` (shared by Moonlight input and the
+    /// OSD virtual keyboard). Suppresses duplicate Pressed (client OS auto-repeat) and
+    /// unmatched Released so Wayland/XKB modifier state & game controls never desync.
+    fn send_key_raw(&mut self, evdev_code: u16, pressed: bool, time_ms: u32) {
+        if pressed {
+            if !self.pressed_keys.insert(evdev_code) {
+                return;
+            }
+        } else if !self.pressed_keys.remove(&evdev_code) {
+            return;
+        }
+        let focus_target = self.active_focus.clone();
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(kb) = self.seat.get_keyboard() {
+            if kb.current_focus().is_none() && focus_target.is_some() {
+                kb.set_focus(self, focus_target, SERIAL_COUNTER.next_serial());
+            }
+            let state = if pressed {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            };
+            // Wayland/XKB keycodes are Linux evdev scancode + 8.
+            let keycode = Keycode::new(evdev_code as u32 + 8);
+            kb.input::<(), _>(self, keycode, state, serial, time_ms, |_, _, _| {
+                FilterResult::Forward
+            });
+        }
+    }
+
+    fn inject_osd_keys(&mut self, keys: &[KeyInject], time_ms: u32) {
+        for k in keys {
+            self.send_key_raw(k.evdev, k.pressed, time_ms);
+        }
+    }
+
     fn handle_input(&mut self, ev: InputEvent) {
         self.ensure_focus();
         let time_ms = (now_us() / 1000) as u32;
@@ -1493,44 +1576,33 @@ impl CompositorStateInner {
                 pressed,
                 ..
             } => {
-                // Suppress duplicate Pressed (client OS auto-repeat) and unmatched Released so
-                // Wayland/XKB modifier state & standalone game controls never desync; Wayland
-                // clients perform native repeat via `wl_keyboard.repeat_info`.
-                if pressed {
-                    if !self.pressed_keys.insert(evdev_code) {
-                        return;
-                    }
-                } else if !self.pressed_keys.remove(&evdev_code) {
-                    return;
-                }
-                if let Some(kb) = self.seat.get_keyboard() {
-                    if kb.current_focus().is_none() && focus_target.is_some() {
-                        kb.set_focus(self, focus_target, SERIAL_COUNTER.next_serial());
-                    }
-                    let state = if pressed {
-                        KeyState::Pressed
-                    } else {
-                        KeyState::Released
-                    };
-                    // Wayland/XKB keycodes are Linux evdev scancode + 8.
-                    let keycode = Keycode::new(evdev_code as u32 + 8);
-                    kb.input::<(), _>(self, keycode, state, serial, time_ms, |_, _, _| {
-                        FilterResult::Forward
-                    });
-                }
+                self.send_key_raw(evdev_code, pressed, time_ms);
             }
             InputEvent::MouseMoveRelative { dx, dy } => {
                 self.cursor_has_pointer_activity = true;
+                let delta = Point::<f64, Logical>::from((dx as f64, dy as f64));
+                // Keep the OSD virtual pointer movable even while a game locks the pointer.
+                self.osd_pointer.x = (self.osd_pointer.x + delta.x)
+                    .clamp(0.0, (self.output_size.w - 1).max(0) as f64);
+                self.osd_pointer.y = (self.osd_pointer.y + delta.y)
+                    .clamp(0.0, (self.output_size.h - 1).max(0) as f64);
+                if let Some(ref osd) = self.osd {
+                    let (px, py) = self.osd_pointer_tuple();
+                    let consumed = osd.lock().unwrap().pointer_move(px, py);
+                    if consumed {
+                        self.sync_cursor_shared();
+                        return;
+                    }
+                }
                 // Ensure wl_pointer.enter is delivered BEFORE activating pointer constraints.
                 self.ensure_pointer_entered(serial, time_ms);
                 let locked = self.activate_and_check_pointer_locked();
-
-                let delta = Point::<f64, Logical>::from((dx as f64, dy as f64));
                 if !locked {
                     self.pointer_pos.x = (self.pointer_pos.x + delta.x)
                         .clamp(0.0, (self.output_size.w - 1).max(0) as f64);
                     self.pointer_pos.y = (self.pointer_pos.y + delta.y)
                         .clamp(0.0, (self.output_size.h - 1).max(0) as f64);
+                    self.osd_pointer = self.pointer_pos;
                 }
                 self.sync_cursor_shared();
                 let surface_loc = self.output_to_surface_point(self.pointer_pos);
@@ -1559,15 +1631,25 @@ impl CompositorStateInner {
             }
             InputEvent::MouseMoveAbsolute { x_norm, y_norm } => {
                 self.cursor_has_pointer_activity = true;
+                let x = (x_norm as f64 / 65535.0) * (self.output_size.w - 1).max(0) as f64;
+                let y = (y_norm as f64 / 65535.0) * (self.output_size.h - 1).max(0) as f64;
+                self.osd_pointer = Point::from((x, y));
+                if let Some(ref osd) = self.osd {
+                    let (px, py) = self.osd_pointer_tuple();
+                    let consumed = osd.lock().unwrap().pointer_move(px, py);
+                    if consumed {
+                        self.sync_cursor_shared();
+                        return;
+                    }
+                }
                 self.ensure_pointer_entered(serial, time_ms);
                 let locked = self.activate_and_check_pointer_locked();
 
                 let prev = self.pointer_pos;
-                let x = (x_norm as f64 / 65535.0) * (self.output_size.w - 1).max(0) as f64;
-                let y = (y_norm as f64 / 65535.0) * (self.output_size.h - 1).max(0) as f64;
                 let delta = Point::<f64, Logical>::from((x - prev.x, y - prev.y));
                 if !locked {
                     self.pointer_pos = Point::from((x, y));
+                    self.osd_pointer = self.pointer_pos;
                 }
                 self.sync_cursor_shared();
                 let surface_loc = self.output_to_surface_point(self.pointer_pos);
@@ -1597,11 +1679,39 @@ impl CompositorStateInner {
                 }
             }
             InputEvent::MouseButton { button_mask, .. } => {
+                // Route button transitions through the OSD first; consumed clicks never reach
+                // the game. This also captures the press/release pair for a toolbar click.
+                let diff = button_mask ^ self.mouse_button_mask;
+                if let Some(ref osd) = self.osd
+                    && diff != 0
+                {
+                    let (px, py) = self.osd_pointer_tuple();
+                    let mut consumed = false;
+                    let mut key_batch: Vec<KeyInject> = Vec::new();
+                    {
+                        let mut guard = osd.lock().unwrap();
+                        for bit in 0..5u8 {
+                            if diff & (1 << bit) != 0 {
+                                let down = (button_mask & (1 << bit)) != 0;
+                                let outcome = guard.pointer_button(bit, down, px, py);
+                                consumed |= outcome.consumed;
+                                key_batch.extend(outcome.keys);
+                            }
+                        }
+                    }
+                    if consumed {
+                        self.mouse_button_mask = button_mask;
+                        if !key_batch.is_empty() {
+                            self.inject_osd_keys(&key_batch, time_ms);
+                        }
+                        self.sync_cursor_shared();
+                        return;
+                    }
+                }
                 // Ensure pointer focus is entered on the active game window even if the user
                 // clicked immediately after launch without moving the mouse first.
                 self.ensure_pointer_entered(serial, time_ms);
                 if let Some(ptr) = self.seat.get_pointer() {
-                    let diff = button_mask ^ self.mouse_button_mask;
                     let codes = [0x110u32, 0x111, 0x112, 0x113, 0x114]; // BTN_LEFT..BTN_EXTRA
                     for (bit, &code) in codes.iter().enumerate() {
                         if (diff & (1 << bit)) != 0 {
@@ -1626,6 +1736,12 @@ impl CompositorStateInner {
                 }
             }
             InputEvent::MouseWheel { delta_x, delta_y } => {
+                if let Some(ref osd) = self.osd {
+                    let (px, py) = self.osd_pointer_tuple();
+                    if osd.lock().unwrap().pointer_wheel(px, py) {
+                        return;
+                    }
+                }
                 self.ensure_pointer_entered(serial, time_ms);
                 if let Some(ptr) = self.seat.get_pointer() {
                     let mut frame = AxisFrame::new(time_ms).source(AxisSource::Wheel);
@@ -1648,6 +1764,9 @@ impl CompositorStateInner {
                 }
             }
             InputEvent::ResetAll => {
+                if let Some(ref osd) = self.osd {
+                    osd.lock().unwrap().reset_inputs();
+                }
                 let held_keys: Vec<u16> = self.pressed_keys.drain().collect();
                 if !held_keys.is_empty()
                     && let Some(kb) = self.seat.get_keyboard()
@@ -1665,12 +1784,27 @@ impl CompositorStateInner {
                     }
                 }
                 if self.mouse_button_mask != 0 {
-                    self.handle_input(InputEvent::MouseButton {
-                        button_mask: 0,
-                        changed_button: 0,
-                        pressed: false,
-                    });
+                    let mask = self.mouse_button_mask;
+                    self.mouse_button_mask = 0;
+                    if let Some(ptr) = self.seat.get_pointer() {
+                        let codes = [0x110u32, 0x111, 0x112, 0x113, 0x114];
+                        for (bit, &code) in codes.iter().enumerate() {
+                            if (mask & (1 << bit)) != 0 {
+                                ptr.button(
+                                    self,
+                                    &ButtonEvent {
+                                        serial: SERIAL_COUNTER.next_serial(),
+                                        time: time_ms,
+                                        button: code,
+                                        state: ButtonState::Released,
+                                    },
+                                );
+                            }
+                        }
+                        ptr.frame(self);
+                    }
                 }
+                self.sync_cursor_shared();
             }
             InputEvent::Gamepad(_) => {}
         }
@@ -1771,6 +1905,9 @@ impl CompositorStateInner {
         self.output.set_preferred(new_mode);
         self.output_size = (width as i32, height as i32).into();
         self.output_refresh_mhz = refresh;
+        if let Some(ref osd) = self.osd {
+            osd.lock().unwrap().on_screen_resize(width, height);
+        }
         if let Some(ref mut xwm) = self.xwm {
             set_randr_primary_output_advancing_seq(xwm, &self.output);
         }
@@ -2298,6 +2435,9 @@ impl PointerConstraintsHandler for CompositorStateInner {
         location: Point<f64, Logical>,
     ) {
         self.pointer_pos = self.surface_to_output_point(location);
+        if !self.is_active_pointer_locked() {
+            self.osd_pointer = self.pointer_pos;
+        }
         self.sync_cursor_shared();
     }
 }
@@ -2545,6 +2685,7 @@ fn run_compositor_loop(
     ready_tx: CbSender<Result<(String, bool)>>,
     x11_display_shared: Arc<Mutex<Option<String>>>,
     cursor_pos_shared: Arc<AtomicU64>,
+    osd: Option<OsdHandle>,
     frame_notify_tx: crossbeam_channel::Sender<()>,
 ) -> Result<()> {
     let mut event_loop: EventLoop<'static, CompositorStateInner> =
@@ -2696,6 +2837,8 @@ fn run_compositor_loop(
         frame_notify_tx,
         seat,
         pointer_pos: (cfg.width as f64 / 2.0, cfg.height as f64 / 2.0).into(),
+        osd_pointer: (cfg.width as f64 / 2.0, cfg.height as f64 / 2.0).into(),
+        osd,
         cursor_pos_shared,
         cursor_dirty: false,
         cursor_has_pointer_activity: false,

@@ -20,6 +20,9 @@ layout(binding = 1, r8) writeonly uniform image2D dst_y;
 layout(binding = 2, rg8) writeonly uniform image2D dst_uv;
 #endif
 
+// Server-side OSD overlay (premultiplied RGBA8, full output-resolution canvas).
+layout(binding = 3) uniform sampler2D overlay_tex;
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(push_constant) uniform PushConstants {
@@ -36,6 +39,7 @@ layout(push_constant) uniform PushConstants {
     uint src_format;    // 0 = BGRA8, 1 = RGBA8, 2 = ABGR2101010, 3 = ARGB2101010, 4 = ABGR16161616F
     uint src_stride;    // source row pitch in bytes
     uint src_offset;    // source byte offset inside LinearSrc
+    uint overlay_on;    // 1 = blend overlay_tex (server OSD) over the frame
 } pc;
 
 const float PQ_M1 = 0.1593017578125;
@@ -222,6 +226,22 @@ vec3 apply_cursor(vec3 rgb, uint x, uint y) {
     return rgb;
 }
 
+// Blends the premultiplied SDR UI overlay over the already color-converted frame.
+// For HDR10 PQ output the UI color is mapped into BT.2020 PQ anchored at 203-nit white.
+vec3 apply_overlay(vec3 rgb, float u, float v) {
+    vec4 ov = textureLod(overlay_tex, vec2(u, v), 0.0);
+    if (ov.a <= 0.0) {
+        return rgb;
+    }
+    vec3 ui_rgb = ov.rgb / max(ov.a, 1e-5);
+    if (pc.color_mode == 3u) {
+        vec3 lin709 = srgb_to_linear(clamp(ui_rgb, 0.0, 1.0));
+        vec3 lin2020 = max(bt709_to_bt2020(lin709), vec3(0.0));
+        ui_rgb = linear_to_pq(lin2020 * (203.0 / 10000.0));
+    }
+    return ui_rgb * ov.a + rgb * (1.0 - ov.a);
+}
+
 vec3 fetch_rgb(uint x, uint y) {
     float dst_wf = float(pc.dst_w);
     float dst_hf = float(pc.dst_h);
@@ -274,6 +294,10 @@ vec3 fetch_rgb(uint x, uint y) {
     }
 #endif
     rgb = convert_transfer(rgb);
+    if (pc.overlay_on != 0u) {
+        // Overlay canvas shares the output aspect ratio: normalized dst coords map 1:1.
+        rgb = apply_overlay(rgb, (float(x) + 0.5) / float(pc.dst_w), (float(y) + 0.5) / float(pc.dst_h));
+    }
     return apply_cursor(rgb, x, y);
 }
 

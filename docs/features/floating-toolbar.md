@@ -113,3 +113,29 @@ Moonlight Client ──视频/输入──▶ waydeck-server
 2. 渲染冒烟测试：生成主菜单与虚拟键盘画布，确认尺寸/非空像素/无 panic。
 3. 构建 `waydeck-server`（release）确认 GLSL 着色器与 Vulkan 路径编译通过。
 4. 实机验证（宿主机 + Moonlight）：独立 Wayland 会话启动游戏串流，验证浮动按钮拖拽/边缘半隐藏/点击显现、主菜单三项能力、虚拟键盘输入与各处点击外部收回；记录结果于 `docs/FEATURES.zh.md` / `docs/FEATURES.md` 与本文件。
+
+---
+
+## 五、实现状态（2026-12-18，分支 `feat/osd-floating-toolbar`）
+
+已落地并在本机验证：
+
+- **模块**：`crates/waydeck-server/src/osd/`（`mod.rs` 状态机与输入路由、`layout.rs` 布局/热区、`render.rs` 渲染、`keyboard.rs` 键盘布局）。
+- **合成器**：`CompositorConfig::enable_osd` + `HeadlessCompositorHandle::osd()`；`handle_input` 先经 OSD 判定，被消费的事件不转发给游戏；独立 `osd_pointer` 在相对指针锁定时仍可移动，悬停按钮时临时显示软件光标；虚拟键盘通过 `send_key_raw` 注入 `wl_seat`。
+- **编码**：`shaders/bgra_to_nv12.comp` 新增 `binding = 3` 覆盖纹理与 `overlay_on`；`VulkanZeroCopyEncoder` 维护覆盖纹理 + 暂存缓冲，在编码命令缓冲内完成上传/布局转换，仅上传脏矩形；HDR10 PQ 输出把 UI 颜色映射到 BT.2020 PQ（203 nit 参考白）。
+- **会话**：OSD 动作转成 `WebCommand::UpdateConfig` 走与 WebUI/MCP 相同的热更新路径；250ms 遥测窗口统计实测码率/帧率/宿主管线延迟/3 秒丢包事件并推送 `OsdStats`；应用静止时按需触发重绘唤醒（`request_repaint`）；新会话自动复位为停靠折叠态；编码器重建后重新推送整幅覆盖层。
+- **CLI**：`--no-osd` 关闭。
+
+验证结果：
+
+1. `cargo test --workspace` 全绿（新增 12 个 OSD 单元测试 + `tests/osd_compositor_input.rs` 合成器输入集成测试）。
+2. Vulkan 叠加链路实机验证：用 SHM 纯色帧 + OSD 覆盖层编码 HEVC 并用 FFmpeg 解码，确认主菜单/虚拟键盘透明合成、方向与颜色正确；增量脏矩形上传（面板→键盘切换、统计刷新）后旧像素被正确清除。
+3. 渲染预览：停靠态为半圆可见、45% 不透明度；主菜单与虚拟键盘文本渲染正常（中文字体加载自 Noto Sans CJK）。
+
+已知限制 / 待办：
+
+- 仅 Vulkan 编码后端叠加 OSD；`--encoder vaapi` 不显示（实现方式不变，仅跳过覆盖层）。
+- 客户端（Moonlight）真机联调尚未执行：需在真实串流会话中复测拖拽手感、指针锁定游戏下的悬停显现与虚拟键盘输入。
+- 延迟指标为宿主管线延迟（画面提交 → 编码送出），不含网络 RTT 与客户端解码/显示（Moonlight 协议无回传通道）。
+- 虚拟键盘无输入法候选；Shift 为一次性切换图层。
+- 应用完全静止且不响应 `wl_surface.frame` 回调时，OSD 更新可能延迟到下一次真实画面提交。

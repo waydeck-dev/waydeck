@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -32,12 +33,14 @@ use crate::encode::{probe_vulkan_devices, EncoderBackend, EncoderConfig, VideoEn
 use crate::input::{InputManager, InputManagerConfig};
 use crate::mcp::debug_session::DebugEngineConfig;
 use crate::mcp::{default_mcp_config_path, McpPersistedConfig};
+use crate::osd::{NetQuality, OsdAction, OsdHandle, OsdStats};
 use crate::transport::{
     DiscoveryHandle, DiscoveryInfo, MoonlightTransport, NativeUdpConfig, NativeUdpTransport,
     SessionConfig, SessionTransport, TransportEvent,
 };
 use crate::web::{
-    ActiveSessionInfo, TuningConfig, WebCommand, WebMcpConfig, WebSnapshot, WebUiServer,
+    ActiveSessionInfo, TuningConfig, TuningConfigPatch, WebCommand, WebMcpConfig, WebSnapshot,
+    WebUiServer,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +184,8 @@ pub struct ServerRuntimeConfig {
     pub force_fixed_pacing: bool,
     pub session_timeout_secs: u64,
     pub max_frames: Option<u64>,
+    /// Enable the server-composited stream OSD (floating toolbar + virtual keyboard).
+    pub osd_enabled: bool,
 }
 
 fn host_name() -> String {
@@ -305,11 +310,14 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             fps_num: cfg.fps_num,
             fps_den: cfg.fps_den,
             enable_xwayland: cfg.enable_xwayland,
+            enable_osd: cfg.osd_enabled,
         })?;
         Some(Arc::new(comp))
     } else {
         None
     };
+
+    let osd: Option<OsdHandle> = compositor.as_ref().and_then(|c| c.osd());
 
     let catalog = AppCatalog::load(cfg.apps_config.as_deref())?;
     let plugins = PluginCatalog::load();
@@ -653,12 +661,41 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     let mut last_render_us = 0u32;
     let mut last_encode_us = 0u32;
 
+    // OSD live-telemetry accumulators (reset every 250 ms telemetry window).
+    let mut last_sent_overlay_rev: u64 = 0;
+    let mut active_session_cap_kbps: u32 = cfg.bitrate_kbps.min(cfg.max_bitrate_kbps).max(1_500);
+    let mut stat_window_bytes: u64 = 0;
+    let mut stat_window_frames: u64 = 0;
+    let mut stat_window_latency_sum_us: u64 = 0;
+    let mut stat_window_latency_n: u64 = 0;
+    let mut recent_loss: VecDeque<(u64, u32)> = VecDeque::new();
+    let mut last_osd_repaint_nudge_us: u64 = 0;
+
     while running.load(Ordering::Relaxed) {
         let iter_t0 = now_us();
         // 1. Drain control/transport events + Web UI commands.
         let mut pending_events = transport_dyn.poll_events();
-        if let Some(ref wui) = web_ui {
-            for cmd in wui.poll_commands() {
+        let mut web_cmds: Vec<WebCommand> = web_ui
+            .as_ref()
+            .map(|wui| wui.poll_commands())
+            .unwrap_or_default();
+        if let Some(ref osd_handle) = osd {
+            for action in osd_handle.lock().unwrap().take_commands() {
+                let patch = match action {
+                    OsdAction::SetStrategy(strategy) => TuningConfigPatch {
+                        rate_control_strategy: Some(strategy.to_owned()),
+                        ..Default::default()
+                    },
+                    OsdAction::SetResolutionPreset(preset) => TuningConfigPatch {
+                        resolution_preset: Some(preset.to_owned()),
+                        ..Default::default()
+                    },
+                };
+                web_cmds.push(WebCommand::UpdateConfig(patch));
+            }
+        }
+        {
+            for cmd in web_cmds {
                 match cmd {
                     WebCommand::ForceIdr => {
                         need_idr = true;
@@ -668,6 +705,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         if let Some(sess) = active_session.take() {
                             info!(session_id = sess.session_id, "Web UI stopped active session");
                             encoder = None;
+                            last_sent_overlay_rev = 0;
                             active_hdr_metadata = None;
                             if let Some(ref comp) = compositor {
                                 comp.set_hdr_mode(false);
@@ -808,6 +846,8 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                             // keep the compositor / game render resolution untouched
                                             // and only let the encoder scale into the new target size.
                                             encoder = Some(new_enc);
+                                            // New encoder has a fresh overlay texture: re-push full OSD.
+                                            last_sent_overlay_rev = 0;
                                             let old_size = active_stream_size;
                                             active_stream_size = (new_w, new_h);
                                             need_idr = true;
@@ -920,6 +960,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                 disc.set_active_session(true);
                             }
                             encoder = Some(enc);
+                            last_sent_overlay_rev = 0;
                         }
                         Err(e) => {
                             warn!(error = %e, "failed initializing VideoEncoder for session");
@@ -943,6 +984,16 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         PllConfig::default(),
                     );
                     let session_cap_kbps = sess.bitrate_kbps.min(cfg.max_bitrate_kbps).max(1_500);
+                    active_session_cap_kbps = session_cap_kbps;
+                    // Every new stream starts from the collapsed docked button (position kept).
+                    if let Some(ref osd_handle) = osd {
+                        osd_handle.lock().unwrap().reset_inputs();
+                    }
+                    recent_loss.clear();
+                    stat_window_bytes = 0;
+                    stat_window_frames = 0;
+                    stat_window_latency_sum_us = 0;
+                    stat_window_latency_n = 0;
                     let active_strategy = link_ctrl.strategy();
                     link_ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig {
                         strategy: active_strategy,
@@ -1055,6 +1106,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         info!(session_id, ?reason, "tearing down session pipeline");
                         active_session = None;
                         encoder = None;
+                        last_sent_overlay_rev = 0;
                         active_hdr_metadata = None;
                         if let Some(ref comp) = compositor {
                             comp.set_hdr_mode(false);
@@ -1092,6 +1144,12 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     request_idr,
                 } => {
                     let now = now_us();
+                    if osd.is_some() {
+                        recent_loss.push_back((now, missing_slices.max(1)));
+                        while recent_loss.len() > 256 {
+                            recent_loss.pop_front();
+                        }
+                    }
                     if request_idr {
                         // IDR storm cooldown: on high-RTT / congested WAN links, clients may emit
                         // rapid duplicate IDR requests while a keyframe is already in flight.
@@ -1341,6 +1399,8 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
         let enc = encoder.as_mut().unwrap();
         let force_idr = need_idr || frame_id == 0;
 
+        let mut frame_committed_us: Option<u64> = None;
+
         // 3. Acquire & encode frame (zero-copy GPU test pattern OR Smithay Direct Scanout DMA-BUF).
         let encoded_opt = match cfg.mode {
             ServerMode::TestPattern => {
@@ -1389,6 +1449,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                             }
                         }
                         let committed_us = captured.committed_us();
+                        frame_committed_us = Some(committed_us);
                         match captured {
                             CapturedFrame::Dmabuf { release_token, .. } => {
                                 let desc = captured.as_dmabuf_descriptor().unwrap();
@@ -1413,6 +1474,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                     );
                                     last_dmabuf_sig = Some(sig);
                                 }
+                                push_osd_overlay(&osd, enc, &mut last_sent_overlay_rev);
                                 let enc_t0 = now_us();
                                 let res = enc.encode_dmabuf(frame_id, &desc, committed_us, force_idr);
                                 stat_enc_call_us = stat_enc_call_us
@@ -1437,6 +1499,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                 committed_us,
                                 ..
                             } => {
+                                push_osd_overlay(&osd, enc, &mut last_sent_overlay_rev);
                                 let enc_t0 = now_us();
                                 let res = enc.encode_shm(
                                     frame_id,
@@ -1471,6 +1534,17 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         } else {
                             // Client was static or missed this tick slightly; wake immediately on next commit.
                             compositor_waiting_commit = true;
+                            // If the OSD changed while the game is static, nudge the client to
+                            // repaint (frame callbacks / cached SHM re-emit) so OSD updates show up.
+                            let now_nudge = now_us();
+                            if now_nudge.saturating_sub(last_osd_repaint_nudge_us) >= 60_000
+                                && osd
+                                    .as_ref()
+                                    .is_some_and(|h| h.lock().unwrap().has_pending_frame())
+                            {
+                                last_osd_repaint_nudge_us = now_nudge;
+                                comp.request_repaint();
+                            }
                             None
                         }
                     }
@@ -1493,7 +1567,19 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             stat_frames = stat_frames.saturating_add(1);
             match send_res {
                 Ok(stats) => {
+                    if osd.is_some() {
+                        stat_window_bytes = stat_window_bytes
+                            .saturating_add(stats.bytes_sent as u64);
+                    }
                     if stats.packets_sent > 0 {
+                        if osd.is_some() {
+                            stat_window_frames = stat_window_frames.saturating_add(1);
+                            if let Some(committed_us) = frame_committed_us {
+                                stat_window_latency_sum_us = stat_window_latency_sum_us
+                                    .saturating_add(now_us().saturating_sub(committed_us));
+                                stat_window_latency_n = stat_window_latency_n.saturating_add(1);
+                            }
+                        }
                         if encoded.is_keyframe {
                             need_idr = false;
                             idr_count += 1;
@@ -1604,6 +1690,72 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 );
             }
 
+            // Feed the server-side OSD (floating toolbar) with authoritative live stats.
+            if let Some(ref osd_handle) = osd {
+                let measured_kbps = if elapsed_s > 0.0 {
+                    ((stat_window_bytes as f64 * 8.0) / elapsed_s / 1000.0).round() as u32
+                } else {
+                    0
+                };
+                let actual_fps_pm = if elapsed_s > 0.0 {
+                    (((stat_window_frames as f64) / elapsed_s) * 100.0).round() as u32
+                } else {
+                    0
+                };
+                let host_latency_us = if stat_window_latency_n > 0 {
+                    (stat_window_latency_sum_us / stat_window_latency_n).min(u32::MAX as u64) as u32
+                } else {
+                    0
+                };
+                while let Some(&(ts, _)) = recent_loss.front() {
+                    if now.saturating_sub(ts) > 3_000_000 {
+                        recent_loss.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let loss_events = recent_loss.len() as u32;
+                let cap_kbps = active_session_cap_kbps.max(1);
+                let current_kbps = link_ctrl.current_bitrate_kbps();
+                let throttled_pct = if current_kbps < cap_kbps {
+                    (((cap_kbps - current_kbps) as f64 / cap_kbps as f64) * 100.0).round() as i32
+                } else {
+                    0
+                };
+                let quality = if loss_events == 0 && throttled_pct < 3 {
+                    NetQuality::Excellent
+                } else if loss_events <= 2 && throttled_pct <= 35 {
+                    NetQuality::Good
+                } else if loss_events <= 6 || throttled_pct <= 60 {
+                    NetQuality::Fair
+                } else {
+                    NetQuality::Poor
+                };
+                let target_fps = active_session
+                    .as_ref()
+                    .map(|sess| (sess.fps_num / sess.fps_den.max(1)).max(1))
+                    .unwrap_or_else(|| (cfg.fps_num / cfg.fps_den.max(1)).max(1));
+                let stats = OsdStats {
+                    strategy: Some(link_ctrl.strategy().as_str()),
+                    resolution_preset: Some(active_resolution_preset.as_str()),
+                    stream_w: active_stream_size.0,
+                    stream_h: active_stream_size.1,
+                    refreshed: true,
+                    target_fps,
+                    actual_fps_pm,
+                    bitrate_kbps: measured_kbps,
+                    target_bitrate_kbps: last_applied_bitrate_kbps,
+                    host_latency_us,
+                    quality,
+                    quality_detail: loss_events.min(u8::MAX as u32) as u8,
+                };
+                osd_handle.lock().unwrap().update_stats(stats);
+                stat_window_bytes = 0;
+                stat_window_frames = 0;
+                stat_window_latency_sum_us = 0;
+                stat_window_latency_n = 0;
+            }
+
             if now.saturating_sub(last_log_us) >= 2_000_000 {
                 let log_elapsed_s = now.saturating_sub(last_log_us) as f64 / 1_000_000.0;
                 let log_fps = total_frames_sent.saturating_sub(last_log_total_frames) as f64
@@ -1679,6 +1831,30 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     let _ = input_thread.join();
     drop(compositor);
     Ok(())
+}
+
+/// Pulls the next dirty OSD overlay rectangle (if any) and queues it into the encoder right
+/// before an encode call consumes it, so incremental dirty rects are never dropped when the
+/// encoder does not emit a packet for a tick.
+fn push_osd_overlay(
+    osd: &Option<OsdHandle>,
+    enc: &mut VideoEncoder,
+    last_sent_rev: &mut u64,
+) {
+    let Some(handle) = osd else {
+        return;
+    };
+    let next_frame = {
+        let mut guard = handle.lock().unwrap();
+        if *last_sent_rev == 0 {
+            guard.request_full_frame();
+        }
+        guard.next_overlay_frame()
+    };
+    if let Some(frame) = next_frame {
+        *last_sent_rev = frame.rev;
+        enc.set_overlay_frame(frame);
+    }
 }
 
 fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<MoonlightAppEntry> {

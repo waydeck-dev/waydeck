@@ -1,0 +1,815 @@
+//! Client-agnostic stream OSD (floating toolbar + virtual keyboard).
+//!
+//! The OSD lives in server-side state shared between the Smithay compositor thread
+//! (pointer/keyboard interception, hit-testing) and the session encode loop (config
+//! commands, live stats, overlay frame pull). Its pixels are composited into the encoded
+//! video by the Vulkan compute shader, so any Moonlight client sees and interacts with the
+//! very same toolbar without any client-side changes.
+
+pub mod keyboard;
+pub mod layout;
+mod render;
+
+use std::sync::{Arc, Mutex};
+
+pub use layout::{Dock, HitAction, NetQuality, OsdStats, Panel};
+use layout::{
+    LayoutParams, RectF, UiLayout, button_radius, clamp_free_center, compute_layout,
+    hidden_dock_center, near_edge, revealed_center_for_dock, unit_scale,
+};
+
+/// Shared handle between compositor and session loop.
+pub type OsdHandle = Arc<Mutex<OsdState>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsdAction {
+    SetStrategy(&'static str),
+    SetResolutionPreset(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyInject {
+    pub evdev: u16,
+    pub pressed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ButtonOutcome {
+    /// Whether the event was consumed by the OSD and must NOT be forwarded to the game.
+    pub consumed: bool,
+    /// Key press/release events to inject into the wl_seat keyboard (virtual keyboard).
+    pub keys: Vec<KeyInject>,
+}
+
+/// A dirty rectangle of the overlay canvas to upload into the encoder texture.
+#[derive(Debug, Clone)]
+pub struct OverlayFrame {
+    pub rev: u64,
+    /// Full overlay canvas size (compositor output resolution).
+    pub width: u32,
+    pub height: u32,
+    /// Dirty sub-rectangle `[x, y, width, height]` in canvas pixels.
+    pub dirty: [u32; 4],
+    /// Premultiplied RGBA8 pixels of the dirty rectangle (`dirty[2] * dirty[3] * 4` bytes).
+    pub pixels: Vec<u8>,
+}
+
+struct DragState {
+    grab_dx: f32,
+    grab_dy: f32,
+    start_center: (f32, f32),
+    moved: bool,
+}
+
+pub struct OsdState {
+    pub screen_w: f32,
+    pub screen_h: f32,
+    pub dock: Option<Dock>,
+    /// Button center when revealed / floating (inside the screen).
+    pub center: (f32, f32),
+    pub revealed: bool,
+    pub panel: Panel,
+    pub shift_on: bool,
+    pub pressed_key: Option<usize>,
+    pub hover: Option<HitAction>,
+    pub stats: OsdStats,
+    dragging: Option<DragState>,
+    button_down: bool,
+    commands: Vec<OsdAction>,
+    rev: u64,
+    rendered_rev: u64,
+    last_content_bbox: Option<RectF>,
+    canvas: Vec<u8>,
+}
+
+impl OsdState {
+    pub fn new(screen_w: u32, screen_h: u32) -> Self {
+        let w = screen_w.max(64) as f32;
+        let h = screen_h.max(64) as f32;
+        let u = unit_scale(h);
+        let r = button_radius(u);
+        let dock = Some(Dock::Right);
+        let center = revealed_center_for_dock(dock.unwrap(), (w, h * 0.5), r, w, h, u);
+        Self {
+            screen_w: w,
+            screen_h: h,
+            dock,
+            center,
+            revealed: false,
+            panel: Panel::Closed,
+            shift_on: false,
+            pressed_key: None,
+            hover: None,
+            stats: OsdStats::default(),
+            dragging: None,
+            button_down: false,
+            commands: Vec::new(),
+            rev: 1,
+            rendered_rev: 0,
+            last_content_bbox: None,
+            canvas: Vec::new(),
+        }
+    }
+
+    fn bump(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    pub fn layout(&self) -> UiLayout {
+        let params = LayoutParams {
+            screen_w: self.screen_w,
+            screen_h: self.screen_h,
+            panel: self.panel,
+            dock: self.dock,
+            revealed: self.revealed,
+            dragging: self.dragging.is_some(),
+            center: self.center,
+            strategy: self.stats.strategy,
+            resolution_preset: self.stats.resolution_preset,
+            shift_on: self.shift_on,
+        };
+        compute_layout(&params)
+    }
+
+    /// Rendered button center (takes hidden-dock offset into account).
+    pub fn button_center(&self) -> (f32, f32) {
+        self.layout().button_center
+    }
+
+    pub fn on_screen_resize(&mut self, width: u32, height: u32) {
+        let nw = width.max(64) as f32;
+        let nh = height.max(64) as f32;
+        if (nw - self.screen_w).abs() < 0.5 && (nh - self.screen_h).abs() < 0.5 {
+            return;
+        }
+        let sx = nw / self.screen_w.max(1.0);
+        let sy = nh / self.screen_h.max(1.0);
+        self.center = (self.center.0 * sx, self.center.1 * sy);
+        self.screen_w = nw;
+        self.screen_h = nh;
+        let u = unit_scale(nh);
+        let r = button_radius(u);
+        if let Some(dock) = self.dock {
+            self.center = revealed_center_for_dock(dock, self.center, r, nw, nh, u);
+        } else {
+            self.center = clamp_free_center(self.center, r, nw, nh);
+        }
+        if self.dragging.is_some() {
+            // Cancel an in-flight drag cleanly on output resize.
+            self.dragging = None;
+            self.button_down = false;
+        }
+        self.last_content_bbox = None;
+        self.bump();
+    }
+
+    pub fn update_stats(&mut self, stats: OsdStats) {
+        if self.stats == stats {
+            return;
+        }
+        let changed_visible = self.panel != Panel::Closed;
+        self.stats = stats;
+        if changed_visible {
+            self.bump();
+        }
+    }
+
+    pub fn take_commands(&mut self) -> Vec<OsdAction> {
+        std::mem::take(&mut self.commands)
+    }
+
+    pub fn close_panel(&mut self) {
+        if self.panel == Panel::Closed && self.pressed_key.is_none() {
+            return;
+        }
+        self.panel = Panel::Closed;
+        self.pressed_key = None;
+        if self.dock.is_some() {
+            self.revealed = false;
+        }
+        self.hover = None;
+        self.bump();
+    }
+
+    /// True when the OSD currently needs the software cursor to be visible even if the
+    /// game holds a pointer lock (relative pointer mode).
+    pub fn wants_cursor(&self, px: f32, py: f32) -> bool {
+        if self.panel != Panel::Closed || self.dragging.is_some() || self.button_down {
+            return true;
+        }
+        self.layout().button_contains(px, py)
+    }
+
+    /// True when pointer motion should be withheld from the game.
+    pub fn consumes_motion(&self) -> bool {
+        self.panel != Panel::Closed || self.dragging.is_some() || self.button_down
+    }
+
+    fn update_hover(&mut self, px: f32, py: f32) {
+        let hit = self.layout().hit_test(px, py);
+        if hit != self.hover {
+            self.hover = hit;
+            self.bump();
+        }
+    }
+
+    /// Handles pointer motion (after `pointer_pos` has been updated). Returns `true` when the
+    /// motion was consumed by the OSD and must not be forwarded to the game.
+    pub fn pointer_move(&mut self, px: f32, py: f32) -> bool {
+        if let Some((grab_dx, grab_dy, start_center, moved)) = self
+            .dragging
+            .as_ref()
+            .map(|d| (d.grab_dx, d.grab_dy, d.start_center, d.moved))
+        {
+            let u = unit_scale(self.screen_h);
+            let r = button_radius(u);
+            let nc = (px - grab_dx, py - grab_dy);
+            let now_moved = moved
+                || ((nc.0 - start_center.0).powi(2) + (nc.1 - start_center.1).powi(2)).sqrt()
+                    > 4.0 * u;
+            if now_moved {
+                if let Some(d) = self.dragging.as_mut() {
+                    d.moved = true;
+                }
+                if self.panel != Panel::Closed {
+                    self.panel = Panel::Closed;
+                }
+                self.center = clamp_free_center(nc, r, self.screen_w, self.screen_h);
+                self.revealed = true;
+                self.hover = Some(HitAction::Button);
+                self.bump();
+            }
+            return true;
+        }
+        self.update_hover(px, py);
+        self.consumes_motion()
+    }
+
+    pub fn pointer_wheel(&mut self, px: f32, py: f32) -> bool {
+        if self.panel != Panel::Closed {
+            return true;
+        }
+        self.layout().hit_test(px, py).is_some()
+    }
+
+    /// Handles a mouse button transition. `button`: 0 = left, 1 = right, 2 = middle.
+    pub fn pointer_button(&mut self, button: u8, pressed: bool, px: f32, py: f32) -> ButtonOutcome {
+        let mut out = ButtonOutcome::default();
+
+        if !pressed {
+            if button == 0 && self.button_down {
+                self.button_down = false;
+                out.consumed = true;
+                self.handle_left_release(&mut out.keys);
+            } else if self.button_down {
+                out.consumed = true;
+            }
+            return out;
+        }
+
+        let layout = self.layout();
+        let hit = layout.hit_test(px, py);
+
+        if button != 0 {
+            // Secondary buttons: only consumed while interacting with the OSD.
+            if self.panel != Panel::Closed || self.dragging.is_some() {
+                if self.panel != Panel::Closed {
+                    self.close_panel();
+                }
+                out.consumed = true;
+            } else if hit == Some(HitAction::Button) {
+                out.consumed = true;
+            }
+            return out;
+        }
+
+        match hit {
+            None => {
+                if self.panel != Panel::Closed {
+                    // Click outside menu/submenu: collapse and swallow the click.
+                    self.close_panel();
+                    self.button_down = true;
+                    out.consumed = true;
+                }
+            }
+            Some(HitAction::Button) => {
+                out.consumed = true;
+                self.button_down = true;
+                let u = layout.u;
+                let r = layout.button_r;
+                if self.dock.is_some() && !self.revealed {
+                    // Clicking / dragging a docked hidden button first slides it fully into view.
+                    let rc = revealed_center_for_dock(
+                        self.dock.unwrap(),
+                        self.center,
+                        r,
+                        self.screen_w,
+                        self.screen_h,
+                        u,
+                    );
+                    self.center = rc;
+                    self.revealed = true;
+                }
+                self.dragging = Some(DragState {
+                    grab_dx: px - self.center.0,
+                    grab_dy: py - self.center.1,
+                    start_center: self.center,
+                    moved: false,
+                });
+                self.bump();
+            }
+            Some(action) => {
+                out.consumed = true;
+                self.button_down = true;
+                match action {
+                    HitAction::Strategy(value) => {
+                        self.stats.strategy = Some(value);
+                        self.commands.push(OsdAction::SetStrategy(value));
+                        self.hover = Some(action);
+                        self.bump();
+                    }
+                    HitAction::Resolution(value) => {
+                        self.stats.resolution_preset = Some(value);
+                        self.commands.push(OsdAction::SetResolutionPreset(value));
+                        self.hover = Some(action);
+                        self.bump();
+                    }
+                    HitAction::OpenKeyboard => {
+                        self.panel = Panel::Keyboard;
+                        self.pressed_key = None;
+                        self.hover = None;
+                        self.bump();
+                    }
+                    HitAction::Key(idx) => {
+                        self.pressed_key = Some(idx);
+                        out.keys = self.trigger_key(idx);
+                        self.bump();
+                    }
+                    HitAction::None => {
+                        // Click inside the panel body: consume, keep open.
+                    }
+                    HitAction::Button => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn handle_left_release(&mut self, keys: &mut Vec<KeyInject>) {
+        let _ = keys;
+        if let Some(drag) = self.dragging.take() {
+            let u = unit_scale(self.screen_h);
+            let r = button_radius(u);
+            if drag.moved {
+                if let Some(dock) = near_edge(self.center, r, self.screen_w, self.screen_h, u) {
+                    self.dock = Some(dock);
+                    self.center = revealed_center_for_dock(
+                        dock,
+                        self.center,
+                        r,
+                        self.screen_w,
+                        self.screen_h,
+                        u,
+                    );
+                    self.revealed = false;
+                } else {
+                    self.dock = None;
+                    self.revealed = false;
+                }
+                self.hover = None;
+                self.bump();
+            } else if self.panel != Panel::Closed {
+                self.close_panel();
+            } else {
+                self.panel = Panel::Main;
+                self.revealed = true;
+                self.hover = Some(HitAction::Button);
+                self.bump();
+            }
+            return;
+        }
+        if self.pressed_key.take().is_some() {
+            self.bump();
+        }
+    }
+
+    pub fn trigger_key(&mut self, idx: usize) -> Vec<KeyInject> {
+        let keys = keyboard::flat_keys();
+        let Some(key) = keys.get(idx).copied() else {
+            return Vec::new();
+        };
+        match key.kind {
+            keyboard::KeyKind::Shift => {
+                self.shift_on = !self.shift_on;
+                Vec::new()
+            }
+            _ => {
+                let mut seq = Vec::with_capacity(4);
+                let shift =
+                    self.shift_on && key.kind == keyboard::KeyKind::Char && key.shifted.is_some();
+                if shift {
+                    seq.push(KeyInject {
+                        evdev: keyboard::KEY_LEFTSHIFT_EVDEV,
+                        pressed: true,
+                    });
+                }
+                seq.push(KeyInject {
+                    evdev: key.evdev,
+                    pressed: true,
+                });
+                seq.push(KeyInject {
+                    evdev: key.evdev,
+                    pressed: false,
+                });
+                if shift {
+                    seq.push(KeyInject {
+                        evdev: keyboard::KEY_LEFTSHIFT_EVDEV,
+                        pressed: false,
+                    });
+                }
+                seq
+            }
+        }
+    }
+
+    /// Returns the next dirty overlay frame for the encoder, or `None` if nothing changed.
+    pub fn next_overlay_frame(&mut self) -> Option<OverlayFrame> {
+        if self.rendered_rev == self.rev && self.last_content_bbox.is_some() {
+            return None;
+        }
+        let layout = self.layout();
+        let w = self.screen_w.round() as u32;
+        let h = self.screen_h.round() as u32;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mut canvas = std::mem::take(&mut self.canvas);
+        let old_bbox = self.last_content_bbox;
+        render::render_frame(self, &layout, w, h, &mut canvas);
+        let dirty_rect = match old_bbox {
+            Some(prev) => prev.union(&layout.content_rect),
+            None => RectF::new(0.0, 0.0, w as f32, h as f32),
+        };
+        let dirty = dirty_rect.intersect_clamped(w as f32, h as f32);
+        let frame = dirty.map(|dirty| {
+            let [dx, dy, dw, dh] = dirty;
+            let mut pixels = Vec::with_capacity((dw * dh * 4) as usize);
+            let stride = (w * 4) as usize;
+            for row in dy..dy + dh {
+                let start = row as usize * stride + (dx * 4) as usize;
+                pixels.extend_from_slice(&canvas[start..start + (dw * 4) as usize]);
+            }
+            OverlayFrame {
+                rev: self.rev,
+                width: w,
+                height: h,
+                dirty,
+                pixels,
+            }
+        });
+        self.canvas = canvas;
+        self.last_content_bbox = Some(layout.content_rect);
+        self.rendered_rev = self.rev;
+        frame
+    }
+
+    /// Clears transient interaction state (e.g. when the client releases all inputs).
+    pub fn reset_inputs(&mut self) {
+        self.dragging = None;
+        self.button_down = false;
+        self.pressed_key = None;
+        self.panel = Panel::Closed;
+        if self.dock.is_some() {
+            self.revealed = false;
+        }
+        self.hover = None;
+        self.bump();
+    }
+
+    /// Force a full re-render on next frame (used after compositor/UI reset).
+    pub fn invalidate(&mut self) {
+        self.last_content_bbox = None;
+        self.bump();
+    }
+
+    /// True when the OSD has visual changes that have not been rendered into an encoder
+    /// frame yet (used to nudge static clients to repaint while the toolbar is being used).
+    pub fn has_pending_frame(&self) -> bool {
+        self.rendered_rev != self.rev || self.last_content_bbox.is_none()
+    }
+
+    /// Re-emit a full-canvas overlay frame with the same revision on the next pull. Required
+    /// after an encoder is rebuilt (e.g. live resolution preset switch) so the new overlay
+    /// texture starts with the current UI instead of waiting for the next UI change.
+    pub fn request_full_frame(&mut self) {
+        self.last_content_bbox = None;
+        self.rendered_rev = 0;
+    }
+
+    #[allow(dead_code)]
+    pub fn rendered_center_if_docked_hidden(&self) -> Option<(f32, f32)> {
+        if self.dock.is_some() && !self.revealed && self.dragging.is_none() {
+            let u = unit_scale(self.screen_h);
+            let r = button_radius(u);
+            Some(hidden_dock_center(
+                self.dock.unwrap(),
+                self.center,
+                r,
+                self.screen_w,
+                self.screen_h,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_osd() -> OsdState {
+        OsdState::new(2560, 1664)
+    }
+
+    fn click_button(osd: &mut OsdState) -> ButtonOutcome {
+        let (bx, by) = osd.button_center();
+        let _ = osd.pointer_move(bx, by);
+        let down = osd.pointer_button(0, true, bx, by);
+        assert!(down.consumed);
+        let up = osd.pointer_button(0, false, bx, by);
+        assert!(up.consumed);
+        let mut all = down;
+        all.keys.extend(up.keys);
+        all
+    }
+
+    #[test]
+    fn default_state_is_docked_hidden_at_right_edge() {
+        let osd = new_osd();
+        let layout = osd.layout();
+        assert_eq!(layout.button_center, (2560.0, 832.0));
+        assert!((layout.button_alpha - 0.45).abs() < 1e-4);
+        assert_eq!(layout.main_panel.is_none(), true);
+        assert!(osd.rendered_center_if_docked_hidden().is_some());
+    }
+
+    #[test]
+    fn click_docked_button_reveals_and_opens_main_menu() {
+        let mut osd = new_osd();
+        // Click inside the visible half of the docked button.
+        let (dx, dy) = (2560.0 - 8.0, 832.0);
+        let down = osd.pointer_button(0, true, dx, dy);
+        assert!(down.consumed);
+        let _ = osd.pointer_button(0, false, dx, dy);
+        assert_eq!(osd.panel, Panel::Main);
+        assert!(osd.revealed);
+        let layout = osd.layout();
+        assert!(layout.main_panel.is_some());
+        // Revealed button is fully inside the screen.
+        assert!(layout.button_center.0 + layout.button_r <= 2560.0);
+        assert!(layout.button_alpha > 0.99);
+    }
+
+    #[test]
+    fn clicking_outside_menu_collapses_and_retracts() {
+        let mut osd = new_osd();
+        click_button(&mut osd);
+        assert_eq!(osd.panel, Panel::Main);
+        // Click somewhere far from the panel and button.
+        let (px, py) = (200.0, 200.0);
+        let down = osd.pointer_button(0, true, px, py);
+        assert!(
+            down.consumed,
+            "outside click must be swallowed while menu open"
+        );
+        let up = osd.pointer_button(0, false, px, py);
+        assert!(up.consumed);
+        assert_eq!(osd.panel, Panel::Closed);
+        assert!(!osd.revealed);
+        let layout = osd.layout();
+        assert!(
+            (layout.button_alpha - 0.45).abs() < 1e-4,
+            "docked button retracts to semi-transparent"
+        );
+        assert_eq!(layout.button_center, (2560.0, 832.0));
+    }
+
+    #[test]
+    fn drag_moves_button_and_docks_near_edges() {
+        let mut osd = new_osd();
+        // Grab the docked button, drag to the middle, release -> free floating.
+        let down = osd.pointer_button(0, true, 2550.0, 832.0);
+        assert!(down.consumed);
+        assert!(osd.pointer_move(1500.0, 700.0));
+        assert!(osd.pointer_button(0, false, 1500.0, 700.0).consumed);
+        assert_eq!(osd.panel, Panel::Closed);
+        assert!(osd.dock.is_none());
+        let layout = osd.layout();
+        assert!((layout.button_alpha - 1.0).abs() < 1e-4);
+        let c = layout.button_center;
+        assert!(c.0 > 200.0 && c.0 < 2400.0);
+
+        // Drag again and release near the left edge -> docked hidden at left edge.
+        let _ = osd.pointer_button(0, true, c.0, c.1);
+        let _ = osd.pointer_move(6.0, 800.0);
+        let _ = osd.pointer_button(0, false, 6.0, 800.0);
+        assert_eq!(osd.dock, Some(Dock::Left));
+        assert!(!osd.revealed);
+        let layout = osd.layout();
+        assert_eq!(layout.button_center.0, 0.0);
+        assert!((layout.button_alpha - 0.45).abs() < 1e-4);
+    }
+
+    #[test]
+    fn click_on_button_while_open_closes_menu() {
+        let mut osd = new_osd();
+        click_button(&mut osd);
+        assert_eq!(osd.panel, Panel::Main);
+        // Click the button again (it is revealed next to the panel).
+        let (bx, by) = osd.button_center();
+        let _ = osd.pointer_button(0, true, bx, by);
+        let _ = osd.pointer_button(0, false, bx, by);
+        assert_eq!(osd.panel, Panel::Closed);
+        assert!(!osd.revealed);
+    }
+
+    #[test]
+    fn strategy_and_resolution_actions_and_optimistic_state() {
+        let mut osd = new_osd();
+        click_button(&mut osd);
+        let layout = osd.layout();
+        let panel = layout.main_panel.as_ref().unwrap();
+        let chip = panel
+            .strategy_chips
+            .iter()
+            .find(|c| c.value == "quality")
+            .unwrap()
+            .rect;
+        let _ = osd.pointer_button(0, true, chip.x + 5.0, chip.y + 5.0);
+        let _ = osd.pointer_button(0, false, chip.x + 5.0, chip.y + 5.0);
+        assert_eq!(osd.stats.strategy, Some("quality"));
+        let res_chip = panel
+            .resolution_chips
+            .iter()
+            .find(|c| c.value == "1080p")
+            .unwrap()
+            .rect;
+        let _ = osd.pointer_button(0, true, res_chip.x + 5.0, res_chip.y + 5.0);
+        let _ = osd.pointer_button(0, false, res_chip.x + 5.0, res_chip.y + 5.0);
+        assert_eq!(osd.stats.resolution_preset, Some("1080p"));
+        let cmds = osd.take_commands();
+        assert!(cmds.contains(&OsdAction::SetStrategy("quality")));
+        assert!(cmds.contains(&OsdAction::SetResolutionPreset("1080p")));
+    }
+
+    #[test]
+    fn virtual_keyboard_open_key_injection_and_dismiss() {
+        let mut osd = new_osd();
+        click_button(&mut osd);
+        // Click the virtual keyboard entry row.
+        let layout = osd.layout();
+        let kb_btn = layout.main_panel.as_ref().unwrap().keyboard_btn;
+        let _ = osd.pointer_button(0, true, kb_btn.x + 10.0, kb_btn.y + 10.0);
+        let _ = osd.pointer_button(0, false, kb_btn.x + 10.0, kb_btn.y + 10.0);
+        assert_eq!(osd.panel, Panel::Keyboard);
+
+        let keys = keyboard::flat_keys();
+        let shift_idx = keys
+            .iter()
+            .position(|k| k.kind == keyboard::KeyKind::Shift)
+            .unwrap();
+        let a_idx = keys.iter().position(|k| k.label == "a").unwrap();
+        let bk_idx = keys
+            .iter()
+            .position(|k| k.kind == keyboard::KeyKind::Backspace)
+            .unwrap();
+
+        let kb_layout = osd.layout().keyboard.unwrap();
+        let rect_of = |idx: usize| {
+            kb_layout
+                .keys
+                .iter()
+                .find(|k| k.key_index == idx)
+                .unwrap()
+                .rect
+        };
+
+        // Toggle shift on, then press 'a' -> Shift_L down, KEY_A down/up, Shift_L up.
+        let sr = rect_of(shift_idx);
+        let outcome = osd.pointer_button(0, true, sr.x + 4.0, sr.y + 4.0);
+        assert!(outcome.consumed && outcome.keys.is_empty());
+        let _ = osd.pointer_button(0, false, sr.x + 4.0, sr.y + 4.0);
+        assert!(osd.shift_on);
+
+        let ar = rect_of(a_idx);
+        let outcome = osd.pointer_button(0, true, ar.x + 4.0, ar.y + 4.0);
+        assert_eq!(
+            outcome.keys,
+            vec![
+                KeyInject {
+                    evdev: 42,
+                    pressed: true
+                },
+                KeyInject {
+                    evdev: 30,
+                    pressed: true
+                },
+                KeyInject {
+                    evdev: 30,
+                    pressed: false
+                },
+                KeyInject {
+                    evdev: 42,
+                    pressed: false
+                },
+            ]
+        );
+        let _ = osd.pointer_button(0, false, ar.x + 4.0, ar.y + 4.0);
+
+        // Shift still active: backspace unaffected by shift -> plain press/release.
+        let br = rect_of(bk_idx);
+        let outcome = osd.pointer_button(0, true, br.x + 4.0, br.y + 4.0);
+        assert_eq!(
+            outcome.keys,
+            vec![
+                KeyInject {
+                    evdev: 14,
+                    pressed: true
+                },
+                KeyInject {
+                    evdev: 14,
+                    pressed: false
+                },
+            ]
+        );
+        let _ = osd.pointer_button(0, false, br.x + 4.0, br.y + 4.0);
+
+        // Click outside the keyboard closes it and retracts the button.
+        let (px, py) = (40.0, 40.0);
+        let down = osd.pointer_button(0, true, px, py);
+        assert!(down.consumed);
+        let _ = osd.pointer_button(0, false, px, py);
+        assert_eq!(osd.panel, Panel::Closed);
+        assert!(!osd.revealed);
+    }
+
+    #[test]
+    fn clicks_pass_through_when_menu_closed_and_not_on_button() {
+        let mut osd = new_osd();
+        let down = osd.pointer_button(0, true, 300.0, 300.0);
+        assert!(!down.consumed);
+        assert!(!osd.pointer_move(320.0, 310.0));
+    }
+
+    #[test]
+    fn hover_reveals_cursor_over_button_for_pointer_lock() {
+        let osd = {
+            let mut o = new_osd();
+            let (dx, dy) = (2550.0, 832.0);
+            o.pointer_move(dx, dy);
+            o
+        };
+        assert!(osd.wants_cursor(2550.0, 832.0));
+        assert!(!osd.wants_cursor(100.0, 100.0));
+    }
+
+    #[test]
+    fn render_produces_non_empty_overlay_frames() {
+        let mut osd = new_osd();
+        // Collapsed state: only a small button bounding box is dirty.
+        let frame = osd.next_overlay_frame().expect("first frame");
+        assert_eq!((frame.width, frame.height), (2560, 1664));
+        let non_zero = frame.pixels.chunks(4).any(|p| p[3] != 0);
+        assert!(non_zero, "button must draw visible pixels");
+        assert!(
+            osd.next_overlay_frame().is_none(),
+            "no change -> no new frame"
+        );
+
+        // Open the main panel and keyboard; frames must be produced with content.
+        click_button(&mut osd);
+        let f2 = osd.next_overlay_frame().expect("menu frame");
+        assert!(f2.pixels.chunks(4).any(|p| p[3] != 0));
+        assert!(f2.dirty[2] > 200 && f2.dirty[3] > 200);
+
+        let kb_btn = osd.layout().main_panel.as_ref().unwrap().keyboard_btn;
+        let _ = osd.pointer_button(0, true, kb_btn.x + 5.0, kb_btn.y + 5.0);
+        let _ = osd.pointer_button(0, false, kb_btn.x + 5.0, kb_btn.y + 5.0);
+        let f3 = osd.next_overlay_frame().expect("keyboard frame");
+        assert!(f3.pixels.chunks(4).any(|p| p[3] != 0));
+    }
+
+    #[test]
+    fn screen_resize_keeps_button_geometry_valid() {
+        let mut osd = new_osd();
+        osd.on_screen_resize(1280, 832);
+        let layout = osd.layout();
+        assert_eq!(layout.button_center.0, 1280.0);
+        assert!((layout.button_center.1 - 416.0).abs() < 1.0);
+        let _ = osd.next_overlay_frame();
+        assert!(osd.next_overlay_frame().is_none());
+        assert_eq!(1, 1);
+        let _ = layout.u;
+    }
+}
