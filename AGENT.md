@@ -45,6 +45,13 @@
 - **文档语言统一用中文**：`AGENT.md`、`docs/`（含 `docs/bugs/`）下的文档一律使用简体中文撰写；代码标识符、协议字段、原始日志与命令可保留英文。每篇 Bug 记录需包含现象、复现方式（如有）、排查过程、根因、修复方案与验证结果，并在 `docs/bugs/README.md` 中登记。对外英文入口 `README.md` 与 `README.zh.md` 保持双语对应；`docs/FEATURES.md` 与 `docs/FEATURES.zh.md` 均为中文内容，需同步更新。
 - **文档与实现一致**：`README.md`、`README.zh.md`、`docs/FEATURES.md` 与 `docs/FEATURES.zh.md` 只写已经实现并验证过的功能。
 
+## 版本号规则
+
+- **暂不允许发布正式版本 `v1.0.0`**：在收到进一步明确许可前，所有版本号必须保持在 `v0.x.y` 范围内，禁止将版本推进到 `v1.0.0`（或任何 `v1+` 正式版本）。
+- **推进功能版本**：仅在用户明确要求「推进功能版本」时推进次版本号，即 `v0.x.y → v0.(x+1).0`（例如 `v0.2.1 → v0.3.0`），并同步更新 `Cargo.toml`、`webui/package.json`、`Cargo.lock`、相关文档版本引用与 `.github/release-notes/v<版本>.md`。**推送到 GitHub 前必须先请求用户确认**，得到确认后才能推送。
+- **推进补丁版本**：仅在用户明确要求「推进补丁版本」时推进末位修订号，保持在当前 `v0.x` 线上递增，即 `v0.x.y → v0.x.(y+1)`（例如 `v0.2.1 → v0.2.2`）。
+- **禁止擅自升级版本号**：用户未明确要求推进版本时，不得修改 `Cargo.toml` / `webui/package.json` 中的版本号，也不得创建或推送版本标签。
+
 ## 版本与发布流程
 
 1. 更新 `Cargo.toml` 中的 `[workspace.package].version` 与 `webui/package.json` 的 `"version"`（并刷新 `Cargo.lock`）。
