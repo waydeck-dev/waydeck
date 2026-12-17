@@ -191,6 +191,12 @@ impl OsdState {
         self.bump();
     }
 
+    /// True while the main menu or virtual keyboard is expanded. Used by the session loop
+    /// to temporarily raise encoder quality for the OSD overlay.
+    pub fn panel_open(&self) -> bool {
+        self.panel != Panel::Closed
+    }
+
     /// True when the OSD currently needs the software cursor to be visible even if the
     /// game holds a pointer lock (relative pointer mode).
     pub fn wants_cursor(&self, px: f32, py: f32) -> bool {
@@ -798,6 +804,38 @@ mod tests {
         let _ = osd.pointer_button(0, false, kb_btn.x + 5.0, kb_btn.y + 5.0);
         let f3 = osd.next_overlay_frame().expect("keyboard frame");
         assert!(f3.pixels.chunks(4).any(|p| p[3] != 0));
+    }
+
+    #[test]
+    fn panel_open_tracks_expanded_state() {
+        let mut osd = new_osd();
+        assert!(!osd.panel_open());
+        click_button(&mut osd);
+        assert!(osd.panel_open());
+        osd.close_panel();
+        assert!(!osd.panel_open());
+    }
+
+    #[test]
+    fn rendered_panel_has_opaque_background_and_bold_bright_text() {
+        let mut osd = new_osd();
+        click_button(&mut osd);
+        let frame = osd.next_overlay_frame().expect("menu frame");
+        let pixels = frame.pixels.chunks_exact(4);
+        let total = pixels.len();
+        let opaque = pixels.clone().filter(|p| p[3] == 255).count();
+        let bright = pixels
+            .filter(|p| p[3] == 255 && p[0] > 240 && p[1] > 240 && p[2] > 240)
+            .count();
+        // Main panel covers 2/5 of the full-height canvas; allow for rounded corners/shadow.
+        assert!(
+            opaque * 3 > total,
+            "panel background must be fully opaque: {opaque}/{total}"
+        );
+        assert!(
+            bright > 200,
+            "bold bright text must survive quantization: {bright} bright pixels"
+        );
     }
 
     #[test]

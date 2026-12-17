@@ -670,6 +670,9 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     let mut stat_window_latency_n: u64 = 0;
     let mut recent_loss: VecDeque<(u64, u32)> = VecDeque::new();
     let mut last_osd_repaint_nudge_us: u64 = 0;
+    // Temporary encoder quality boost while the OSD panel is expanded.
+    let mut osd_quality_boost = false;
+    let mut osd_boost_state_since_us = now_us();
 
     while running.load(Ordering::Relaxed) {
         let iter_t0 = now_us();
@@ -693,6 +696,18 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 };
                 web_cmds.push(WebCommand::UpdateConfig(patch));
             }
+        }
+        if update_osd_quality_boost(
+            &osd,
+            &mut encoder,
+            &mut osd_quality_boost,
+            &mut osd_boost_state_since_us,
+            &recent_loss,
+            iter_t0,
+            cfg.max_bitrate_kbps,
+        ) {
+            // Codec context reopen starts cleanly on an IDR frame.
+            need_idr = true;
         }
         {
             for cmd in web_cmds {
@@ -842,6 +857,12 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                     match VideoEncoder::new(enc_cfg) {
                                         Ok(mut new_enc) => {
                                             new_enc.set_hdr_metadata(active_hdr_metadata);
+                                            if osd_quality_boost {
+                                                let _ = new_enc.set_osd_quality_boost(
+                                                    true,
+                                                    cfg.max_bitrate_kbps,
+                                                );
+                                            }
                                             // Mid-stream preset switch is strictly downstream:
                                             // keep the compositor / game render resolution untouched
                                             // and only let the encoder scale into the new target size.
@@ -990,6 +1011,8 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         osd_handle.lock().unwrap().reset_inputs();
                     }
                     recent_loss.clear();
+                    osd_quality_boost = false;
+                    osd_boost_state_since_us = now_us();
                     stat_window_bytes = 0;
                     stat_window_frames = 0;
                     stat_window_latency_sum_us = 0;
@@ -1744,7 +1767,10 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     target_fps,
                     actual_fps_pm,
                     bitrate_kbps: measured_kbps,
-                    target_bitrate_kbps: last_applied_bitrate_kbps,
+                    target_bitrate_kbps: encoder
+                        .as_ref()
+                        .map(|e| e.effective_bitrate_kbps())
+                        .unwrap_or(last_applied_bitrate_kbps),
                     host_latency_us,
                     quality,
                     quality_detail: loss_events.min(u8::MAX as u32) as u8,
@@ -1831,6 +1857,74 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     let _ = input_thread.join();
     drop(compositor);
     Ok(())
+}
+
+/// Hysteresis delays for the temporary OSD quality boost (in microseconds).
+/// Opening must persist briefly to avoid codec reopen churn on accidental clicks;
+/// closing waits longer so rapid open/close cycles do not thrash the encoder.
+const OSD_BOOST_ON_DELAY_US: u64 = 120_000;
+const OSD_BOOST_OFF_DELAY_US: u64 = 800_000;
+
+/// Updates the temporary encoder bitrate boost while the OSD panel is expanded.
+/// Returns `true` when the effective encoder bitrate changed (caller should force an IDR).
+#[allow(clippy::too_many_arguments)]
+fn update_osd_quality_boost(
+    osd: &Option<OsdHandle>,
+    encoder: &mut Option<VideoEncoder>,
+    boost_active: &mut bool,
+    state_since_us: &mut u64,
+    recent_loss: &VecDeque<(u64, u32)>,
+    now: u64,
+    max_bitrate_kbps: u32,
+) -> bool {
+    let Some(handle) = osd else {
+        return false;
+    };
+    let panel_open = handle.lock().unwrap().panel_open();
+    let loss_events = recent_loss
+        .iter()
+        .filter(|&&(ts, _)| now.saturating_sub(ts) <= 3_000_000)
+        .count();
+    let severe_loss = loss_events >= 6;
+    // Back off immediately on severe congestion so the temporary OSD headroom cannot
+    // worsen an already degraded link.
+    let desired = panel_open && !severe_loss;
+    let delay_us = if desired {
+        OSD_BOOST_ON_DELAY_US
+    } else {
+        OSD_BOOST_OFF_DELAY_US
+    };
+    if desired == *boost_active {
+        *state_since_us = now;
+        return false;
+    }
+    if now.saturating_sub(*state_since_us) < delay_us && !(severe_loss && *boost_active) {
+        return false;
+    }
+    *boost_active = desired;
+    *state_since_us = now;
+    let Some(enc) = encoder.as_mut() else {
+        return false;
+    };
+    let prev_kbps = enc.effective_bitrate_kbps();
+    match enc.set_osd_quality_boost(desired, max_bitrate_kbps) {
+        Ok(()) => {
+            let effective_kbps = enc.effective_bitrate_kbps();
+            info!(
+                enabled = desired,
+                effective_kbps, "OSD temporary quality boost applied"
+            );
+            effective_kbps != prev_kbps
+        }
+        Err(e) => {
+            warn!(
+                error = %format!("{e:#}"),
+                enabled = desired,
+                "OSD temporary quality boost failed"
+            );
+            false
+        }
+    }
 }
 
 /// Pulls the next dirty OSD overlay rectangle (if any) and queues it into the encoder right

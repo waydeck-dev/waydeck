@@ -106,6 +106,20 @@ pub struct EncodedVideoFrame {
     pub encode_us: u64,
 }
 
+/// Multiplier on the ABR/web UI base bitrate while the OSD toolbar is expanded.
+const OSD_QUALITY_BOOST_FACTOR: f64 = 1.4;
+/// Absolute headroom (kbps) guaranteed while boosting, even on heavily throttled links.
+const OSD_QUALITY_BOOST_MIN_ADD_KBPS: u32 = 2_000;
+
+/// Computes the temporary encoder bitrate used while the OSD panel is open.
+/// `cap_kbps` is the session's hard ceiling (user-configured max bitrate); boost never
+/// exceeds it and never lowers the current base bitrate.
+pub(crate) fn osd_boost_bitrate(base_kbps: u32, cap_kbps: u32) -> u32 {
+    let scaled = (base_kbps as f64 * OSD_QUALITY_BOOST_FACTOR).round() as u32;
+    let boosted = scaled.max(base_kbps.saturating_add(OSD_QUALITY_BOOST_MIN_ADD_KBPS));
+    boosted.min(cap_kbps.max(base_kbps))
+}
+
 enum InnerEncoder {
     Vulkan(Box<vulkan::VulkanZeroCopyEncoder>),
     Vaapi(*mut c_void),
@@ -124,6 +138,10 @@ impl Drop for InnerEncoder {
 
 pub struct VideoEncoder {
     cfg: EncoderConfig,
+    /// Bitrate requested by ABR / web UI / OSD actions, independent of any temporary boost.
+    base_bitrate_kbps: u32,
+    osd_quality_boost: bool,
+    osd_boost_cap_kbps: u32,
     inner: InnerEncoder,
     gpu_name: String,
     codec_name: String,
@@ -132,6 +150,7 @@ pub struct VideoEncoder {
 
 impl VideoEncoder {
     pub fn new(cfg: EncoderConfig) -> Result<Self> {
+        let base_bitrate_kbps = cfg.bitrate_kbps;
         match cfg.backend {
             EncoderBackend::Vulkan => {
                 let (tp_spv, conv_spv, linear_spv) = if cfg.pixel_format.is_10bit() {
@@ -150,6 +169,9 @@ impl VideoEncoder {
                 let has_intra_refresh = vk_enc.has_intra_refresh();
                 Ok(Self {
                     cfg,
+                    base_bitrate_kbps,
+                    osd_quality_boost: false,
+                    osd_boost_cap_kbps: u32::MAX,
                     inner: InnerEncoder::Vulkan(Box::new(vk_enc)),
                     gpu_name,
                     codec_name,
@@ -193,6 +215,9 @@ impl VideoEncoder {
                 Ok(Self {
                     gpu_name: format!("VAAPI ({})", cfg.drm_device),
                     cfg,
+                    base_bitrate_kbps,
+                    osd_quality_boost: false,
+                    osd_boost_cap_kbps: u32::MAX,
                     inner: InnerEncoder::Vaapi(ptr),
                     codec_name,
                     has_intra_refresh: false,
@@ -231,17 +256,55 @@ impl VideoEncoder {
         }
     }
 
+    /// Sets the ABR / web UI base bitrate. Any active OSD quality boost is layered on top
+    /// so congestion backoff and recovery never clobber the temporary OSD headroom.
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<()> {
+        self.base_bitrate_kbps = bitrate_kbps;
+        self.apply_current_bitrate()
+    }
+
+    /// Temporarily raises the hardware encoder bitrate while the OSD panel is expanded so
+    /// toolbar text and edges stay legible even when ABR has throttled the game stream.
+    /// `cap_kbps` is the session's hard ceiling; the encoder is only reconfigured when the
+    /// effective bitrate actually changes (avoids repeated `avcodec_open2` churn).
+    pub fn set_osd_quality_boost(&mut self, enabled: bool, cap_kbps: u32) -> Result<()> {
+        let cap = cap_kbps.max(self.base_bitrate_kbps);
+        if self.osd_quality_boost == enabled && (!enabled || self.osd_boost_cap_kbps == cap) {
+            return Ok(());
+        }
+        self.osd_quality_boost = enabled;
+        self.osd_boost_cap_kbps = cap;
+        self.apply_current_bitrate()
+    }
+
+    pub fn osd_quality_boost_active(&self) -> bool {
+        self.osd_quality_boost
+    }
+
+    /// Effective bitrate currently applied to the hardware encoder (base + optional boost).
+    pub fn effective_bitrate_kbps(&self) -> u32 {
+        if self.osd_quality_boost {
+            osd_boost_bitrate(self.base_bitrate_kbps, self.osd_boost_cap_kbps)
+        } else {
+            self.base_bitrate_kbps
+        }
+    }
+
+    fn apply_current_bitrate(&mut self) -> Result<()> {
+        let target = self.effective_bitrate_kbps();
+        if self.cfg.bitrate_kbps == target {
+            return Ok(());
+        }
         match &mut self.inner {
-            InnerEncoder::Vulkan(vk) => vk.set_bitrate_kbps(bitrate_kbps)?,
+            InnerEncoder::Vulkan(vk) => vk.set_bitrate_kbps(target)?,
             InnerEncoder::Vaapi(ptr) => {
-                let rc = unsafe { ffi::pl_vaapi_enc_set_bitrate(*ptr, bitrate_kbps) };
+                let rc = unsafe { ffi::pl_vaapi_enc_set_bitrate(*ptr, target) };
                 if rc < 0 {
-                    bail!("failed to update VAAPI bitrate to {bitrate_kbps} kbps");
+                    bail!("failed to update VAAPI bitrate to {target} kbps");
                 }
             }
         }
-        self.cfg.bitrate_kbps = bitrate_kbps;
+        self.cfg.bitrate_kbps = target;
         Ok(())
     }
 
@@ -429,5 +492,24 @@ impl VideoEncoder {
             }
         };
         Ok(pkt_opt.map(|p| self.finalize_packet(frame_id, render_done_us, p)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::osd_boost_bitrate;
+
+    #[test]
+    fn osd_boost_adds_headroom_within_cap() {
+        assert_eq!(osd_boost_bitrate(80_000, 150_000), 112_000);
+        assert_eq!(osd_boost_bitrate(1_500, 150_000), 3_500);
+        assert_eq!(osd_boost_bitrate(10_000, 150_000), 14_000);
+    }
+
+    #[test]
+    fn osd_boost_respects_cap_and_never_lowers_base() {
+        assert_eq!(osd_boost_bitrate(100_000, 110_000), 110_000);
+        assert_eq!(osd_boost_bitrate(120_000, 100_000), 120_000);
+        assert_eq!(osd_boost_bitrate(0, 0), 0);
     }
 }

@@ -147,3 +147,15 @@ Moonlight Client ──视频/输入──▶ waydeck-server
 - `layout.rs`：新增 `MAIN_PANEL_REF_W/H`、`KEYBOARD_REF_W` 参考尺寸；`MainPanelLayout::scale` / `KeyboardLayout::scale` 承载各自的等比缩放因子；`build_main_panel` 高度取 `h`、宽度 `0.4 · w`，`build_keyboard` 宽度 `0.9 · w`。
 - `render.rs`：`draw_main_panel` / `draw_keyboard` 使用各自 `scale` 绘制全部文本、圆角、描边与图标，保证文字等比放大。
 - 新增尺寸单测：`main_panel_is_full_height_two_fifths_width_and_scales_with_native_resolution`、`virtual_keyboard_is_enlarged_and_proportional`；在 2560×1664 / 1920×1080 / 1280×720 下均验证通过，渲染预览目视确认无文字溢出或错位。
+
+### 七、低码率清晰度加固（2026-12-18）
+
+原版 Moonlight 只有一路视频通道，无法在客户端叠加独立高清控件层；服务端拆分双编码流再合并或逐 CTU QP Map（ROI）需要自研 Vulkan 编码后端，成本与收益不匹配。改为两项客户端无关、低成本的缓解措施：
+
+1. **OSD 展开期间临时抬升编码码率**（`encode/mod.rs`、`session/mod.rs`）：
+   - `VideoEncoder` 分离 ABR/WebUI 设定的 `base_bitrate_kbps` 与硬件实际生效码率；临时提升按基础码率 `×1.4`（至少 `+2000 kbps`）计算，并夹紧到 `--max-bitrate-kbps` 上限，永不低于基础码率。
+   - 主循环 `update_osd_quality_boost` 在 OSD 面板/虚拟键盘展开且持续 ≥120ms、最近 3 秒丢包事件 <6 次时开启；收起持续 ≥800ms 后恢复，严重丢包（≥6 次/3s）立即撤销。滞回避免误触与反复 `avcodec_open2` 重建；生效码率变化时才重开编解码器并强制 IDR。
+   - 与 ABR 回退/恢复、WebUI/MCP 热更新叠加而不互相覆盖；OSD 统计中「目标码率」显示当前生效值。
+2. **UI 自身抗量化**（`osd/render.rs`）：优先加载 Noto Sans CJK Bold / DejaVu Sans Bold 粗体字形；主面板与虚拟键盘改为完全不透明实色底；描边、分隔线、键帽边界加粗并提高对比度，次要文字与提示字号同步增大。
+
+验证：`cargo test --workspace` 全绿（新增 `osd_boost_*`、`panel_open_tracks_expanded_state`、`rendered_panel_has_opaque_background_and_bold_bright_text` 单测）；1920×1080 渲染预览确认粗体文字、不透明底与键帽边界清晰，无裁切或错位。

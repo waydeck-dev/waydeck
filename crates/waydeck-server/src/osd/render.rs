@@ -18,7 +18,25 @@ use super::layout::{
     UiLayout,
 };
 
+/// Bold-first font list: heavier glyph strokes survive aggressive HEVC quantization far
+/// better than thin regular strokes when ABR throttles the game stream.
 const FONT_CANDIDATES: &[(&str, &[u32])] = &[
+    ("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", &[2, 0, 1]),
+    (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        &[2, 0],
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        &[2, 0],
+    ),
+    ("/usr/share/fonts/noto-cjk/NotoSansSC-Bold.otf", &[0]),
+    ("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", &[0]),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", &[0]),
+    (
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+        &[2, 0, 1],
+    ),
     (
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         &[2, 0, 1],
@@ -65,13 +83,15 @@ fn rgb(r: u8, g: u8, b: u8, a: f32) -> Color {
     Color::from_rgba8(r, g, b, (a * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
-const C_TEXT: (u8, u8, u8) = (244, 247, 252);
-const C_SECONDARY: (u8, u8, u8) = (156, 167, 184);
-const C_MUTED: (u8, u8, u8) = (112, 123, 142);
-const C_ACCENT: (u8, u8, u8) = (92, 150, 255);
-const C_GOOD: (u8, u8, u8) = (84, 214, 154);
-const C_WARN: (u8, u8, u8) = (245, 190, 86);
-const C_BAD: (u8, u8, u8) = (255, 110, 110);
+/// High-contrast palette: flat opaque fills and bright foregrounds resist 4:2:0 chroma
+/// subsampling and coarse quantization at low game bitrates.
+const C_TEXT: (u8, u8, u8) = (255, 255, 255);
+const C_SECONDARY: (u8, u8, u8) = (202, 212, 228);
+const C_MUTED: (u8, u8, u8) = (172, 184, 204);
+const C_ACCENT: (u8, u8, u8) = (108, 166, 255);
+const C_GOOD: (u8, u8, u8) = (104, 232, 172);
+const C_WARN: (u8, u8, u8) = (255, 206, 112);
+const C_BAD: (u8, u8, u8) = (255, 128, 128);
 
 fn solid(color: Color) -> Paint<'static> {
     let mut p = Paint::default();
@@ -331,13 +351,13 @@ fn draw_button(pm: &mut PixmapMut, w: u32, h: u32, layout: &UiLayout, state: &Os
     };
     fill_circle(pm, cx, cy, r, bg);
     let border = if active {
-        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.95 * a)
+        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 1.0 * a)
     } else {
-        rgb(255, 255, 255, 0.26 * a)
+        rgb(255, 255, 255, 0.42 * a)
     };
-    if let Some(circle) = PathBuilder::from_circle(cx, cy, r - 1.0 * layout.u) {
+    if let Some(circle) = PathBuilder::from_circle(cx, cy, r - 1.4 * layout.u) {
         let stroke = Stroke {
-            width: 1.8 * layout.u,
+            width: 2.6 * layout.u,
             ..Default::default()
         };
         pm.stroke_path(
@@ -351,8 +371,8 @@ fn draw_button(pm: &mut PixmapMut, w: u32, h: u32, layout: &UiLayout, state: &Os
 
     // "Tune / sliders" glyph: three horizontal tracks with accent knobs.
     let half = r * 0.52;
-    let lw = (r * 0.115).max(1.5);
-    let track = rgb(236, 241, 250, 0.92 * a);
+    let lw = (r * 0.13).max(2.2);
+    let track = rgb(255, 255, 255, 0.96 * a);
     let knob = rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 1.0 * a);
     let ys = [cy - r * 0.36, cy, cy + r * 0.36];
     let knob_x = [cx + half * 0.42, cx - half * 0.45, cx + half * 0.08];
@@ -376,11 +396,11 @@ fn draw_main_panel(
 ) {
     let radius = 18.0 * u;
     draw_shadow_rect(pm, panel.rect, radius, u);
-    fill_round_rect(pm, panel.rect, radius, rgb(18, 21, 28, 0.955));
-    stroke_round_rect(pm, panel.rect, radius, rgb(255, 255, 255, 0.11), 1.0 * u);
+    fill_round_rect(pm, panel.rect, radius, rgb(14, 17, 24, 1.0));
+    stroke_round_rect(pm, panel.rect, radius, rgb(255, 255, 255, 0.28), 2.0 * u);
 
     // Title row.
-    let title_size = 22.0 * u;
+    let title_size = 23.0 * u;
     let title_base = panel.title_rect.y + panel.title_rect.h * 0.74;
     draw_text(
         pm.data_mut(),
@@ -393,7 +413,7 @@ fn draw_main_panel(
         (C_TEXT.0, C_TEXT.1, C_TEXT.2, 1.0),
         Align::Left,
     );
-    let hint_size = 12.5 * u;
+    let hint_size = 14.0 * u;
     draw_text(
         pm.data_mut(),
         w,
@@ -407,7 +427,7 @@ fn draw_main_panel(
     );
 
     // Section captions.
-    let caption_size = 14.0 * u;
+    let caption_size = 15.5 * u;
     for (rect, label) in [
         (&panel.strategy_caption, "串流策略"),
         (&panel.resolution_caption, "分辨率"),
@@ -453,8 +473,8 @@ fn draw_main_panel(
         pm,
         kb,
         kb_radius,
-        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.55),
-        1.2 * u,
+        rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.80),
+        2.0 * u,
     );
     // Keyboard glyph.
     let icon_w = 26.0 * u;
@@ -462,15 +482,15 @@ fn draw_main_panel(
     let icon_x = kb.x + 16.0 * u;
     let icon_y = kb.y + (kb.h - icon_h) * 0.5;
     let icon_rect = RectF::new(icon_x, icon_y, icon_w, icon_h);
-    stroke_round_rect(pm, icon_rect, 4.0 * u, rgb(150, 185, 255, 0.95), 1.6 * u);
+    stroke_round_rect(pm, icon_rect, 4.0 * u, rgb(170, 205, 255, 0.98), 2.2 * u);
     for row in 0..2 {
         for col in 0..4 {
             let dx = icon_x + (5.0 + col as f32 * 5.0) * u;
             let dy = icon_y + (5.5 + row as f32 * 4.5) * u;
-            fill_circle(pm, dx, dy, 1.15 * u, rgb(190, 210, 255, 0.95));
+            fill_circle(pm, dx, dy, 1.5 * u, rgb(210, 226, 255, 0.98));
         }
     }
-    let kb_label_size = 17.0 * u;
+    let kb_label_size = 18.0 * u;
     draw_text(
         pm.data_mut(),
         w,
@@ -498,8 +518,8 @@ fn draw_main_panel(
     let s = &state.stats;
     let rows = build_stat_rows(s);
     let row_h = panel.stats_rect.h / rows.len().max(1) as f32;
-    let label_size = 15.5 * u;
-    let value_size = 15.5 * u;
+    let label_size = 16.5 * u;
+    let value_size = 16.5 * u;
     for (i, (label, value, color)) in rows.iter().enumerate() {
         let row_y = panel.stats_rect.y + i as f32 * row_h;
         let baseline = row_y + row_h * 0.5 + label_size * 0.36;
@@ -534,8 +554,8 @@ fn draw_main_panel(
                 sep_y,
                 panel.stats_rect.right(),
                 sep_y,
-                1.0 * u,
-                rgb(255, 255, 255, 0.06),
+                1.5 * u,
+                rgb(255, 255, 255, 0.18),
             );
         }
     }
@@ -561,9 +581,9 @@ fn draw_chip(pm: &mut PixmapMut, w: u32, h: u32, u: f32, state: &OsdState, chip:
         fill_round_rect(pm, chip.rect, radius, rgb(255, 255, 255, 0.075));
     }
     if !chip.active {
-        stroke_round_rect(pm, chip.rect, radius, rgb(255, 255, 255, 0.09), 1.0 * u);
+        stroke_round_rect(pm, chip.rect, radius, rgb(255, 255, 255, 0.24), 1.6 * u);
     }
-    let size = 16.5 * u;
+    let size = 17.5 * u;
     let baseline = chip.rect.y + chip.rect.h * 0.5 + size * 0.36;
     let color = if chip.active {
         (255u8, 255u8, 255u8)
@@ -641,10 +661,10 @@ fn draw_keyboard(
 ) {
     let radius = 18.0 * u;
     draw_shadow_rect(pm, kb.rect, radius, u);
-    fill_round_rect(pm, kb.rect, radius, rgb(16, 19, 26, 0.96));
-    stroke_round_rect(pm, kb.rect, radius, rgb(255, 255, 255, 0.11), 1.0 * u);
+    fill_round_rect(pm, kb.rect, radius, rgb(12, 15, 22, 1.0));
+    stroke_round_rect(pm, kb.rect, radius, rgb(255, 255, 255, 0.28), 2.0 * u);
 
-    let header_size = 17.0 * u;
+    let header_size = 18.0 * u;
     let header_base = kb.header_rect.y + kb.header_rect.h * 0.74;
     draw_text(
         pm.data_mut(),
@@ -657,7 +677,7 @@ fn draw_keyboard(
         (C_TEXT.0, C_TEXT.1, C_TEXT.2, 1.0),
         Align::Left,
     );
-    let hint_size = 12.5 * u;
+    let hint_size = 14.0 * u;
     draw_text(
         pm.data_mut(),
         w,
@@ -694,14 +714,14 @@ fn draw_keyboard(
             (rgb(255, 255, 255, 0.18), C_TEXT)
         } else {
             match def.kind {
-                KeyKind::Char => (rgb(255, 255, 255, 0.095), C_TEXT),
-                _ => (rgb(255, 255, 255, 0.055), C_SECONDARY),
+                KeyKind::Char => (rgb(255, 255, 255, 0.16), C_TEXT),
+                _ => (rgb(255, 255, 255, 0.11), C_SECONDARY),
             }
         };
         let key_radius = 8.0 * u;
         fill_round_rect(pm, r, key_radius, bg);
         if !pressed && !sticky_shift {
-            stroke_round_rect(pm, r, key_radius, rgb(255, 255, 255, 0.10), 1.0 * u);
+            stroke_round_rect(pm, r, key_radius, rgb(255, 255, 255, 0.24), 1.6 * u);
         }
         if def.kind == KeyKind::Shift && state.shift_on {
             fill_circle(
@@ -718,7 +738,7 @@ fn draw_keyboard(
             _ => def.label,
         };
         let is_special = def.kind != KeyKind::Char;
-        let size = if is_special { 14.5 * u } else { 19.0 * u };
+        let size = if is_special { 15.5 * u } else { 20.0 * u };
         let fitted = fit_text(label, size, r.w - 8.0 * u);
         let baseline = r.y + r.h * 0.5 + size * 0.355;
         draw_text(
