@@ -15,7 +15,7 @@ use super::OsdState;
 use super::keyboard::{self, KeyKind};
 use super::layout::{
     ChipLayout, HitAction, KeyboardLayout, MainPanelLayout, NetQuality, OsdStats, Panel, RectF,
-    UiLayout,
+    StatsHudLayout, UiLayout,
 };
 
 /// Bold-first font list: heavier glyph strokes survive aggressive HEVC quantization far
@@ -310,6 +310,9 @@ pub(super) fn render_frame(state: &OsdState, layout: &UiLayout, w: u32, h: u32, 
         draw_keyboard(&mut pm, w, h, kb.scale, state, kb);
     }
     draw_button(&mut pm, w, h, layout, state);
+    if let Some(hud) = &layout.hud {
+        draw_stats_hud(&mut pm, w, h, state, hud);
+    }
 }
 
 fn draw_shadow_rect(pm: &mut PixmapMut, r: RectF, radius: f32, u: f32) {
@@ -551,6 +554,100 @@ fn draw_main_panel(
         Align::Right,
     );
 
+    // Compact top-center HUD toggle row.
+    let hud_btn = panel.hud_btn;
+    let hud_radius = 12.0 * u;
+    let hud_hover = matches!(state.hover, Some(HitAction::ToggleHud));
+    if state.hud_enabled {
+        fill_round_rect(
+            pm,
+            hud_btn,
+            hud_radius,
+            rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.16),
+        );
+    } else if hud_hover {
+        fill_round_rect(
+            pm,
+            hud_btn,
+            hud_radius,
+            rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.10),
+        );
+    } else {
+        fill_round_rect(pm, hud_btn, hud_radius, rgb(255, 255, 255, 0.78));
+    }
+    stroke_round_rect(
+        pm,
+        hud_btn,
+        hud_radius,
+        rgb(
+            C_ACCENT.0,
+            C_ACCENT.1,
+            C_ACCENT.2,
+            if state.hud_enabled { 0.95 } else { 0.72 },
+        ),
+        2.0 * u,
+    );
+    let hud_label_size = 18.0 * u;
+    draw_text(
+        pm.data_mut(),
+        w,
+        h,
+        "顶部精简信息",
+        hud_btn.x + 16.0 * u,
+        hud_btn.y + hud_btn.h * 0.5 + hud_label_size * 0.36,
+        hud_label_size,
+        (C_TEXT.0, C_TEXT.1, C_TEXT.2, 1.0),
+        Align::Left,
+    );
+    let sw_w = 38.0 * u;
+    let sw_h = 20.0 * u;
+    let sw_x = hud_btn.right() - 18.0 * u - sw_w;
+    let sw_y = hud_btn.y + (hud_btn.h - sw_h) * 0.5;
+    let sw_rect = RectF::new(sw_x, sw_y, sw_w, sw_h);
+    fill_round_rect(
+        pm,
+        sw_rect,
+        sw_h * 0.5,
+        if state.hud_enabled {
+            rgb(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 0.96)
+        } else {
+            rgb(C_MUTED.0, C_MUTED.1, C_MUTED.2, 0.28)
+        },
+    );
+    let knob_x = if state.hud_enabled {
+        sw_rect.right() - sw_h * 0.5
+    } else {
+        sw_rect.x + sw_h * 0.5
+    };
+    fill_circle(
+        pm,
+        knob_x,
+        sw_rect.y + sw_h * 0.5,
+        sw_h * 0.36,
+        rgb(255, 255, 255, 0.98),
+    );
+    let status_text = if state.hud_enabled {
+        "已开启"
+    } else {
+        "已关闭"
+    };
+    let status_size = 14.5 * u;
+    draw_text(
+        pm.data_mut(),
+        w,
+        h,
+        status_text,
+        sw_rect.x - 10.0 * u,
+        hud_btn.y + hud_btn.h * 0.5 + status_size * 0.36,
+        status_size,
+        if state.hud_enabled {
+            (C_ACCENT.0, C_ACCENT.1, C_ACCENT.2, 1.0)
+        } else {
+            (C_MUTED.0, C_MUTED.1, C_MUTED.2, 1.0)
+        },
+        Align::Right,
+    );
+
     // Live stats rows.
     let s = &state.stats;
     let rows = build_stat_rows(s);
@@ -649,13 +746,13 @@ fn draw_chip(pm: &mut PixmapMut, w: u32, h: u32, u: f32, state: &OsdState, chip:
 }
 
 fn build_stat_rows(s: &OsdStats) -> Vec<(&'static str, String, (u8, u8, u8))> {
-    let bitrate = if s.bitrate_kbps == 0 && s.target_bitrate_kbps == 0 {
+    let bitrate = if s.bitrate_kbps == 0 && s.cap_bitrate_kbps == 0 {
         "--".to_owned()
-    } else if s.target_bitrate_kbps > 0 {
+    } else if s.cap_bitrate_kbps > 0 {
         format!(
             "{:.1} / {:.0} Mbps",
             s.bitrate_kbps as f32 / 1000.0,
-            s.target_bitrate_kbps as f32 / 1000.0
+            s.cap_bitrate_kbps as f32 / 1000.0
         )
     } else {
         format!("{:.1} Mbps", s.bitrate_kbps as f32 / 1000.0)
@@ -693,6 +790,116 @@ fn build_stat_rows(s: &OsdStats) -> Vec<(&'static str, String, (u8, u8, u8))> {
         ("延迟", latency, C_TEXT),
         ("网络质量", quality, q_color),
     ]
+}
+
+fn draw_stats_hud(pm: &mut PixmapMut, w: u32, h: u32, state: &OsdState, hud: &StatsHudLayout) {
+    let s = &state.stats;
+    let bitrate = if s.bitrate_kbps == 0 && s.cap_bitrate_kbps == 0 {
+        "--".to_owned()
+    } else if s.cap_bitrate_kbps > 0 {
+        format!(
+            "{:.1}/{:.1} Mbps",
+            s.bitrate_kbps as f32 / 1000.0,
+            s.cap_bitrate_kbps as f32 / 1000.0
+        )
+    } else {
+        format!("{:.1} Mbps", s.bitrate_kbps as f32 / 1000.0)
+    };
+    let latency = if s.host_latency_us == 0 {
+        "--".to_owned()
+    } else {
+        format!("{:.1} ms", s.host_latency_us as f32 / 1000.0)
+    };
+    let fps = if s.actual_fps_pm > 0 {
+        format!("{:.1} FPS", s.actual_fps_pm as f32 / 100.0)
+    } else if s.target_fps > 0 {
+        format!("{} FPS", s.target_fps)
+    } else {
+        "--".to_owned()
+    };
+    let (q_color, quality) = match s.quality {
+        NetQuality::Unknown => (C_SECONDARY, "--"),
+        NetQuality::Excellent => (C_GOOD, "优秀"),
+        NetQuality::Good => (C_GOOD, "良好"),
+        NetQuality::Fair => (C_WARN, "一般"),
+        NetQuality::Poor => (C_BAD, "较差"),
+    };
+    let items: [(&str, String, (u8, u8, u8)); 4] = [
+        ("码率 ", bitrate, C_TEXT),
+        ("延迟 ", latency, C_TEXT),
+        ("帧率 ", fps, C_TEXT),
+        ("网络 ", quality.to_owned(), q_color),
+    ];
+    let sep = "  ·  ";
+    let min_font = 9.0 * hud.scale;
+    let mut font = 15.0 * hud.scale;
+    let pad = 10.0 * hud.scale;
+    let line_width = |font: f32| -> f32 {
+        let sep_w = text_width(sep, font);
+        items
+            .iter()
+            .map(|(label, value, _)| text_width(label, font) + text_width(value, font))
+            .sum::<f32>()
+            + sep_w * (items.len() as f32 - 1.0)
+    };
+    while font > min_font && line_width(font) > hud.rect.w - 2.0 * pad {
+        font = (font - 0.5 * hud.scale).max(min_font);
+    }
+    let content_w = line_width(font);
+    let bg_w = (content_w + 2.0 * pad).min(hud.rect.w);
+    let bg_h = (font * 1.75).min(hud.rect.h);
+    let bg = RectF::new(
+        (w as f32 - bg_w) * 0.5,
+        hud.rect.y + (hud.rect.h - bg_h) * 0.5,
+        bg_w,
+        bg_h,
+    );
+    // Keep the HUD unobtrusive: a flat, semi-transparent light-gray rectangle with no
+    // capsule shape or accent border.
+    fill_round_rect(pm, bg, 0.0, rgb(190, 190, 190, 0.40));
+    let baseline = bg.y + bg.h * 0.5 + font * 0.36;
+    let mut x = bg.x + pad;
+    let sep_w = text_width(sep, font);
+    for (i, (label, value, color)) in items.iter().enumerate() {
+        if i > 0 {
+            draw_text(
+                pm.data_mut(),
+                w,
+                h,
+                sep,
+                x,
+                baseline,
+                font,
+                (C_MUTED.0, C_MUTED.1, C_MUTED.2, 0.95),
+                Align::Left,
+            );
+            x += sep_w;
+        }
+        let label_w = draw_text(
+            pm.data_mut(),
+            w,
+            h,
+            label,
+            x,
+            baseline,
+            font,
+            (C_SECONDARY.0, C_SECONDARY.1, C_SECONDARY.2, 1.0),
+            Align::Left,
+        );
+        x += label_w;
+        let value_w = draw_text(
+            pm.data_mut(),
+            w,
+            h,
+            value,
+            x,
+            baseline,
+            font,
+            (color.0, color.1, color.2, 1.0),
+            Align::Left,
+        );
+        x += value_w;
+    }
 }
 
 fn draw_keyboard(

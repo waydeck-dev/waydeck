@@ -70,6 +70,8 @@ pub struct OsdState {
     pub revealed: bool,
     pub panel: Panel,
     pub shift_on: bool,
+    /// Compact top-center live statistics HUD toggle (persists across sessions/panel closes).
+    pub hud_enabled: bool,
     pub pressed_key: Option<usize>,
     pub hover: Option<HitAction>,
     pub stats: OsdStats,
@@ -98,6 +100,7 @@ impl OsdState {
             revealed: false,
             panel: Panel::Closed,
             shift_on: false,
+            hud_enabled: false,
             pressed_key: None,
             hover: None,
             stats: OsdStats::default(),
@@ -127,6 +130,7 @@ impl OsdState {
             strategy: self.stats.strategy,
             resolution_preset: self.stats.resolution_preset,
             shift_on: self.shift_on,
+            hud_enabled: self.hud_enabled,
         };
         compute_layout(&params)
     }
@@ -167,7 +171,8 @@ impl OsdState {
         if self.stats == stats {
             return;
         }
-        let changed_visible = self.panel != Panel::Closed;
+        let changed_visible =
+            self.panel != Panel::Closed || (self.hud_enabled && self.panel != Panel::Main);
         self.stats = stats;
         if changed_visible {
             self.bump();
@@ -344,6 +349,11 @@ impl OsdState {
                         self.panel = Panel::Keyboard;
                         self.pressed_key = None;
                         self.hover = None;
+                        self.bump();
+                    }
+                    HitAction::ToggleHud => {
+                        self.hud_enabled = !self.hud_enabled;
+                        self.hover = Some(action);
                         self.bump();
                     }
                     HitAction::Key(idx) => {
@@ -814,6 +824,103 @@ mod tests {
         assert!(osd.panel_open());
         osd.close_panel();
         assert!(!osd.panel_open());
+    }
+
+    #[test]
+    fn hud_toggle_shows_top_center_stats_and_persists_across_session_reset() {
+        let mut osd = OsdState::new(1280, 720);
+        click_button(&mut osd);
+        let btn = osd.layout().main_panel.as_ref().unwrap().hud_btn;
+        let down = osd.pointer_button(0, true, btn.x + 5.0, btn.y + 5.0);
+        assert!(down.consumed);
+        let up = osd.pointer_button(0, false, btn.x + 5.0, btn.y + 5.0);
+        assert!(up.consumed);
+        assert!(osd.hud_enabled);
+        // The compact HUD is hidden while the full-height main drawer is open.
+        assert!(osd.layout().hud.is_none());
+
+        // Close the drawer -> the HUD appears at the top center.
+        let _ = osd.pointer_button(0, true, 40.0, 40.0);
+        let _ = osd.pointer_button(0, false, 40.0, 40.0);
+        assert_eq!(osd.panel, Panel::Closed);
+        let layout = osd.layout();
+        let hud = layout.hud.expect("compact HUD must be visible");
+        assert!((hud.rect.x + hud.rect.w * 0.5 - osd.screen_w * 0.5).abs() < 1.0);
+        assert!(hud.rect.y < osd.screen_h * 0.05);
+        assert!(hud.rect.right() <= osd.screen_w + 0.5);
+
+        // New session input reset collapses the drawer but keeps the HUD preference.
+        osd.reset_inputs();
+        assert!(osd.hud_enabled);
+        assert!(osd.layout().hud.is_some());
+
+        // Toggle it off again from the toolbar.
+        click_button(&mut osd);
+        let btn = osd.layout().main_panel.as_ref().unwrap().hud_btn;
+        let _ = osd.pointer_button(0, true, btn.x + 5.0, btn.y + 5.0);
+        let _ = osd.pointer_button(0, false, btn.x + 5.0, btn.y + 5.0);
+        assert!(!osd.hud_enabled);
+    }
+
+    #[test]
+    fn hud_renders_in_top_center_band_and_refreshes_with_stats() {
+        let mut osd = OsdState::new(1280, 720);
+        osd.hud_enabled = true;
+        osd.update_stats(OsdStats {
+            stream_w: 1280,
+            stream_h: 720,
+            target_fps: 60,
+            actual_fps_pm: 5_990,
+            bitrate_kbps: 3_400,
+            cap_bitrate_kbps: 4_000,
+            host_latency_us: 12_300,
+            quality: NetQuality::Good,
+            ..Default::default()
+        });
+        let frame = osd.next_overlay_frame().expect("HUD frame");
+        let [dx, dy, dw, dh] = frame.dirty;
+        assert_eq!((dx, dy, dw, dh), (0, 0, 1280, 720));
+        let mut top_center_alpha = 0u64;
+        let mut gray_rect_pixels = 0u64;
+        for y in 0..48usize {
+            for x in 160..1120usize {
+                let idx = ((y * 1280 + x) * 4) as usize;
+                let (r, g, b, a) = (
+                    frame.pixels[idx],
+                    frame.pixels[idx + 1],
+                    frame.pixels[idx + 2],
+                    frame.pixels[idx + 3],
+                );
+                if frame.pixels[idx + 3] != 0 {
+                    top_center_alpha += 1;
+                }
+                if (60..=140).contains(&a) && r == g && g == b {
+                    gray_rect_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            top_center_alpha > 500,
+            "HUD text/background must draw in the top-center band: {top_center_alpha} pixels"
+        );
+        assert!(
+            gray_rect_pixels > 3_000,
+            "HUD background must be a semi-transparent neutral-gray rectangle: {gray_rect_pixels} pixels"
+        );
+
+        // Stats changes force a new incremental frame while the HUD is visible.
+        osd.update_stats(OsdStats {
+            bitrate_kbps: 3_500,
+            ..osd.stats
+        });
+        assert!(osd.next_overlay_frame().is_some());
+        // Once disabled, stats-only changes no longer dirty the overlay.
+        osd.hud_enabled = false;
+        osd.update_stats(OsdStats {
+            bitrate_kbps: 3_600,
+            ..osd.stats
+        });
+        assert!(osd.next_overlay_frame().is_none());
     }
 
     #[test]

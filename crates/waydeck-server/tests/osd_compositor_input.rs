@@ -96,7 +96,22 @@ fn osd_toolbar_opens_acts_and_collapses_via_compositor_input() {
         "clicking a strategy chip must queue SetStrategy"
     );
 
-    // 3. Open the virtual keyboard submenu, then click outside to collapse everything.
+    // 3. Enable the compact top-center HUD from the toolbar.
+    let hud_btn = {
+        let guard = osd.lock().unwrap();
+        guard.layout().main_panel.as_ref().expect("panel").hud_btn
+    };
+    click(
+        &comp,
+        hud_btn.x + hud_btn.w * 0.5,
+        hud_btn.y + hud_btn.h * 0.5,
+    );
+    assert!(
+        wait_until(|| osd.lock().unwrap().hud_enabled),
+        "clicking the HUD toggle must enable the compact stats overlay"
+    );
+
+    // 4. Open the virtual keyboard submenu, then click outside to collapse everything.
     let kb = {
         let guard = osd.lock().unwrap();
         guard.layout().main_panel.as_ref().expect("panel").keyboard_btn
@@ -114,5 +129,9 @@ fn osd_toolbar_opens_acts_and_collapses_via_compositor_input() {
     assert!(
         !osd.lock().unwrap().revealed,
         "docked button must retract after collapsing"
+    );
+    assert!(
+        osd.lock().unwrap().layout().hud.is_some(),
+        "enabled HUD must appear once the main drawer is closed"
     );
 }

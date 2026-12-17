@@ -23,7 +23,7 @@ pub const DOCKED_ALPHA: f32 = 0.45;
 /// Reference design size (at unit scale 1.0) for proportional scaling of the full-height
 /// side drawer and the virtual keyboard against the negotiated native output resolution.
 pub const MAIN_PANEL_REF_W: f32 = 440.0;
-pub const MAIN_PANEL_REF_H: f32 = 482.0;
+pub const MAIN_PANEL_REF_H: f32 = 542.0;
 pub const KEYBOARD_REF_W: f32 = 1040.0;
 /// How close (in button diameters) the button must be released near an edge to snap-dock.
 const DOCK_SNAP_FACTOR: f32 = 1.6;
@@ -95,6 +95,8 @@ pub enum HitAction {
     Strategy(&'static str),
     Resolution(&'static str),
     OpenKeyboard,
+    /// Toggles the compact top-center live statistics HUD.
+    ToggleHud,
     /// Flattened virtual-keyboard key index (see `keyboard::flat_keys`).
     Key(usize),
 }
@@ -110,10 +112,10 @@ pub struct OsdStats {
     pub target_fps: u32,
     /// Measured frames sent per second.
     pub actual_fps_pm: u32, // frames per second * 100
-    /// Measured egress video bitrate (kbps).
+    /// Measured total egress bitrate including video/FEC and estimated audio (kbps).
     pub bitrate_kbps: u32,
-    /// Encoder target bitrate (kbps).
-    pub target_bitrate_kbps: u32,
+    /// Client-requested total session bitrate cap (kbps).
+    pub cap_bitrate_kbps: u32,
     /// Host pipeline latency (commit -> encoded/sent), microseconds.
     pub host_latency_us: u32,
     pub quality: NetQuality,
@@ -221,6 +223,7 @@ pub struct LayoutParams {
     pub strategy: Option<&'static str>,
     pub resolution_preset: Option<&'static str>,
     pub shift_on: bool,
+    pub hud_enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -243,6 +246,8 @@ pub struct MainPanelLayout {
     pub resolution_caption: RectF,
     pub resolution_chips: Vec<ChipLayout>,
     pub keyboard_btn: RectF,
+    /// Button that toggles the top-center compact statistics HUD.
+    pub hud_btn: RectF,
     pub stats_caption: RectF,
     pub stats_rect: RectF,
     pub regions: Vec<(RectF, HitAction)>,
@@ -277,8 +282,18 @@ pub struct UiLayout {
     pub button_alpha: f32,
     pub main_panel: Option<MainPanelLayout>,
     pub keyboard: Option<KeyboardLayout>,
+    /// Compact top-center live stats HUD (when enabled and not obscured by the main drawer).
+    pub hud: Option<StatsHudLayout>,
     /// Bounding box of everything drawn (already inflated for shadows, clamped to screen).
     pub content_rect: RectF,
+}
+
+#[derive(Clone, Debug)]
+pub struct StatsHudLayout {
+    /// Maximum horizontal band reserved for the top-center HUD; the renderer shrinks the
+    /// pill to the measured text width inside this rect.
+    pub rect: RectF,
+    pub scale: f32,
 }
 
 impl UiLayout {
@@ -338,6 +353,7 @@ pub fn compute_layout(p: &LayoutParams) -> UiLayout {
         button_alpha,
         main_panel: None,
         keyboard: None,
+        hud: None,
         content_rect: RectF::new(
             rendered_center.0 - r - 18.0 * u,
             rendered_center.1 - r - 18.0 * u,
@@ -361,6 +377,11 @@ pub fn compute_layout(p: &LayoutParams) -> UiLayout {
             ui.keyboard = Some(kb);
         }
     }
+    if p.hud_enabled && p.panel != Panel::Main {
+        let hud = build_stats_hud(w, h);
+        ui.content_rect = ui.content_rect.union(&hud.rect.inflate(6.0 * hud.scale));
+        ui.hud = Some(hud);
+    }
     // Clamp content rect to screen bounds.
     let x0 = ui.content_rect.x.floor().max(0.0);
     let y0 = ui.content_rect.y.floor().max(0.0);
@@ -368,6 +389,17 @@ pub fn compute_layout(p: &LayoutParams) -> UiLayout {
     let y1 = ui.content_rect.bottom().ceil().min(h);
     ui.content_rect = RectF::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0));
     ui
+}
+
+fn build_stats_hud(w: f32, h: f32) -> StatsHudLayout {
+    // Keep the HUD readable on 720p outputs without making it large relative to 1664p+.
+    let scale = (h / 1080.0).clamp(0.85, 2.0);
+    let max_w = (w * 0.86).min(900.0 * scale);
+    let height = 30.0 * scale;
+    StatsHudLayout {
+        rect: RectF::new(((w - max_w) * 0.5).max(0.0), 8.0 * scale, max_w, height),
+        scale,
+    }
 }
 
 fn build_main_panel(
@@ -405,6 +437,7 @@ fn build_main_panel(
     let chip_h = 42.0 * pu;
     let mut section_gap = 18.0 * pu;
     let kb_btn_h = 46.0 * pu;
+    let hud_btn_h = 42.0 * pu;
     let stats_caption_h = 18.0 * pu;
     let stats_rows = 5.0;
     let mut stats_row_h = 28.0 * pu;
@@ -424,12 +457,14 @@ fn build_main_panel(
         + section_gap
         + kb_btn_h
         + section_gap
+        + hud_btn_h
+        + section_gap
         + stats_caption_h
         + caption_gap
         + stats_rows * stats_row_h;
     let extra = (h - natural).max(0.0);
-    pad += extra * 0.15; // top + bottom => 0.30 of extra
-    section_gap += extra * 0.14; // 3 gaps => 0.42 of extra
+    pad += extra * 0.14; // top + bottom => 0.28 of extra
+    section_gap += extra * 0.11; // 4 gaps => 0.44 of extra
     stats_row_h += extra * 0.056; // 5 rows => 0.28 of extra
 
     let inner_w = panel_w - 2.0 * pad;
@@ -482,6 +517,10 @@ fn build_main_panel(
     regions.push((keyboard_btn, HitAction::OpenKeyboard));
     cursor_y += kb_btn_h + section_gap;
 
+    let hud_btn = RectF::new(inner.x, cursor_y, inner_w, hud_btn_h);
+    regions.push((hud_btn, HitAction::ToggleHud));
+    cursor_y += hud_btn_h + section_gap;
+
     let stats_caption = RectF::new(inner.x, cursor_y, inner_w, stats_caption_h);
     cursor_y += stats_caption_h + caption_gap;
     let stats_rect = RectF::new(inner.x, cursor_y, inner_w, stats_rows * stats_row_h);
@@ -496,6 +535,7 @@ fn build_main_panel(
         resolution_caption,
         resolution_chips,
         keyboard_btn,
+        hud_btn,
         stats_caption,
         stats_rect,
         regions,
