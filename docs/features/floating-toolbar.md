@@ -1,6 +1,6 @@
 # 功能设计：串流画面内浮动工具栏（Waydeck OSD）
 
-> 分支：`feat/osd-floating-toolbar`
+> 自 `v0.2.2` 起内置于 `main`。
 > 适用场景：以独立无头 Wayland 会话（`--mode compositor`）启动串流游戏，使用**原版 Moonlight** 等任意客户端串流时。
 
 ## 一、背景与目标
@@ -25,7 +25,7 @@ Waydeck 是服务端串流方案，客户端第一优先级为原版 Moonlight�
 
 ### 2.1 浮动按钮
 
-- **形态**：深色半透明圆形按钮（约 `60u` 直径，`u = 屏幕高度 / 1080`，随分辨率等比缩放），内绘「调节滑杆」图标。
+- **形态**：浅白绿实色圆形按钮（绿色描边与「调节滑杆」图标，停靠时整体不透明度约 45%；约 `60u` 直径，随协商原生分辨率等比缩放）。
 - **默认位置**：停靠在**屏幕右边缘垂直居中**，隐藏 50%（圆心位于屏幕右边界上，仅左半圆可见），整体不透明度约 45%。
 - **自由拖动**：在按钮上按下并拖动即可移动。拖动期间按钮保持完整可见、不透明，并绘制在屏幕最上层；主菜单若已打开则立即关闭，松手前不触发点击。
 - **边缘吸附**：拖动松手时，若按钮中心距任一屏幕边缘小于吸附阈值（`r * 1.6`），则吸附到该边并进入「停靠（隐藏 50% + 半透明）」状态；否则保持自由悬浮在松手位置（完整可见）。
@@ -80,7 +80,7 @@ Moonlight Client ──视频/输入──▶ waydeck-server
 ### 3.1 新增模块 `crates/waydeck-server/src/osd/`
 
 - `mod.rs`：`OsdState` 状态机（停靠/自由/拖动/菜单/键盘/悬停）、指针事件路由（返回是否消费、待注入按键、待执行配置动作）、最新统计模型、覆盖帧脏标记与缓存；`OsdHandle = Arc<Mutex<OsdState>>` 供合成器与 session 共享。
-- `render.rs`：基于 `tiny-skia` + `ab_glyph` 的纯 CPU 2D 渲染，输出预乘 RGBA8 全屏透明画布（按输出分辨率，仅在状态或统计变化时重绘）。中文字体优先加载系统 Noto Sans CJK，缺省回退 DejaVu Sans；找不到可用字体时降级为仅图形/英文占位而不崩溃。
+- `render.rs`：基于 `tiny-skia` + `ab_glyph` 的纯 CPU 2D 渲染，输出预乘 RGBA8 全屏透明画布（按输出分辨率，仅在状态或统计变化时重绘）。中文字体优先加载系统 Noto Sans CJK Bold / DejaVu Sans Bold 粗体字形（更抗低码率量化），缺省回退 Regular；找不到可用字体时降级为仅图形/英文占位而不崩溃。
 - `keyboard.rs`：虚拟键盘布局、各键 evdev 键码、Shift 映射与点击热区计算。
 
 依赖新增（纯 Rust、宽松许可）：`tiny-skia`（2D 光栅化）、`ab_glyph`（字体轮廓光栅化）。
@@ -97,7 +97,7 @@ Moonlight Client ──视频/输入──▶ waydeck-server
 ### 3.3 画面叠加（Vulkan Compute）
 
 - 覆盖层画布分辨率 = 合成器输出分辨率；着色器按目标像素归一化坐标 `(px/dst_w, py/dst_h)` 采样覆盖纹理（覆盖层与游戏画面同纵横比，因此与缩放预设、等比适配天然对齐）。
-- `bgra_to_nv12.comp` 新增 `binding = 3` 覆盖纹理与 `overlay_on` push constant：在源画面完成色彩空间转换后、软件光标之前做预乘 Alpha 合成；HDR10 PQ 输出时把 SDR 设计色的覆盖层颜色映射到 BT.2020 PQ（203 nit 参考白），保证 HDR 串流下 UI 亮度正常。
+- `bgra_to_nv12.comp` 新增 `binding = 3` 覆盖纹理与 `overlay_on` push constant：在源画面完成色彩空间转换后、软件光标之前做预乘 Alpha 合成；HDR10 PQ 输出时把 UI 显示码值线性缩放到 `SDR_WHITE_PQ`（≈0.58，203-nit 上限，与软件光标一致），保留设计对比度且避免满码值白板在 HDR 高光旁眩光。
 - `VulkanZeroCopyEncoder` 维护覆盖纹理（`R8G8B8A8_UNORM`）、宿主可见暂存缓冲与上传脏标记，在编码同一命令缓冲中完成 `vkCmdCopyBufferToImage` 与布局转换；未变化帧零上传开销。纹理/DMA-BUF 采样（普通与 LINEAR 存储缓冲）两条着色器路径共用同一覆盖逻辑。
 - OSD 依赖 Vulkan 编码后端（默认）；`--encoder vaapi` 回退路径不叠加 OSD（文档与运行时日志明确说明）。
 
@@ -107,18 +107,15 @@ Moonlight Client ──视频/输入──▶ waydeck-server
 - OSD 显示的状态由 session 主循环每 250ms 权威刷新：策略、分辨率预设、编码输出尺寸、目标/实测帧率、实测码率（字节计数）、宿主管线延迟（提交→编码送出）、最近 3 秒丢包事件与码率回退情况合成的网络质量分级。
 - CLI 新增 `--no-osd` 关闭该功能（默认开启）。
 
-## 四、验证计划
+## 四、验证
 
-1. `cargo test --workspace`：新增 OSD 状态机单元测试（默认停靠、点击显现并打开、点击别处收回、拖动与边缘吸附、自由悬浮、虚拟键盘 Shift/退格/回车按键注入序列、主菜单/子菜单互斥与点击外部关闭），以及现有回归测试全部通过。
-2. 渲染冒烟测试：生成主菜单与虚拟键盘画布，确认尺寸/非空像素/无 panic。
-3. 构建 `waydeck-server`（release）确认 GLSL 着色器与 Vulkan 路径编译通过。
-4. 实机验证（宿主机 + Moonlight）：独立 Wayland 会话启动游戏串流，验证浮动按钮拖拽/边缘半隐藏/点击显现、主菜单三项能力、虚拟键盘输入与各处点击外部收回；记录结果于 `docs/FEATURES.zh.md` / `docs/FEATURES.md` 与本文件。
+1. `cargo test --workspace` 全绿：包含 OSD 状态机单元测试（默认停靠、点击显现并打开、点击别处收回、拖动与边缘吸附、自由悬浮、虚拟键盘 Shift/退格/回车按键注入序列、主菜单/子菜单互斥与点击外部关闭、按原生分辨率等比缩放、低码率画质提升、白绿配色与预乘 RGBA 不变量）及 `tests/osd_compositor_input.rs` 合成器输入集成测试。
+2. Vulkan 叠加链路实机验证：用 SHM 帧 + OSD 覆盖层编码 HEVC 并用 FFmpeg 解码，确认主菜单/虚拟键盘透明合成、方向与颜色正确；增量脏矩形上传（面板→键盘切换、统计刷新）后旧像素被正确清除；分别以 SDR（`Nv12FullBt601`）与 HDR10 PQ（`P010Bt2020`）编码路径验证文字锐利、配色与对比度。
+3. 渲染预览与本机部署：停靠态为半圆可见、45% 不透明度；主菜单与虚拟键盘按协商原生分辨率等比放大且无裁切错位；release 二进制已部署到本机并重启 `waydeck.service`，Moonlight HDR10 PQ 串流实机截图确认菜单渲染正常。
 
 ---
 
-## 五、实现状态（2026-12-18，分支 `feat/osd-floating-toolbar`）
-
-已落地并在本机验证：
+## 五、实现清单
 
 - **模块**：`crates/waydeck-server/src/osd/`（`mod.rs` 状态机与输入路由、`layout.rs` 布局/热区、`render.rs` 渲染、`keyboard.rs` 键盘布局）。
 - **合成器**：`CompositorConfig::enable_osd` + `HeadlessCompositorHandle::osd()`；`handle_input` 先经 OSD 判定，被消费的事件不转发给游戏；独立 `osd_pointer` 在相对指针锁定时仍可移动，悬停按钮时临时显示软件光标；虚拟键盘通过 `send_key_raw` 注入 `wl_seat`。
@@ -126,16 +123,10 @@ Moonlight Client ──视频/输入──▶ waydeck-server
 - **会话**：OSD 动作转成 `WebCommand::UpdateConfig` 走与 WebUI/MCP 相同的热更新路径；250ms 遥测窗口统计实测码率/帧率/宿主管线延迟/3 秒丢包事件并推送 `OsdStats`；应用静止时按需触发重绘唤醒（`request_repaint`）；新会话自动复位为停靠折叠态；编码器重建后重新推送整幅覆盖层。
 - **CLI**：`--no-osd` 关闭。
 
-验证结果：
-
-1. `cargo test --workspace` 全绿（新增 12 个 OSD 单元测试 + `tests/osd_compositor_input.rs` 合成器输入集成测试）。
-2. Vulkan 叠加链路实机验证：用 SHM 纯色帧 + OSD 覆盖层编码 HEVC 并用 FFmpeg 解码，确认主菜单/虚拟键盘透明合成、方向与颜色正确；增量脏矩形上传（面板→键盘切换、统计刷新）后旧像素被正确清除。
-3. 渲染预览：停靠态为半圆可见、45% 不透明度；主菜单与虚拟键盘文本渲染正常（中文字体加载自 Noto Sans CJK）。
-
 已知限制 / 待办：
 
 - 仅 Vulkan 编码后端叠加 OSD；`--encoder vaapi` 不显示（实现方式不变，仅跳过覆盖层）。
-- 客户端（Moonlight）真机联调尚未执行：需在真实串流会话中复测拖拽手感、指针锁定游戏下的悬停显现与虚拟键盘输入。
+- Moonlight 真机已验证 HDR10 PQ 串流下菜单/键盘的渲染、配色与清晰度；拖拽手感、指针锁定游戏下的悬停显现与虚拟键盘输入的完整交互回归仍建议在实机复测。
 - 延迟指标为宿主管线延迟（画面提交 → 编码送出），不含网络 RTT 与客户端解码/显示（Moonlight 协议无回传通道）。
 - 虚拟键盘无输入法候选；Shift 为一次性切换图层。
 - 应用完全静止且不响应 `wl_surface.frame` 回调时，OSD 更新可能延迟到下一次真实画面提交。
@@ -160,7 +151,7 @@ Moonlight Client ──视频/输入──▶ waydeck-server
 
 验证：`cargo test --workspace` 全绿（新增 `osd_boost_*`、`panel_open_tracks_expanded_state`、`rendered_panel_has_opaque_white_green_palette_and_valid_premul` 单测）；1920×1080 渲染预览确认粗体文字、不透明底与键帽边界清晰，无裁切或错位。
 
-**HDR10 文字发灰修复（同日）**：实机发现 HDR10 PQ（`P010Bt2020`）串流下游戏清晰而 OSD 文字发灰发虚。根因是 `draw_text` 写预乘 RGBA 时 alpha 通道漏乘 255（文字 alpha 仅 1/255），SDR 下被着色器反预乘/再预乘抵消、HDR 分支则将其暴露；且 203-nit SDR 参考白映射到 PQ ≈0.58 相对 HDR 游戏高光偏暗。修复 `draw_text` 的 alpha 计算，并让 `apply_overlay` 在 HDR 下以显示空间码值直接叠加 UI；详见 `docs/bugs/2026-12-18-hdr-osd-text-washed-out.md`。
+**HDR10 文字发灰修复（同日）**：实机发现 HDR10 PQ（`P010Bt2020`）串流下游戏清晰而 OSD 文字发灰发虚。根因是 `draw_text` 写预乘 RGBA 时 alpha 通道漏乘 255（文字 alpha 仅 1/255），SDR 下被着色器反预乘/再预乘抵消、HDR 分支则将其暴露；且 203-nit SDR 参考白映射到 PQ ≈0.58 相对 HDR 游戏高光偏暗。修复 `draw_text` 的 alpha 计算，并让 `apply_overlay` 在 HDR 下以显示空间码值直接叠加 UI；随后第八节进一步将其线性约束在 203-nit 上限以消除眩光。详见 `docs/bugs/2026-12-18-hdr-osd-text-washed-out.md`。
 
 ### 八、白绿配色与 HDR 舒适亮度（2026-12-18）
 
