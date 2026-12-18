@@ -25,8 +25,13 @@ pub const DOCKED_ALPHA: f32 = 0.45;
 pub const MAIN_PANEL_REF_W: f32 = 440.0;
 pub const MAIN_PANEL_REF_H: f32 = 542.0;
 pub const KEYBOARD_REF_W: f32 = 1040.0;
-/// How close (in button diameters) the button must be released near an edge to snap-dock.
-const DOCK_SNAP_FACTOR: f32 = 1.6;
+/// How close (in button radii) the button must be released near an edge to snap-dock.
+/// Must comfortably exceed the revealed-dock inset (`r + 12u` = 1.4r) so that a docked
+/// button nudged by a few pixels inward still re-docks instead of losing its dock state.
+const DOCK_SNAP_FACTOR: f32 = 2.2;
+/// Extra pointer slop (in base units `u`) around the floating button so the half-hidden
+/// docked pill at the screen edge is easy to hit with a mouse or touch finger.
+pub const BUTTON_HIT_SLOP: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RectF {
@@ -298,9 +303,10 @@ pub struct StatsHudLayout {
 
 impl UiLayout {
     pub fn button_contains(&self, px: f32, py: f32) -> bool {
+        let r = self.button_r + BUTTON_HIT_SLOP * self.u;
         let dx = px - self.button_center.0;
         let dy = py - self.button_center.1;
-        dx * dx + dy * dy <= self.button_r * self.button_r
+        dx * dx + dy * dy <= r * r
     }
 
     pub fn hit_test(&self, px: f32, py: f32) -> Option<HitAction> {

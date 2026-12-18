@@ -1668,8 +1668,10 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                             compositor_waiting_commit = true;
                             // If the OSD changed while the game is static, nudge the client to
                             // repaint (frame callbacks / cached SHM re-emit) so OSD updates show up.
+                            // Keep the nudge near a frame interval so dragging the floating button
+                            // stays responsive on a static game frame instead of stepping at 16 Hz.
                             let now_nudge = now_us();
-                            if now_nudge.saturating_sub(last_osd_repaint_nudge_us) >= 60_000
+                            if now_nudge.saturating_sub(last_osd_repaint_nudge_us) >= 16_000
                                 && osd
                                     .as_ref()
                                     .is_some_and(|h| h.lock().unwrap().has_pending_frame())

@@ -61,6 +61,11 @@ struct DragState {
     moved: bool,
 }
 
+/// Pointer travel (in base units `u`) required before a press on the button becomes a drag.
+/// Larger than a finger/mouse tap jitter so a tap never turns into a drag that drops the
+/// docked state or fails to open the menu.
+const DRAG_SLOP_FACTOR: f32 = 8.0;
+
 pub struct OsdState {
     pub screen_w: f32,
     pub screen_h: f32,
@@ -153,11 +158,8 @@ impl OsdState {
         self.screen_h = nh;
         let u = unit_scale(nh);
         let r = button_radius(u);
-        if let Some(dock) = self.dock {
-            self.center = revealed_center_for_dock(dock, self.center, r, nw, nh, u);
-        } else {
-            self.center = clamp_free_center(self.center, r, nw, nh);
-        }
+        self.center = clamp_free_center(self.center, r, nw, nh);
+        self.settle_edge_dock();
         if self.dragging.is_some() {
             // Cancel an in-flight drag cleanly on output resize.
             self.dragging = None;
@@ -165,6 +167,27 @@ impl OsdState {
         }
         self.last_content_bbox = None;
         self.bump();
+    }
+
+    /// Normalizes dock state after an interaction collapses the UI. A button whose center is
+    /// in an edge snap zone becomes docked (so it renders at the 50%-hidden translucent edge
+    /// position) instead of staying fully visible just because a drag slightly missed the old
+    /// snap radius; a docked button's center is clamped back to its edge anchor.
+    fn settle_edge_dock(&mut self) {
+        let u = unit_scale(self.screen_h);
+        let r = button_radius(u);
+        if let Some(dock) = self.dock {
+            self.center =
+                revealed_center_for_dock(dock, self.center, r, self.screen_w, self.screen_h, u);
+            return;
+        }
+        if let Some(dock) = near_edge(self.center, r, self.screen_w, self.screen_h, u) {
+            self.dock = Some(dock);
+            self.center =
+                revealed_center_for_dock(dock, self.center, r, self.screen_w, self.screen_h, u);
+        } else {
+            self.center = clamp_free_center(self.center, r, self.screen_w, self.screen_h);
+        }
     }
 
     pub fn update_stats(&mut self, stats: OsdStats) {
@@ -189,9 +212,13 @@ impl OsdState {
         }
         self.panel = Panel::Closed;
         self.pressed_key = None;
-        if self.dock.is_some() {
-            self.revealed = false;
-        }
+        self.dragging = None;
+        self.button_down = false;
+        // Closing always settles the button back into its docked (50% hidden + translucent)
+        // form when it is at / near an edge, even if it was left as an edge-adjacent free
+        // button by an earlier drag.
+        self.settle_edge_dock();
+        self.revealed = false;
         self.hover = None;
         self.bump();
     }
@@ -237,7 +264,7 @@ impl OsdState {
             let nc = (px - grab_dx, py - grab_dy);
             let now_moved = moved
                 || ((nc.0 - start_center.0).powi(2) + (nc.1 - start_center.1).powi(2)).sqrt()
-                    > 4.0 * u;
+                    > DRAG_SLOP_FACTOR * u;
             if now_moved {
                 if let Some(d) = self.dragging.as_mut() {
                     d.moved = true;
@@ -377,6 +404,7 @@ impl OsdState {
             let u = unit_scale(self.screen_h);
             let r = button_radius(u);
             if drag.moved {
+                self.revealed = false;
                 if let Some(dock) = near_edge(self.center, r, self.screen_w, self.screen_h, u) {
                     self.dock = Some(dock);
                     self.center = revealed_center_for_dock(
@@ -387,10 +415,8 @@ impl OsdState {
                         self.screen_h,
                         u,
                     );
-                    self.revealed = false;
                 } else {
                     self.dock = None;
-                    self.revealed = false;
                 }
                 self.hover = None;
                 self.bump();
@@ -495,9 +521,8 @@ impl OsdState {
         self.button_down = false;
         self.pressed_key = None;
         self.panel = Panel::Closed;
-        if self.dock.is_some() {
-            self.revealed = false;
-        }
+        self.settle_edge_dock();
+        self.revealed = false;
         self.hover = None;
         self.bump();
     }
@@ -1029,6 +1054,97 @@ mod tests {
         );
         let last_key_bottom = kb.keys.iter().map(|k| k.rect.bottom()).fold(0.0, f32::max);
         assert!(last_key_bottom <= kb.rect.bottom());
+    }
+
+    #[test]
+    fn docked_button_tolerates_tap_slop_and_jitter_then_retracts_on_close() {
+        // Matches the 2556x1178 native stream resolution reported in the field.
+        let mut osd = OsdState::new(2556, 1178);
+        let u = unit_scale(1178.0);
+        let r = button_radius(u);
+        let (hx, hy) = (2556.0, 589.0);
+        // Tap slightly outside the exact half-circle (inside the new pointer slop),
+        // like a finger touching the edge of the faint docked pill.
+        let (tx, ty) = (hx - r - 6.0 * u, hy - 4.0 * u);
+        let dx = tx - hx;
+        let dy = ty - hy;
+        assert!(
+            dx * dx + dy * dy > r * r,
+            "tap must be outside the raw circle"
+        );
+        let down = osd.pointer_button(0, true, tx, ty);
+        assert!(down.consumed, "enlarged hit slop must capture the press");
+        // Small finger jitter below the drag threshold must remain a click.
+        let (jx, jy) = (tx - 1.0 * u, ty + 1.0 * u);
+        assert!(osd.pointer_move(jx, jy));
+        let up = osd.pointer_button(0, false, jx, jy);
+        assert!(up.consumed);
+        assert_eq!(osd.panel, Panel::Main);
+        assert_eq!(osd.dock, Some(Dock::Right));
+        assert!(osd.revealed);
+
+        // Clicking outside closes the menu and retracts to the docked translucent pill.
+        let _ = osd.pointer_button(0, true, 200.0, 200.0);
+        let _ = osd.pointer_button(0, false, 200.0, 200.0);
+        assert_eq!(osd.panel, Panel::Closed);
+        assert!(!osd.revealed);
+        assert_eq!(osd.dock, Some(Dock::Right));
+        let layout = osd.layout();
+        assert!((layout.button_alpha - 0.45).abs() < 1e-4);
+        assert!((layout.button_center.0 - 2556.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn dragging_docked_button_inward_still_redocks_when_near_edge() {
+        let mut osd = new_osd();
+        let press = (2550.0, 832.0);
+        assert!(osd.pointer_button(0, true, press.0, press.1).consumed);
+        assert!(osd.revealed);
+        // Move the pointer 30px left (> drag slop, < new edge snap zone). With the old
+        // snap radius this released as a free-floating opaque button that never retracted.
+        let px = press.0 - 30.0;
+        assert!(osd.pointer_move(px, press.1));
+        assert!(osd.pointer_button(0, false, px, press.1).consumed);
+        assert_eq!(osd.dock, Some(Dock::Right));
+        assert!(!osd.revealed);
+        let layout = osd.layout();
+        assert!((layout.button_alpha - 0.45).abs() < 1e-4);
+        assert!((layout.button_center.0 - 2560.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn free_button_drag_redocks_at_edge_and_menu_close_retracts_edge_adjacent_button() {
+        let mut osd = new_osd();
+        // Drag from the docked pill to the middle -> free floating, opaque.
+        let _ = osd.pointer_button(0, true, 2550.0, 832.0);
+        let _ = osd.pointer_move(1500.0, 700.0);
+        let _ = osd.pointer_button(0, false, 1500.0, 700.0);
+        assert_eq!(osd.dock, None);
+        assert!((osd.layout().button_alpha - 1.0).abs() < 1e-4);
+
+        // Drag back to the right edge -> docks and retracts.
+        let (bx, by) = osd.layout().button_center;
+        let _ = osd.pointer_button(0, true, bx, by);
+        let _ = osd.pointer_move(2550.0, 832.0);
+        let _ = osd.pointer_button(0, false, 2550.0, 832.0);
+        assert_eq!(osd.dock, Some(Dock::Right));
+        assert!(!osd.revealed);
+        assert!((osd.layout().button_alpha - 0.45).abs() < 1e-4);
+
+        // Legacy edge-adjacent free state: closing the menu must settle it back into
+        // the docked 50%-hidden translucent form instead of leaving it opaque at the edge.
+        let u = unit_scale(1664.0);
+        let r = button_radius(u);
+        osd.dock = None;
+        osd.center = (2560.0 - r - 6.0 * u, 832.0);
+        osd.panel = Panel::Main;
+        osd.revealed = true;
+        osd.close_panel();
+        assert_eq!(osd.dock, Some(Dock::Right));
+        assert!(!osd.revealed);
+        let layout = osd.layout();
+        assert!((layout.button_alpha - 0.45).abs() < 1e-4);
+        assert!((layout.button_center.0 - 2560.0).abs() < 0.01);
     }
 
     #[test]

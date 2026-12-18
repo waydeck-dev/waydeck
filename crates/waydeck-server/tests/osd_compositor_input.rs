@@ -135,3 +135,123 @@ fn osd_toolbar_opens_acts_and_collapses_via_compositor_input() {
         "enabled HUD must appear once the main drawer is closed"
     );
 }
+
+fn drag(comp: &HeadlessCompositorHandle, from: (f32, f32), to: (f32, f32), steps: u32) {
+    comp.inject_input(absolute(from.0, from.1));
+    comp.inject_input(InputEvent::MouseButton {
+        button_mask: 1,
+        changed_button: 0,
+        pressed: true,
+    });
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        comp.inject_input(absolute(
+            from.0 + (to.0 - from.0) * t,
+            from.1 + (to.1 - from.1) * t,
+        ));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    comp.inject_input(InputEvent::MouseButton {
+        button_mask: 0,
+        changed_button: 0,
+        pressed: false,
+    });
+}
+
+#[test]
+fn osd_toolbar_drags_and_retracts_via_compositor_input() {
+    let drm = "/dev/dri/renderD128";
+    if !std::path::Path::new(drm).exists() {
+        eprintln!("skip: {drm} not present");
+        return;
+    }
+    let comp = HeadlessCompositorHandle::start(CompositorConfig {
+        socket_name: Some(format!("waydeck-osd-drag-{}", std::process::id())),
+        drm_device: drm.into(),
+        vulkan_device_index: None,
+        width: WIDTH,
+        height: HEIGHT,
+        fps_num: 60,
+        fps_den: 1,
+        enable_xwayland: false,
+        enable_osd: true,
+    })
+    .expect("start isolated compositor");
+    let osd = comp.osd().expect("OSD must be enabled by config");
+
+    // Docked by default at the right edge, half hidden and translucent.
+    {
+        let guard = osd.lock().unwrap();
+        let layout = guard.layout();
+        assert!((layout.button_alpha - 0.45).abs() < 1e-4);
+        assert!((layout.button_center.0 - WIDTH as f32).abs() < 0.5);
+    }
+
+    // Drag from the half-visible docked pill to the middle of the screen.
+    drag(
+        &comp,
+        (WIDTH as f32 - 8.0, HEIGHT as f32 * 0.5),
+        (700.0, 360.0),
+        8,
+    );
+    assert!(
+        wait_until(|| {
+            let guard = osd.lock().unwrap();
+            guard.dock.is_none()
+                && guard.panel == Panel::Closed
+                && guard.layout().button_center.0 < 800.0
+        }),
+        "dragging the docked button must move it away from the right edge"
+    );
+    assert!(
+        (osd.lock().unwrap().layout().button_alpha - 1.0).abs() < 1e-4,
+        "free-floating button must be fully opaque"
+    );
+
+    // Drag it back near the right edge -> snaps back into the hidden docked form.
+    let (bx, by) = osd.lock().unwrap().layout().button_center;
+    drag(
+        &comp,
+        (bx, by),
+        (WIDTH as f32 - 10.0, HEIGHT as f32 * 0.5),
+        8,
+    );
+    assert!(
+        wait_until(|| {
+            let guard = osd.lock().unwrap();
+            guard.dock.is_some()
+                && !guard.panel_open()
+                && (guard.layout().button_alpha - 0.45).abs() < 1e-4
+        }),
+        "releasing near the right edge must re-dock and retract the button"
+    );
+
+    // Small-jitter tap opens the menu; clicking outside collapses and retracts it.
+    let (hx, hy) = (WIDTH as f32 - 8.0, HEIGHT as f32 * 0.5);
+    comp.inject_input(absolute(hx, hy));
+    comp.inject_input(InputEvent::MouseButton {
+        button_mask: 1,
+        changed_button: 0,
+        pressed: true,
+    });
+    comp.inject_input(absolute(hx - 1.0, hy + 1.0));
+    comp.inject_input(InputEvent::MouseButton {
+        button_mask: 0,
+        changed_button: 0,
+        pressed: false,
+    });
+    assert!(
+        wait_until(|| osd.lock().unwrap().panel == Panel::Main),
+        "tap with tiny jitter must still open the main menu"
+    );
+    click(&comp, 60.0, 60.0);
+    assert!(
+        wait_until(|| {
+            let guard = osd.lock().unwrap();
+            guard.panel == Panel::Closed
+                && !guard.revealed
+                && (guard.layout().button_alpha - 0.45).abs() < 1e-4
+        }),
+        "closing the menu must retract the button to the 50%-hidden translucent dock"
+    );
+}
