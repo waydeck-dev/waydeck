@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "waydeck-compat-moonlight"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "waydeck-proto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
@@ -1631,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "waydeck-server"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1658,7 +1658,7 @@ dependencies = [
 
 [[package]]
 name = "waydeck-sync"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "waydeck-proto",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "waydeckd"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
