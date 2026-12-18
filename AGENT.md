@@ -14,11 +14,13 @@
 - `crates/waydeck-sync`：时钟同步（`ClockPing`/`ClockPong`）、软件 PLL 帧节拍器（`FramePacer`）以及 WAN/LAN 自适应码率与码控策略（`AdaptiveLinkController`）。
 - `crates/waydeck-compat-moonlight`：Moonlight / GameStream 兼容层（HTTP/HTTPS 配对、RTSP 协商、`_nvstream._tcp` mDNS、含 `PTYPE_HDR_INFO` `0x010e` 的 ENet 控制通道、RTP/FEC 音视频、键位映射）。
 - `crates/waydeckd`：监管进程二进制（`waydeckd`），作为服务唯一入口解析参数、拉起 `waydeck-core`、提供崩溃退避重启、进程组信号转发与可选 HTTP 健康检查；不链接 Smithay/FFmpeg/Vulkan，见 `docs/process-split.md`。
+- `crates/waydeck-desktop`：独立桌面串流应用二进制（`waydeck-desktop`），通过 xdg-desktop-portal ScreenCast + PipeWire 捕获当前桌面并复用 `waydeck-server` 库的会话循环/编码/传输/音频/输入/WebUI，见 `docs/features/desktop-capture.md`。
 - `crates/waydeck-server`：核心库与串流核心二进制（`waydeck-core`）及探测工具（`waydeck-probe`），包含：
   - `compositor/`：无头 Smithay Wayland + XWayland 合成器、`wp_color_manager_v1`（`color_management.rs`）、`linux-dmabuf-v1`、`linux-drm-syncobj-v1`、光标隐藏、指针约束以及等比适配/焦点管理。
-  - `encode/`、`shaders/` 与 `csrc/`：Vulkan 计算着色器（`bgra_to_nv12.comp`、`test_pattern_nv12.comp`，由 `glslc` 编译），以及动态链接系统 FFmpeg、libva、libdrm、PipeWire、Opus 的 C 桥接层（`ffmpeg_vk_bridge.c`、`ffmpeg_vaapi_bridge.c`、`pipewire_opus_bridge.c`）。
+  - `encode/`、`shaders/` 与 `csrc/`：Vulkan 计算着色器（`bgra_to_nv12.comp`、`test_pattern_nv12.comp`，由 `glslc` 编译），以及动态链接系统 FFmpeg、libva、libdrm、PipeWire、Opus 的 C 桥接层（`ffmpeg_vk_bridge.c`、`ffmpeg_vaapi_bridge.c`、`pipewire_opus_bridge.c`、`pipewire_video_bridge.c`）。
   - `input/`：虚拟 `wl_seat` 键鼠注入与带 `FF_RUMBLE` 震动回传的 `/dev/uinput` Xbox 360 手柄；通过 `bubblewrap`（`bwrap`）隔离宿主机物理手柄。
   - `apps/` 与 `plugins/`：应用目录（`~/.config/waydeck/apps.toml`）、插件发现/仓库安装/本地创建/配置/卸载，以及基于 `rsvg-convert` 的 SVG/PNG 封面生成。
+  - `capture/`：桌面串流捕获源（`xdg-desktop-portal` ScreenCast + PipeWire DMA-BUF，`ServerMode::Desktop` 使用）。
   - `web/`：内置 HTTP 管理后台、配对接口/页面以及 Streamable HTTP MCP 端点（`/mcp`，默认端口 `47990`）。
   - `mcp/`：Model Context Protocol 服务（Streamable HTTP + `waydeck-core mcp` stdio 代理/独立模式），提供串流调优、应用/插件管理以及隔离 Wayland 启动调试（`test_app_launch`，支持输入注入与截图交互调试会话）。
 

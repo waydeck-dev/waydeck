@@ -78,7 +78,7 @@ jobs:
           npm run build
 
       - name: Build release binaries
-        run: cargo build --locked --release --bin waydeckd --bin waydeck-core --bin waydeck-probe
+        run: cargo build --locked --release --bin waydeckd --bin waydeck-core --bin waydeck-probe --bin waydeck-desktop
 
       - name: Create portable tarball
         env:
@@ -89,7 +89,9 @@ jobs:
           install -m755 target/release/waydeckd "$STAGE/"
           install -m755 target/release/waydeck-core "$STAGE/"
           install -m755 target/release/waydeck-probe "$STAGE/"
+          install -m755 target/release/waydeck-desktop "$STAGE/"
           install -m644 packaging/systemd/waydeck.service "$STAGE/systemd/"
+          install -m644 packaging/systemd/waydeck-desktop.service "$STAGE/systemd/"
           install -m644 deploy/apps.example.toml deploy/99-waydeck-uinput.rules "$STAGE/deploy/"
           install -m755 deploy/start-steam-bigpicture.sh "$STAGE/deploy/"
           install -m644 README.md README.zh.md "$STAGE/"

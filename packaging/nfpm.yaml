@@ -26,8 +26,16 @@ contents:
     dst: /usr/bin/waydeck-probe
     file_info:
       mode: 0755
+  - src: target/release/waydeck-desktop
+    dst: /usr/bin/waydeck-desktop
+    file_info:
+      mode: 0755
   - src: packaging/systemd/waydeck.service
     dst: /usr/lib/systemd/user/waydeck.service
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/waydeck-desktop.service
+    dst: /usr/lib/systemd/user/waydeck-desktop.service
     file_info:
       mode: 0644
   - src: deploy/apps.example.toml

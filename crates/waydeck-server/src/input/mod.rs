@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{
     AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, EventSummary, EventType, FFEffectCode,
-    InputEvent as EvInputEvent, InputId, KeyCode, RelativeAxisCode, UinputAbsSetup,
+    InputEvent as EvInputEvent, InputId, KeyCode, PropType, RelativeAxisCode, UinputAbsSetup,
 };
 use waydeck_proto::{GamepadButtons, GamepadState, HapticFeedback, InputEvent};
 use tracing::{debug, info, warn};
@@ -23,6 +23,9 @@ pub struct InputManagerConfig {
     /// Defaults to `false` so Wayland compositor mode routes KBM directly into its isolated `wl_seat`
     /// without interfering with the host KDE/Niri desktop! Only enable if `99-waydeck-uinput.rules` is installed.
     pub enable_uinput_kbm: bool,
+    /// Create a `/dev/uinput` virtual absolute pointer (tablet-like device) for desktop-mode
+    /// streaming, where Moonlight sends normalized absolute coordinates (`MouseMoveAbsolute`).
+    pub enable_uinput_abs_pointer: bool,
 }
 
 impl Default for InputManagerConfig {
@@ -30,6 +33,7 @@ impl Default for InputManagerConfig {
         Self {
             enable_uinput_gamepad: true,
             enable_uinput_kbm: false,
+            enable_uinput_abs_pointer: false,
         }
     }
 }
@@ -368,6 +372,14 @@ pub struct VirtualUinputKbm {
 
 impl VirtualUinputKbm {
     pub fn create() -> Result<Self> {
+        Self::create_named("Waydeck Virtual Keyboard & Mouse")
+    }
+
+    /// Creates a virtual keyboard + relative mouse with an explicit uinput device name.
+    /// Desktop streaming uses a distinct name so the optional `99-waydeck-uinput.rules`
+    /// isolation rule (which ignores the headless "Waydeck Virtual Keyboard & Mouse" device on
+    /// the host) does not hide the desktop-mode keyboard/mouse from the real compositor.
+    pub fn create_named(name: &str) -> Result<Self> {
         let mut keys = AttributeSet::<KeyCode>::new();
         for code in 1..=248u16 {
             keys.insert(KeyCode::new(code));
@@ -391,14 +403,14 @@ impl VirtualUinputKbm {
 
         let dev = VirtualDevice::builder()
             .context("failed to open /dev/uinput for KBM")?
-            .name("Waydeck Virtual Keyboard & Mouse")
+            .name(name)
             .input_id(InputId::new(BusType::BUS_VIRTUAL, 0x1209, 0x504c, 0x0001))
             .with_keys(&keys)?
             .with_relative_axes(&rel)?
             .build()
             .context("failed to build virtual KBM uinput device")?;
 
-        warn!("created /dev/uinput virtual keyboard/mouse (ensure 99-waydeck-uinput.rules is installed for host desktop isolation)");
+        warn!(device = name, "created /dev/uinput virtual keyboard/mouse");
         Ok(Self {
             dev,
             pressed_keys: Vec::new(),
@@ -521,11 +533,71 @@ impl VirtualUinputKbm {
     }
 }
 
+/// `/dev/uinput` virtual absolute pointer (INPUT_PROP_POINTER + ABS_X/ABS_Y 0..=65535).
+///
+/// Desktop-mode streaming cannot inject into a Smithay `wl_seat`; Moonlight's desktop mouse
+/// mode sends normalized absolute coordinates, which this device forwards into the real
+/// compositor session via libinput.
+pub struct VirtualUinputAbsPointer {
+    dev: VirtualDevice,
+}
+
+impl VirtualUinputAbsPointer {
+    pub fn create() -> Result<Self> {
+        let mut keys = AttributeSet::<KeyCode>::new();
+        for btn in [
+            KeyCode::BTN_LEFT,
+            KeyCode::BTN_RIGHT,
+            KeyCode::BTN_MIDDLE,
+            KeyCode::BTN_SIDE,
+            KeyCode::BTN_EXTRA,
+        ] {
+            keys.insert(btn);
+        }
+        let abs = AbsInfo::new(0, 0, 65535, 0, 0, 0);
+        let abs_x = UinputAbsSetup::new(AbsoluteAxisCode::ABS_X, abs);
+        let abs_y = UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, abs);
+        let mut props = AttributeSet::<PropType>::new();
+        props.insert(PropType::POINTER);
+
+        let dev = VirtualDevice::builder()
+            .context("failed to open /dev/uinput for absolute pointer")?
+            .name("Waydeck Virtual Absolute Pointer")
+            .input_id(InputId::new(BusType::BUS_VIRTUAL, 0x1209, 0x504d, 0x0002))
+            .with_keys(&keys)?
+            .with_absolute_axis(&abs_x)?
+            .with_absolute_axis(&abs_y)?
+            .with_properties(&props)?
+            .build()
+            .context("failed to build virtual absolute pointer uinput device")?;
+        warn!("created /dev/uinput virtual absolute pointer (desktop streaming mouse)");
+        Ok(Self { dev })
+    }
+
+    pub fn inject_abs(&mut self, x_norm: u16, y_norm: u16) -> Result<()> {
+        let batch = [
+            EvInputEvent::new_now(
+                EventType::ABSOLUTE.0,
+                AbsoluteAxisCode::ABS_X.0,
+                x_norm as i32,
+            ),
+            EvInputEvent::new_now(
+                EventType::ABSOLUTE.0,
+                AbsoluteAxisCode::ABS_Y.0,
+                y_norm as i32,
+            ),
+        ];
+        self.dev.emit(&batch)?;
+        Ok(())
+    }
+}
+
 /// Manages session virtual devices (Xbox 360 gamepad + optional uinput KBM)
 /// while letting compositor mode route keyboard/mouse directly into the isolated Smithay `wl_seat`.
 pub struct InputManager {
     gamepad: Option<VirtualXboxGamepad>,
     uinput_kbm: Option<VirtualUinputKbm>,
+    abs_pointer: Option<VirtualUinputAbsPointer>,
     total_events: u64,
 }
 
@@ -547,7 +619,12 @@ impl InputManager {
         };
 
         let uinput_kbm = if cfg.enable_uinput_kbm {
-            match VirtualUinputKbm::create() {
+            let kbm_name = if cfg.enable_uinput_abs_pointer {
+                "Waydeck Desktop Keyboard & Mouse"
+            } else {
+                "Waydeck Virtual Keyboard & Mouse"
+            };
+            match VirtualUinputKbm::create_named(kbm_name) {
                 Ok(k) => Some(k),
                 Err(e) => {
                     warn!(error = %e, "could not create uinput KBM device");
@@ -558,9 +635,22 @@ impl InputManager {
             None
         };
 
+        let abs_pointer = if cfg.enable_uinput_abs_pointer {
+            match VirtualUinputAbsPointer::create() {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    warn!(error = %e, "could not create uinput absolute pointer; continuing without absolute mouse");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Self {
             gamepad,
             uinput_kbm,
+            abs_pointer,
             total_events: 0,
         }
     }
@@ -595,6 +685,17 @@ impl InputManager {
                     let _ = kbm.inject(InputEvent::ResetAll);
                 }
                 true
+            }
+            InputEvent::MouseMoveAbsolute { x_norm, y_norm } => {
+                if let Some(abs) = self.abs_pointer.as_mut() {
+                    if let Err(e) = abs.inject_abs(x_norm, y_norm) {
+                        debug!(error = %e, "failed to emit uinput absolute pointer event");
+                    }
+                    false
+                } else {
+                    // Compositor mode: forward to the Smithay `wl_seat`.
+                    true
+                }
             }
             other => {
                 if let Some(kbm) = self.uinput_kbm.as_mut()

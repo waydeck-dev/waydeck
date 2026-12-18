@@ -32,6 +32,20 @@ PlPwAudioCapture *pl_pw_audio_start(
     size_t err_buf_len
 );
 
+/* Captures the monitor of the host's default audio output (or `target_object`, e.g.
+ * "@DEFAULT_MONITOR@" / a sink name) and encodes it into Opus frames. Used by the desktop
+ * streaming app so remote clients hear what the host is currently playing. */
+PlPwAudioCapture *pl_pw_audio_monitor_start(
+    const char *stream_name,
+    const char *target_object,
+    uint16_t frame_samples,
+    uint32_t bitrate_bps,
+    PlAudioPacketCallback callback,
+    void *userdata,
+    char *err_buf,
+    size_t err_buf_len
+);
+
 void pl_pw_audio_stop(PlPwAudioCapture *cap);
 uint32_t pl_pw_audio_node_id(const PlPwAudioCapture *cap);
 

@@ -31,6 +31,16 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> *mut c_void;
+    fn pl_pw_audio_monitor_start(
+        stream_name: *const c_char,
+        target_object: *const c_char,
+        frame_samples: u16,
+        bitrate_bps: u32,
+        callback: PlAudioPacketCallback,
+        userdata: *mut c_void,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> *mut c_void;
     fn pl_pw_audio_stop(cap: *mut c_void);
     fn pl_pw_audio_node_id(cap: *const c_void) -> u32;
 
@@ -59,6 +69,8 @@ unsafe extern "C" {
 pub enum AudioSourceMode {
     /// Isolated per-session PipeWire virtual `Audio/Sink` (`media.class=Audio/Sink`).
     PipeWire,
+    /// Capture the host desktop's default output monitor (what is currently playing).
+    Monitor,
     /// Synthetic 440Hz/554Hz stereo test tone encoded via real `libopus` (ideal for PoC/tests).
     TestTone,
     /// Audio streaming disabled.
@@ -97,6 +109,10 @@ enum AudioBackendHandle {
         raw: *mut c_void,
         ctx_box: *mut PwCallbackCtx,
         sink_name: String,
+    },
+    PipeWireMonitor {
+        raw: *mut c_void,
+        ctx_box: *mut PwCallbackCtx,
     },
     TestTone {
         running: Arc<AtomicBool>,
@@ -170,6 +186,41 @@ impl AudioPipeline {
                         sink_name: sink_name.clone(),
                     },
                     sink_name: Some(sink_name),
+                })
+            }
+            AudioSourceMode::Monitor => {
+                let stream_name = "waydeck-monitor-capture";
+                let c_name = CString::new(stream_name)?;
+                let ctx_box = Box::into_raw(Box::new(PwCallbackCtx { transport }));
+                let mut err_buf = [0 as c_char; 512];
+                let raw = unsafe {
+                    pl_pw_audio_monitor_start(
+                        c_name.as_ptr(),
+                        std::ptr::null(),
+                        frame_samples,
+                        bitrate_bps,
+                        pipewire_packet_cb,
+                        ctx_box as *mut c_void,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                if raw.is_null() {
+                    unsafe { drop(Box::from_raw(ctx_box)) };
+                    let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned();
+                    bail!("PipeWire monitor audio capture start failed: {msg}");
+                }
+                info!(
+                    stream = %stream_name,
+                    frame_samples,
+                    bitrate_bps,
+                    "PipeWire desktop output monitor capture active"
+                );
+                Ok(Self {
+                    handle: AudioBackendHandle::PipeWireMonitor { raw, ctx_box },
+                    sink_name: None,
                 })
             }
             AudioSourceMode::TestTone => {
@@ -390,6 +441,13 @@ impl Drop for AudioPipeline {
                 sink_name,
             } => {
                 info!(sink = %sink_name, "stopping PipeWire virtual Audio/Sink");
+                unsafe {
+                    pl_pw_audio_stop(*raw);
+                    drop(Box::from_raw(*ctx_box));
+                }
+            }
+            AudioBackendHandle::PipeWireMonitor { raw, ctx_box } => {
+                info!("stopping PipeWire desktop output monitor capture");
                 unsafe {
                     pl_pw_audio_stop(*raw);
                     drop(Box::from_raw(*ctx_box));

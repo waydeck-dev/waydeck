@@ -6,6 +6,10 @@
 # Waydeck's isolated Smithay Wayland seat, so you do NOT need to install this rule
 # unless you explicitly enable `--uinput-kbm`.
 #
+# The desktop streaming app (`waydeck-desktop`) intentionally uses different device names
+# ("Waydeck Desktop Keyboard & Mouse" / "Waydeck Virtual Absolute Pointer") that are NOT
+# matched by this rule, because its injected input must reach the real host compositor.
+#
 # Install (optional):
 #   sudo cp deploy/99-waydeck-uinput.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger

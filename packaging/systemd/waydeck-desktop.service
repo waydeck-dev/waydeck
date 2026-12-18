@@ -1,0 +1,18 @@
+[Unit]
+Description=Waydeck Desktop streaming app (capture current desktop via portal + PipeWire)
+After=graphical-session.target pipewire.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+Environment=RUST_LOG=info
+# Optional environment overrides (e.g. RUST_LOG, WAYDECK_MCP_TOKEN)
+EnvironmentFile=-%h/.config/waydeck-desktop/env
+# Desktop capture uses xdg-desktop-portal ScreenCast + PipeWire and injects input through
+# /dev/uinput; run inside the graphical user session so WAYLAND_DISPLAY / DBUS are present.
+ExecStart=/usr/bin/waydeck-desktop --moonlight-port 48989
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

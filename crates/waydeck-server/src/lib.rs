@@ -1,5 +1,6 @@
 pub mod apps;
 pub mod audio;
+pub mod capture;
 pub mod compositor;
 pub mod encode;
 pub mod input;

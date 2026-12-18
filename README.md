@@ -41,6 +41,7 @@
 - **Isolated Audio & Input** — Dedicated PipeWire + Opus virtual sink, virtual Xbox 360 gamepad with `FF_RUMBLE`, `bwrap` host gamepad isolation, and automatic cursor hiding.
 - **Embedded WebUI & Plugins** — Built-in Vue 3 console (`http://127.0.0.1:47990/`) for PIN pairing, tuning, hot-reloadable apps, and plugin management.
 - **In-Stream Floating Toolbar** — Server-composited floating button (draggable, half-hidden and translucent at screen edges, revealed on click) offering live rate-control strategy / resolution preset switching, real-time bitrate, resolution, refresh rate, latency and network quality readouts, a virtual keyboard, and an optional compact top-center stats HUD toggled from the toolbar; any click elsewhere collapses it, fully client-agnostic. Moonlight's requested bitrate is treated as the total video + FEC + audio budget so actual egress stays within the client cap.
+- **Desktop Streaming App (`waydeck-desktop`)** — Standalone Sunshine-style app that captures the host's current desktop session via `xdg-desktop-portal` ScreenCast + PipeWire and reuses the Moonlight stack, zero-copy hardware encoding, system audio monitor capture, and `/dev/uinput` input injection; complements the headless game mode (see `docs/features/desktop-capture.md`).
 - **Supervisor Daemon** — `waydeckd` launches and keeps `waydeck-core` alive with exponential-backoff restarts and optional HTTP hang detection, so a crashed streaming process recovers quickly instead of leaving the ports offline (see `docs/process-split.md`).
 - **Built-in MCP Server & Isolated App Debugging** — Native Model Context Protocol support over Streamable HTTP (`http://127.0.0.1:47990/mcp`) and stdio (`waydeck-core mcp`) for live streaming tuning, app/plugin management, and testing app startups inside isolated ephemeral Wayland sessions with window/frame telemetry, logs, input injection, and PNG screenshots.
 
@@ -77,6 +78,7 @@ cargo build --release --bin waydeckd --bin waydeck-core --bin waydeck-probe
 waydeck/
 ├── crates/
 │   ├── waydeckd/                 # Supervisor daemon (entry point & keep-alive)
+│   ├── waydeck-desktop/          # Standalone desktop streaming app (capture current desktop → Moonlight)
 │   ├── waydeck-server/           # waydeck-core: Wayland streaming server & built-in web UI
 │   ├── waydeck-compat-moonlight/ # Moonlight / GameStream compatibility layer
 │   ├── waydeck-proto/            # Wire protocol & packet handling

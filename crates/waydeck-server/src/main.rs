@@ -90,6 +90,8 @@ impl From<CliResolutionPreset> for ResolutionPreset {
 enum CliMode {
     TestPattern,
     Compositor,
+    /// Capture and stream the current desktop session via xdg-desktop-portal + PipeWire.
+    Desktop,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -128,6 +130,8 @@ enum CliPixelFormat {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliAudio {
     Pipewire,
+    /// Capture the host desktop's default output monitor (desktop mode).
+    Monitor,
     Tone,
     Disabled,
 }
@@ -712,6 +716,7 @@ fn main() -> Result<()> {
                 mode: match mode {
                     CliMode::TestPattern => ServerMode::TestPattern,
                     CliMode::Compositor => ServerMode::Compositor,
+                    CliMode::Desktop => ServerMode::Desktop,
                 },
                 transport: match transport {
                     CliTransport::Moonlight => TransportKind::Moonlight,
@@ -755,6 +760,7 @@ fn main() -> Result<()> {
                 base_fec_m,
                 audio_mode: match audio {
                     CliAudio::Pipewire => AudioSourceMode::PipeWire,
+                    CliAudio::Monitor => AudioSourceMode::Monitor,
                     CliAudio::Tone => AudioSourceMode::TestTone,
                     CliAudio::Disabled => AudioSourceMode::Disabled,
                 },
@@ -763,10 +769,12 @@ fn main() -> Result<()> {
                 input_cfg: InputManagerConfig {
                     enable_uinput_gamepad: !no_uinput_gamepad,
                     enable_uinput_kbm: uinput_kbm,
+                    enable_uinput_abs_pointer: false,
                 },
                 wayland_socket,
                 enable_xwayland: !no_xwayland,
                 apps_config,
+                desktop_config_dir: None,
                 exec_command: exec,
                 lock_server_resolution: lock_resolution,
                 force_fixed_pacing: fixed_pacing,

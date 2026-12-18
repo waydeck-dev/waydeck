@@ -115,9 +115,11 @@ static const struct pw_stream_events g_stream_events = {
     .process = on_pw_process,
 };
 
-PlPwAudioCapture *pl_pw_audio_start(
+static PlPwAudioCapture *pw_audio_start_common(
+    int monitor,
     const char *node_name,
     const char *node_description,
+    const char *target_object,
     uint16_t frame_samples,
     uint32_t bitrate_bps,
     PlAudioPacketCallback callback,
@@ -177,22 +179,41 @@ PlPwAudioCapture *pl_pw_audio_start(
 
     pw_thread_loop_lock(cap->loop);
 
-    /* Virtual Audio/Sink isolated from host default output (priority 0 so host DAC stays untouched!) */
-    struct pw_properties *props = pw_properties_new(
-        PW_KEY_MEDIA_TYPE, "Audio",
-        PW_KEY_MEDIA_CATEGORY, "Capture",
-        PW_KEY_MEDIA_ROLE, "Game",
-        PW_KEY_MEDIA_CLASS, "Audio/Sink",
-        PW_KEY_NODE_NAME, node_name ? node_name : "waydeck-sink",
-        PW_KEY_NODE_DESCRIPTION, node_description ? node_description : "Waydeck Virtual Audio Sink",
-        PW_KEY_NODE_LATENCY, latency_str,
-        PW_KEY_NODE_VIRTUAL, "true",
-        PW_KEY_NODE_DONT_RECONNECT, "true",
-        "priority.session", "0",
-        "priority.driver", "0",
-        "audio.position", "[ FL FR ]",
-        NULL
-    );
+    struct pw_properties *props;
+    if (monitor) {
+        /* Capture the host's default output monitor (what is currently playing on the desktop). */
+        props = pw_properties_new(
+            PW_KEY_MEDIA_TYPE, "Audio",
+            PW_KEY_MEDIA_CATEGORY, "Capture",
+            PW_KEY_MEDIA_ROLE, "Music",
+            PW_KEY_NODE_NAME, node_name ? node_name : "waydeck-monitor-capture",
+            PW_KEY_NODE_DESCRIPTION,
+            node_description ? node_description : "Waydeck Desktop Audio Monitor",
+            PW_KEY_NODE_LATENCY, latency_str,
+            PW_KEY_STREAM_CAPTURE_SINK, "true",
+            NULL
+        );
+        if (target_object && target_object[0]) {
+            pw_properties_set(props, PW_KEY_TARGET_OBJECT, target_object);
+        }
+    } else {
+        /* Virtual Audio/Sink isolated from host default output (priority 0 so host DAC stays untouched!) */
+        props = pw_properties_new(
+            PW_KEY_MEDIA_TYPE, "Audio",
+            PW_KEY_MEDIA_CATEGORY, "Capture",
+            PW_KEY_MEDIA_ROLE, "Game",
+            PW_KEY_MEDIA_CLASS, "Audio/Sink",
+            PW_KEY_NODE_NAME, node_name ? node_name : "waydeck-sink",
+            PW_KEY_NODE_DESCRIPTION, node_description ? node_description : "Waydeck Virtual Audio Sink",
+            PW_KEY_NODE_LATENCY, latency_str,
+            PW_KEY_NODE_VIRTUAL, "true",
+            PW_KEY_NODE_DONT_RECONNECT, "true",
+            "priority.session", "0",
+            "priority.driver", "0",
+            "audio.position", "[ FL FR ]",
+            NULL
+        );
+    }
 
     cap->stream = pw_stream_new_simple(
         pw_thread_loop_get_loop(cap->loop),
@@ -242,6 +263,54 @@ PlPwAudioCapture *pl_pw_audio_start(
     }
 
     return cap;
+}
+
+PlPwAudioCapture *pl_pw_audio_start(
+    const char *node_name,
+    const char *node_description,
+    uint16_t frame_samples,
+    uint32_t bitrate_bps,
+    PlAudioPacketCallback callback,
+    void *userdata,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    return pw_audio_start_common(
+        0,
+        node_name,
+        node_description,
+        NULL,
+        frame_samples,
+        bitrate_bps,
+        callback,
+        userdata,
+        err_buf,
+        err_buf_len
+    );
+}
+
+PlPwAudioCapture *pl_pw_audio_monitor_start(
+    const char *stream_name,
+    const char *target_object,
+    uint16_t frame_samples,
+    uint32_t bitrate_bps,
+    PlAudioPacketCallback callback,
+    void *userdata,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    return pw_audio_start_common(
+        1,
+        stream_name,
+        NULL,
+        target_object,
+        frame_samples,
+        bitrate_bps,
+        callback,
+        userdata,
+        err_buf,
+        err_buf_len
+    );
 }
 
 void pl_pw_audio_stop(PlPwAudioCapture *cap) {

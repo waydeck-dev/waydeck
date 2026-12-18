@@ -34,6 +34,8 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/ffmpeg_vaapi_bridge.c");
     println!("cargo:rerun-if-changed=csrc/pipewire_opus_bridge.h");
     println!("cargo:rerun-if-changed=csrc/pipewire_opus_bridge.c");
+    println!("cargo:rerun-if-changed=csrc/pipewire_video_bridge.h");
+    println!("cargo:rerun-if-changed=csrc/pipewire_video_bridge.c");
 
     // 1. Compile GLSL compute shaders to SPIR-V (both NV12 8-bit and P010 10-bit variants).
     compile_shader("shaders/test_pattern_nv12.comp", "test_pattern_nv12.spv", &[]);
@@ -83,6 +85,7 @@ fn main() {
         .file("csrc/ffmpeg_vk_bridge.c")
         .file("csrc/ffmpeg_vaapi_bridge.c")
         .file("csrc/pipewire_opus_bridge.c")
+        .file("csrc/pipewire_video_bridge.c")
         .include("csrc")
         .flag_if_supported("-std=gnu11")
         .flag_if_supported("-Wall")

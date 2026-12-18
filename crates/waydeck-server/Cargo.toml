@@ -39,6 +39,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tiny-skia = "0.11"
 ab_glyph = "0.2"
+zbus = "5"
 
 [build-dependencies]
 cc = "1.2"
