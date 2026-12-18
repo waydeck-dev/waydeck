@@ -4,13 +4,12 @@
 
 ## 定位
 
-`waydeck-desktop` 是一个**独立的 waydeck 应用**，实现 Sunshine 式的「捕获并串流当前桌面」能力：
+实现 Sunshine 式的「捕获并串流当前桌面」能力，提供两种使用形态：
 
-- 不创建无头 Smithay 合成器，不启动/接管任何游戏或桌面进程；
-- 通过 `xdg-desktop-portal` ScreenCast + PipeWire 捕获**宿主机当前图形会话**（niri / KWin / 其他支持 ScreenCast 的合成器）；
-- 复用 waydeck 现有的 Moonlight 协议栈、零拷贝 Vulkan/VAAPI 编码管线、PipeWire Opus 音频桥、`/dev/uinput` 输入注入与 WebUI/MCP。
+1. **内置 `Desktop` 应用（推荐）**：`waydeck-core --mode compositor` 的 Moonlight 应用列表内置一个 `Desktop` 条目（与 `Waydeck Test`、Lutris 等并列）。**已配对的 Moonlight 设备无需重新配对**，刷新应用列表即可看到并启动 `Desktop`；启动后本次会话的帧源切换为 portal + PipeWire 桌面捕获，音频切换为默认输出 monitor 捕获，键鼠经 `/dev/uinput` 注入真实桌面会话，会话结束后自动恢复无头合成器 / 隔离虚拟音频 sink。
+2. **独立应用 `waydeck-desktop`**：不启动无头合成器，直接作为独立进程捕获当前桌面（默认端口族 48989 系列、WebUI 48990、配置目录 `~/.config/waydeck-desktop`），适合只想远程桌面、不跑无头游戏会话的场景。
 
-与 `waydeck-core --mode compositor` 互补：无头模式面向游戏隔离会话，`waydeck-desktop` 面向远程操作已有桌面。
+两种形态共用同一套捕获/编码/音频/输入管线，均复用 waydeck 现有的 Moonlight 协议栈、零拷贝 Vulkan/VAAPI 编码管线、PipeWire Opus 音频桥与 WebUI/MCP。
 
 ## 架构
 
@@ -23,7 +22,7 @@ DesktopCaptureHandle (capture/desktop.rs)
    │  后台线程完成 portal 握手并启动 C 桥 pipewire_video_bridge.c
    │  tick_and_capture() / release_frame()
    ▼
-session 主循环 (ServerMode::Desktop)
+session 主循环（compositor 模式的 Desktop 应用 或 ServerMode::Desktop）
    │  FramePacer 驱动 → encode_dmabuf / encode_shm（现有 Vulkan / VAAPI 编码）
    │  桌面分辨率 → 客户端协商分辨率由 bgra_to_nv12.comp 等比缩放 + 黑边
    ▼
@@ -31,6 +30,14 @@ Moonlight 传输（waydeck-compat-moonlight，复用）
    ├── 音频：AudioSourceMode::Monitor，抓默认输出 monitor → Opus
    └── 输入：/dev/uinput 虚拟键盘鼠标 + 绝对指针 + Xbox 360 手柄
 ```
+
+### 内置 Desktop 应用（compositor 模式）的会话切换
+
+- `LaunchApp("desktop")`：`desktop_app_selected = true`，懒加载创建 `DesktopCaptureHandle`（portal 握手在后台线程）；若当前有通过无头合成器运行的游戏会先停止；帧源切换为桌面捕获，首帧到达前输出测试图。
+- 音频：原本常驻的隔离虚拟 sink 在会话开始时被替换为默认输出 monitor 捕获；`SessionEnded` / `StopSession` / `StopApp` 后停止 monitor 并重建持久虚拟 sink。
+- 输入：输入泵线程共享原子标志 `desktop_input_active`；桌面会话期间非手柄事件路由到懒创建的 `/dev/uinput` 桌面键鼠（`Waydeck Desktop Keyboard & Mouse`）+ 绝对指针，手柄仍走原 Xbox 360 uinput 设备；会话结束或切换应用时发送 `ResetAll` 防止按键卡住。
+- 恢复/重连：`desktop_app_selected` 跨 `SessionEnded` 保持，Moonlight `/resume` 不触发 `LaunchApp` 时仍能继续桌面捕获。
+- `StopApp` / 启动其他应用 / `Waydeck Test`：清除选中状态，帧源回到无头合成器。
 
 ### 关键实现点
 
@@ -75,6 +82,7 @@ systemd 用户服务模板见 `packaging/systemd/waydeck-desktop.service`。服�
 - 环境：Arch Linux，niri（Wayland）+ `xdg-desktop-portal` ScreenCast，AMD RX 9070 GRE（RADV GFX1201）。
 - `desktop_capture_acquires_and_encodes_a_frame` 手动测试：捕获 2560x1440 BGRx DMA-BUF（modifier `0x200000000082305`），编码为 HEVC 关键帧，解码回放确认画面、颜色与嵌入光标正确。
 - 真实 Moonlight 客户端（`moonlight` CLI，720p@60 / 8 Mbps）：配对、应用列表显示 `Desktop`、串流 12 秒以上，服务端遥测稳定 60.0 FPS，客户端统计 0% 丢帧，主机处理延迟约 1.4 ms；音频 monitor 捕获正常启动/停止，输入事件（相对鼠标、手柄状态）正常注入。
+- 内置 Desktop 应用验证：在 `--mode compositor` 实例（47989）中，Moonlight 应用列表返回 `Waydeck Test / Desktop / Lutris / Steam Big Picture / KDE Plasma Desktop`；启动 `Desktop` 后 portal 捕获激活、虚拟 sink 自动切换为输出 monitor、桌面键鼠 uinput 设备懒创建，串流 60.01 FPS / 0% 丢帧 / 主机延迟 1.2 ms；会话结束恢复 `waydeck-sink`。
 - 手动测试命令：
 
 ```bash

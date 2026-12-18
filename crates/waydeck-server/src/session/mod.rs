@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 use waydeck_compat_moonlight::{MoonlightAppEntry, MoonlightConfig, MoonlightPorts};
 use waydeck_proto::{
-    AppLifecycleState, AppStatus, HdrMetadata, PixelFormat, ServerCapabilities, ServerTelemetry,
-    VideoCodec,
+    AppLifecycleState, AppStatus, HdrMetadata, InputEvent, PixelFormat, ServerCapabilities,
+    ServerTelemetry, VideoCodec,
 };
 use waydeck_sync::{
     AdaptiveLinkConfig, AdaptiveLinkController, FramePacer, PacingMode, PllConfig, PllState,
@@ -300,6 +300,85 @@ fn spawn_child_app(
         .with_context(|| format!("failed spawning session app `{cmd_str}`"))
 }
 
+fn desktop_moonlight_app() -> MoonlightAppEntry {
+    let art = render_app_box_art(
+        "desktop",
+        "Desktop",
+        "Desktop",
+        "Stream the current desktop session",
+        None,
+    );
+    MoonlightAppEntry {
+        numeric_id: stable_moonlight_app_id("desktop", art.as_deref()),
+        id: "desktop".into(),
+        title: "Desktop".into(),
+        box_art_png: art,
+    }
+}
+
+fn get_or_create_desktop_capture(
+    slot: &mut Option<Arc<DesktopCaptureHandle>>,
+    cfg: &ServerRuntimeConfig,
+) -> Arc<DesktopCaptureHandle> {
+    if let Some(existing) = slot {
+        existing.retry_if_needed();
+        return Arc::clone(existing);
+    }
+    let handle = Arc::new(DesktopCaptureHandle::new(DesktopCaptureConfig {
+        config_dir: cfg
+            .desktop_config_dir
+            .clone()
+            .unwrap_or_else(default_desktop_config_dir),
+        vulkan_device_index: cfg.vulkan_device_index,
+    }));
+    handle.spawn_start();
+    *slot = Some(Arc::clone(&handle));
+    handle
+}
+
+/// Starts the persistent isolated PipeWire virtual sink used by compositor mode.
+fn start_isolated_audio_sink(
+    cfg: &ServerRuntimeConfig,
+    transport: Arc<dyn SessionTransport>,
+) -> Option<AudioPipeline> {
+    if cfg.audio_mode != AudioSourceMode::PipeWire {
+        return None;
+    }
+    match AudioPipeline::start(
+        AudioSourceMode::PipeWire,
+        &cfg.audio_sink_name,
+        0,
+        waydeck_proto::AudioFrameDuration::Ms5,
+        cfg.audio_bitrate_bps,
+        transport,
+    ) {
+        Ok(pipe) => {
+            let _ = wait_for_pulse_sink(&cfg.audio_sink_name, Duration::from_millis(600));
+            Some(pipe)
+        }
+        Err(e) => {
+            warn!(error = %e, "failed starting persistent PipeWire virtual sink");
+            None
+        }
+    }
+}
+
+/// After a desktop-app session ends in compositor mode, restore the persistent virtual sink
+/// so subsequently launched games keep their isolated audio route.
+fn restore_compositor_audio_sink(
+    cfg: &ServerRuntimeConfig,
+    transport: Arc<dyn SessionTransport>,
+    pipeline: &mut Option<AudioPipeline>,
+) {
+    if cfg.mode != ServerMode::Compositor || cfg.audio_mode != AudioSourceMode::PipeWire {
+        return;
+    }
+    if pipeline.as_ref().and_then(|p| p.sink_name()).is_some() {
+        return;
+    }
+    *pipeline = start_isolated_audio_sink(cfg, transport);
+}
+
 pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Result<()> {
     if cfg.mode == ServerMode::Desktop {
         // Desktop streaming injects into the real graphical session via /dev/uinput:
@@ -338,16 +417,11 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
 
     let osd: Option<OsdHandle> = compositor.as_ref().and_then(|c| c.osd());
 
-    // Standalone desktop mode: capture the host's real Wayland session via portal + PipeWire.
-    let desktop_capture: Option<Arc<DesktopCaptureHandle>> = if cfg.mode == ServerMode::Desktop {
-        let handle = Arc::new(DesktopCaptureHandle::new(DesktopCaptureConfig {
-            config_dir: cfg
-                .desktop_config_dir
-                .clone()
-                .unwrap_or_else(default_desktop_config_dir),
-            vulkan_device_index: cfg.vulkan_device_index,
-        }));
-        handle.spawn_start();
+    // Standalone desktop mode (or the built-in Desktop app in compositor mode): capture the
+    // host's real Wayland session via portal + PipeWire. In compositor mode the handle is
+    // created lazily when the Moonlight client launches the "Desktop" app.
+    let mut desktop_capture: Option<Arc<DesktopCaptureHandle>> = if cfg.mode == ServerMode::Desktop {
+        let handle = get_or_create_desktop_capture(&mut None, &cfg);
         Some(handle)
     } else {
         None
@@ -523,6 +597,11 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     };
 
     // Dedicated ultra-low-latency input pump thread (decoupled from video encode & frame pacing!).
+    // When the built-in Desktop app is streaming (compositor mode) or in standalone desktop mode,
+    // KBM events must be injected into the real host session via /dev/uinput instead of the
+    // headless compositor's wl_seat.
+    let desktop_input_active = Arc::new(AtomicBool::new(false));
+    let input_desktop_flag = Arc::clone(&desktop_input_active);
     let input_rx = transport_dyn.input_receiver();
     let input_running = Arc::clone(&running);
     let input_comp = compositor.clone();
@@ -532,19 +611,58 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
         .name("waydeck-input".into())
         .spawn(move || {
             let mut mgr = InputManager::new(input_cfg, Some(input_transport));
+            let mut desktop_kbm: Option<InputManager> = None;
+            let mut was_desktop = false;
             while input_running.load(Ordering::Relaxed) {
                 match input_rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(batch) => {
+                        let desktop = input_desktop_flag.load(Ordering::Relaxed);
+                        was_desktop = desktop;
                         for ev in batch {
-                            let forward_wayland = mgr.handle_event(ev);
-                            if forward_wayland && let Some(ref comp) = input_comp {
-                                comp.inject_input(ev);
+                            if desktop {
+                                match ev {
+                                    InputEvent::Gamepad(_) => {
+                                        let _ = mgr.handle_event(ev);
+                                    }
+                                    other => {
+                                        if matches!(other, InputEvent::ResetAll) {
+                                            let _ = mgr.handle_event(InputEvent::ResetAll);
+                                        }
+                                        let kbm = desktop_kbm.get_or_insert_with(|| {
+                                            InputManager::new(
+                                                InputManagerConfig {
+                                                    enable_uinput_gamepad: false,
+                                                    enable_uinput_kbm: true,
+                                                    enable_uinput_abs_pointer: true,
+                                                },
+                                                None,
+                                            )
+                                        });
+                                        let _ = kbm.handle_event(other);
+                                    }
+                                }
+                            } else {
+                                let forward_wayland = mgr.handle_event(ev);
+                                if forward_wayland && let Some(ref comp) = input_comp {
+                                    comp.inject_input(ev);
+                                }
                             }
                         }
                     }
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        // Release any keys/buttons still held when a desktop stream ends.
+                        if was_desktop && !input_desktop_flag.load(Ordering::Relaxed) {
+                            if let Some(ref mut kbm) = desktop_kbm {
+                                let _ = kbm.handle_event(InputEvent::ResetAll);
+                            }
+                            was_desktop = false;
+                        }
+                    }
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 }
+            }
+            if let Some(ref mut kbm) = desktop_kbm {
+                let _ = kbm.handle_event(InputEvent::ResetAll);
             }
             debug!(
                 events = mgr.total_events_processed(),
@@ -669,6 +787,9 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     let mut frame_id = 0u32;
     let mut total_frames_sent = 0u64;
     let mut total_desktop_frames = 0u64;
+    // Built-in "Desktop" app selection: always active in standalone desktop mode, toggled by
+    // LaunchApp/StopApp in compositor mode (persists across Moonlight resume/reconnect).
+    let mut desktop_app_selected = cfg.mode == ServerMode::Desktop;
     let mut idr_count = 0u32;
     let mut need_idr = true;
     let mut ever_got_wayland_frame = false;
@@ -755,11 +876,21 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                             encoder = None;
                             last_sent_overlay_rev = 0;
                             active_hdr_metadata = None;
+                            desktop_input_active.store(false, Ordering::Relaxed);
+                            desktop_waiting_frame = false;
                             if let Some(ref comp) = compositor {
                                 comp.set_hdr_mode(false);
                             }
-                            if cfg.audio_mode != AudioSourceMode::PipeWire {
+                            if cfg.mode == ServerMode::Desktop
+                                || cfg.audio_mode != AudioSourceMode::PipeWire
+                            {
                                 audio_pipeline = None;
+                            } else if desktop_app_selected && cfg.mode == ServerMode::Compositor {
+                                restore_compositor_audio_sink(
+                                    &cfg,
+                                    transport_dyn.clone(),
+                                    &mut audio_pipeline,
+                                );
                             }
                             if let Some(ref disc) = discovery {
                                 disc.set_active_session(false);
@@ -1031,6 +1162,19 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 TransportEvent::SessionStarted(sess) => {
                     let (eff_w, eff_h) = active_resolution_preset.resolve(sess.width, sess.height);
                     let is_hdr = sess.pixel_format.is_hdr();
+                    // Whether this session streams the host desktop (standalone desktop mode or
+                    // the built-in Desktop app in compositor mode).
+                    let use_desktop_source = cfg.mode == ServerMode::Desktop
+                        || (cfg.mode == ServerMode::Compositor && desktop_app_selected);
+                    // In compositor mode the persistent audio pipeline is an isolated virtual
+                    // sink for games; a Desktop-app session captures the host output monitor.
+                    let session_audio_mode = if use_desktop_source
+                        && cfg.audio_mode == AudioSourceMode::PipeWire
+                    {
+                        AudioSourceMode::Monitor
+                    } else {
+                        cfg.audio_mode
+                    };
                     info!(
                         session_id = sess.session_id,
                         client = %sess.client_name,
@@ -1047,13 +1191,17 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     );
 
                     if let Some(ref comp) = compositor {
-                        comp.resize_output(eff_w, eff_h, sess.fps_num, sess.fps_den);
-                        comp.set_hdr_mode(is_hdr);
+                        if !use_desktop_source {
+                            comp.resize_output(eff_w, eff_h, sess.fps_num, sess.fps_den);
+                            comp.set_hdr_mode(is_hdr);
+                        }
                     }
-                    if let Some(ref d) = desktop_capture {
-                        // Retry the portal/PipeWire capture if the initial background attempt failed.
-                        d.retry_if_needed();
+                    if use_desktop_source {
+                        // Ensure the portal/PipeWire capture exists (compositor mode creates it
+                        // lazily on LaunchApp) and retry if the previous attempt failed.
+                        let _ = get_or_create_desktop_capture(&mut desktop_capture, &cfg);
                     }
+                    desktop_input_active.store(use_desktop_source, Ordering::Relaxed);
                     compositor_output_size = (eff_w, eff_h);
 
                     // Moonlight's configured bitrate is a total network budget (video + FEC
@@ -1061,12 +1209,13 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     // packet-aware video budget that also accounts for the per-frame FEC
                     // minimum, and only shrink FEC when the requested cap cannot fit it.
                     let total_cap_kbps = sess.bitrate_kbps.min(cfg.max_bitrate_kbps).max(500);
-                    session_audio_kbps =
-                        if sess.audio_enabled && cfg.audio_mode != AudioSourceMode::Disabled {
-                            cfg.audio_bitrate_bps.div_ceil(1_000)
-                        } else {
-                            0
-                        };
+                    session_audio_kbps = if sess.audio_enabled
+                        && session_audio_mode != AudioSourceMode::Disabled
+                    {
+                        cfg.audio_bitrate_bps.div_ceil(1_000)
+                    } else {
+                        0
+                    };
                     let session_fps = (sess.fps_num as f64 / sess.fps_den.max(1) as f64).max(1.0);
                     let requested_fec_pct = moonlight_arc
                         .as_ref()
@@ -1206,8 +1355,13 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     }
 
                     // Ensure session audio pipeline is active (keep persistent PipeWire sink alive!).
-                    if sess.audio_enabled && cfg.audio_mode != AudioSourceMode::Disabled {
-                        let need_start = match cfg.audio_mode {
+                    if sess.audio_enabled && session_audio_mode != AudioSourceMode::Disabled {
+                        if session_audio_mode != cfg.audio_mode {
+                            // Desktop-app session: replace the persistent virtual sink with the
+                            // host output monitor capture for the duration of this session.
+                            audio_pipeline = None;
+                        }
+                        let need_start = match session_audio_mode {
                             AudioSourceMode::PipeWire => audio_pipeline.is_none(),
                             AudioSourceMode::Monitor => audio_pipeline.is_none(),
                             AudioSourceMode::TestTone => true,
@@ -1216,7 +1370,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         if need_start {
                             audio_pipeline = None;
                             match AudioPipeline::start(
-                                cfg.audio_mode,
+                                session_audio_mode,
                                 &cfg.audio_sink_name,
                                 sess.session_id,
                                 sess.audio_frame_duration,
@@ -1224,7 +1378,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                 transport_dyn.clone(),
                             ) {
                                 Ok(pipe) => {
-                                    if cfg.audio_mode == AudioSourceMode::PipeWire {
+                                    if session_audio_mode == AudioSourceMode::PipeWire {
                                         let _ = wait_for_pulse_sink(
                                             &cfg.audio_sink_name,
                                             Duration::from_millis(500),
@@ -1237,14 +1391,15 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                 }
                             }
                         }
-                    } else if cfg.audio_mode != AudioSourceMode::PipeWire {
+                    } else if session_audio_mode != AudioSourceMode::PipeWire {
                         audio_pipeline = None;
                     }
 
                     frame_id = 0;
                     idr_count = 0;
                     need_idr = true;
-                    let app_already_active = app_manager.active_app_id().is_some()
+                    let app_already_active = !use_desktop_source
+                        && app_manager.active_app_id().is_some()
                         && compositor
                             .as_ref()
                             .and_then(|c| c.inspect_state().ok())
@@ -1287,13 +1442,23 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         active_hdr_metadata = None;
                         desktop_waiting_frame = false;
                         ever_got_wayland_frame = false;
+                        desktop_input_active.store(false, Ordering::Relaxed);
                         if let Some(ref comp) = compositor {
                             comp.set_hdr_mode(false);
                         }
                         // Keep PipeWire virtual sink alive if in PipeWire mode so any running game
-                        // never fails over to the host desktop speakers!
-                        if cfg.audio_mode != AudioSourceMode::PipeWire {
+                        // never fails over to the host desktop speakers! A Desktop-app session
+                        // temporarily used the output monitor, so restore the virtual sink now.
+                        if cfg.mode == ServerMode::Desktop
+                            || cfg.audio_mode != AudioSourceMode::PipeWire
+                        {
                             audio_pipeline = None;
+                        } else if desktop_app_selected && cfg.mode == ServerMode::Compositor {
+                            restore_compositor_audio_sink(
+                                &cfg,
+                                transport_dyn.clone(),
+                                &mut audio_pipeline,
+                            );
                         }
                         if let Some(ref disc) = discovery {
                             disc.set_active_session(false);
@@ -1428,7 +1593,32 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     let _ = transport_dyn.send_app_list(peer, session_id, list);
                 }
                 TransportEvent::LaunchApp { app_id } => {
-                    if app_id == "test-pattern" {
+                    if app_id == "desktop" {
+                        // Built-in Desktop app: available in compositor mode (existing Moonlight
+                        // host) and standalone desktop mode. Switches the session frame source to
+                        // portal + PipeWire desktop capture.
+                        if cfg.mode == ServerMode::Compositor {
+                            let _ = app_manager.stop();
+                            if let Some(ref comp) = compositor {
+                                comp.clear_frames();
+                            }
+                            jail_root_pid.store(0, Ordering::Relaxed);
+                        }
+                        desktop_app_selected = true;
+                        desktop_input_active.store(true, Ordering::Relaxed);
+                        ever_got_wayland_frame = false;
+                        desktop_waiting_frame = false;
+                        need_idr = true;
+                        let _ = get_or_create_desktop_capture(&mut desktop_capture, &cfg);
+                        let _ = transport_dyn.send_app_status(AppStatus {
+                            app_id,
+                            state: AppLifecycleState::Running,
+                            detail: "streaming current desktop".into(),
+                        });
+                    } else if app_id == "test-pattern" {
+                        desktop_app_selected = false;
+                        desktop_input_active.store(false, Ordering::Relaxed);
+                        desktop_waiting_frame = false;
                         let _ = app_manager.stop();
                         if let Some(ref comp) = compositor {
                             comp.clear_frames();
@@ -1442,6 +1632,9 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                             detail: "GPU zero-copy test pattern".into(),
                         });
                     } else if let Some(ref comp) = compositor {
+                        desktop_app_selected = false;
+                        desktop_input_active.store(false, Ordering::Relaxed);
+                        desktop_waiting_frame = false;
                         comp.clear_frames();
                         if cfg.enable_xwayland && comp.x11_display().is_none() {
                             for _ in 0..20 {
@@ -1494,33 +1687,10 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         };
                         let _ = transport_dyn.send_app_status(status);
                     } else if cfg.mode == ServerMode::Desktop {
-                        let ok = app_id == "desktop" || app_id == "default";
-                        if ok {
-                            ever_got_wayland_frame = false;
-                            need_idr = true;
-                            if let Some(ref d) = desktop_capture {
-                                d.retry_if_needed();
-                            }
-                        }
                         let _ = transport_dyn.send_app_status(AppStatus {
                             app_id,
-                            state: if ok {
-                                AppLifecycleState::Running
-                            } else {
-                                AppLifecycleState::Failed
-                            },
-                            detail: if ok {
-                                "streaming current desktop".into()
-                            } else {
-                                "desktop mode only exposes the Desktop app".into()
-                            },
-                        });
-                    } else if app_id == "test-pattern" {
-                        need_idr = true;
-                        let _ = transport_dyn.send_app_status(AppStatus {
-                            app_id,
-                            state: AppLifecycleState::Running,
-                            detail: "GPU zero-copy test pattern".into(),
+                            state: AppLifecycleState::Failed,
+                            detail: "desktop mode only exposes the Desktop app".into(),
                         });
                     } else {
                         let _ = transport_dyn.send_app_status(AppStatus {
@@ -1531,6 +1701,25 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     }
                 }
                 TransportEvent::StopApp => {
+                    if desktop_app_selected && cfg.mode == ServerMode::Compositor {
+                        desktop_app_selected = false;
+                        desktop_input_active.store(false, Ordering::Relaxed);
+                        desktop_waiting_frame = false;
+                        ever_got_wayland_frame = false;
+                        need_idr = true;
+                        if cfg.audio_mode == AudioSourceMode::PipeWire {
+                            restore_compositor_audio_sink(
+                                &cfg,
+                                transport_dyn.clone(),
+                                &mut audio_pipeline,
+                            );
+                        }
+                        let _ = transport_dyn.send_app_status(AppStatus {
+                            app_id: "desktop".into(),
+                            state: AppLifecycleState::Idle,
+                            detail: "desktop stream stopped".into(),
+                        });
+                    }
                     if let Some(st) = app_manager.stop() {
                         if let Some(ref comp) = compositor {
                             comp.clear_frames();
@@ -1560,7 +1749,10 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             if let Some(ref wui) = web_ui
                 && let Ok(mut snap) = wui.snapshot().lock()
             {
-                snap.active_app_id = app_manager.active_app_id().map(str::to_owned);
+                snap.active_app_id = app_manager
+                    .active_app_id()
+                    .map(str::to_owned)
+                    .or_else(|| desktop_app_selected.then(|| "desktop".to_owned()));
                 snap.active_session = None;
             }
             thread::sleep(Duration::from_millis(15));
@@ -1568,8 +1760,16 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
         }
 
         // 2. Wait for next Virtual VSync PLL / Fixed Period tick — or wake immediately on
-        //    the next Wayland commit when a previous tick missed (eliminates KWin 30 FPS half-rate lock!).
+        //    the next Wayland commit / portal frame when a previous tick missed.
+        let desktop_source_active = cfg.mode == ServerMode::Desktop
+            || (cfg.mode == ServerMode::Compositor && desktop_app_selected);
+        let effective_mode = if desktop_source_active {
+            ServerMode::Desktop
+        } else {
+            cfg.mode
+        };
         let tick_actual_us = if cfg.mode == ServerMode::Compositor
+            && !desktop_source_active
             && compositor_waiting_commit
             && ever_got_wayland_frame
         {
@@ -1582,7 +1782,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 stat_wait_timeouts = stat_wait_timeouts.saturating_add(1);
                 now_us()
             }
-        } else if cfg.mode == ServerMode::Desktop
+        } else if desktop_source_active
             && desktop_waiting_frame
             && ever_got_wayland_frame
             && let Some(ref desktop) = desktop_capture
@@ -1610,7 +1810,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
         let mut frame_committed_us: Option<u64> = None;
 
         // 3. Acquire & encode frame (zero-copy GPU test pattern OR Smithay Direct Scanout DMA-BUF).
-        let encoded_opt = match cfg.mode {
+        let encoded_opt = match effective_mode {
             ServerMode::TestPattern => {
                 let render_done_us = now_us();
                 let enc_t0 = now_us();
@@ -2020,7 +2220,10 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 snap.idr_count = idr_count;
                 snap.fec_m = link_ctrl.current_fec_m();
                 snap.active_fec_pct = last_applied_fec_pct;
-                snap.active_app_id = app_manager.active_app_id().map(str::to_owned);
+                snap.active_app_id = app_manager
+                    .active_app_id()
+                    .map(str::to_owned)
+                    .or_else(|| desktop_app_selected.then(|| "desktop".to_owned()));
                 snap.push_telemetry(
                     fps_x100 as f64 / 100.0,
                     last_render_us,
@@ -2089,7 +2292,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 let avg_cap_us = stat_cap_us / denom;
                 let avg_enc_call_us = stat_enc_call_us / denom;
                 let avg_send_us = stat_send_us / denom;
-                let total_commits = if cfg.mode == ServerMode::Desktop {
+                let total_commits = if desktop_source_active {
                     total_desktop_frames
                 } else {
                     compositor
@@ -2263,19 +2466,7 @@ fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<Moonl
     let mut ml_apps = Vec::new();
     if mode == ServerMode::Desktop {
         // Desktop app: expose a single static "Desktop" entry that streams the current session.
-        let art = render_app_box_art(
-            "desktop",
-            "Desktop",
-            "Desktop",
-            "Stream the current desktop session",
-            None,
-        );
-        ml_apps.push(MoonlightAppEntry {
-            numeric_id: stable_moonlight_app_id("desktop", art.as_deref()),
-            id: "desktop".into(),
-            title: "Desktop".into(),
-            box_art_png: art,
-        });
+        ml_apps.push(desktop_moonlight_app());
         return ml_apps;
     }
     // Always include the zero-copy GPU diagnostic test pattern first so users can
@@ -2294,8 +2485,11 @@ fn build_moonlight_apps(mode: ServerMode, app_manager: &AppManager) -> Vec<Moonl
         box_art_png: test_art,
     });
     if mode == ServerMode::Compositor {
+        // Built-in Desktop app: capture and stream the host's current desktop session.
+        ml_apps.push(desktop_moonlight_app());
         let mut published_ids = std::collections::HashSet::new();
         published_ids.insert("test-pattern".to_owned());
+        published_ids.insert("desktop".to_owned());
 
         for entry in app_manager.catalog().entries() {
             if !is_executable_available(&entry.command) || !published_ids.insert(entry.id.clone()) {

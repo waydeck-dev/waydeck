@@ -41,7 +41,7 @@
 - **音频与外设隔离** — 独立 PipeWire + Opus 虚拟音频、支持 `FF_RUMBLE` 震动的虚拟 Xbox 360 手柄、`bwrap` 宿主机手柄隔离以及软件光标自动隐藏。
 - **内置 WebUI 与插件体系** — 内嵌 Vue 3 管理后台（`http://127.0.0.1:47990/`），支持 PIN 配对、参数调优、应用热加载与插件在线安装管理。
 - **串流画面内浮动工具栏** — 服务端合成的浮动按钮（可拖动、贴边半隐藏半透明、点击显现），提供串流策略/分辨率实时调整、实时码率/分辨率/刷新率/延迟/网络质量显示、虚拟键盘，以及可在工具栏内开关的顶部居中精简信息浮窗；点击其他区域即收回，客户端无关。Moonlight 客户端申请的码率按视频 + FEC + 音频总预算处理，实际输出不会突破客户端上限。
-- **桌面串流应用（waydeck-desktop）** — 独立的 Sunshine 式桌面串流应用，通过 `xdg-desktop-portal` ScreenCast + PipeWire 捕获宿主机当前桌面会话，复用 Moonlight 协议栈、零拷贝硬件编码、系统音频 monitor 捕获与 `/dev/uinput` 输入注入，与无头游戏模式互补（见 `docs/features/desktop-capture.md`）。
+- **桌面串流（内置 Desktop 应用 / waydeck-desktop）** — Sunshine 式桌面捕获：无头合成器主机的 Moonlight 应用列表内置 `Desktop` 条目（已配对设备无需重新配对，启动即切换为当前桌面画面、系统音频 monitor 与 `/dev/uinput` 输入注入），同时提供独立 `waydeck-desktop` 应用（见 `docs/features/desktop-capture.md`）。
 - **监管进程与保活自愈** — `waydeckd` 作为服务入口拉起并监控 `waydeck-core`，提供指数退避重启与可选 HTTP 卡死检测，避免串流进程退出后整个串流端口长期失联（见 `docs/process-split.md`）。
 - **内置 MCP 服务与独立 Wayland 应用调试** — 原生提供 Streamable HTTP（`http://127.0.0.1:47990/mcp`）与 Stdio（`waydeck-core mcp`）双模式 MCP 接口，支持 AI Agent 实时调整串流参数、管理应用与插件，并通过独立隔离的 Wayland 会话测试应用能否正常启动（采集窗口/帧提交、日志、截图及交互输入）。
 
