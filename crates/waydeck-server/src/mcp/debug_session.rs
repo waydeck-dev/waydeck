@@ -20,6 +20,7 @@ use crate::apps::{
     default_state_dir, is_executable_available, read_log_tail, spawn_isolated_app,
     terminate_process_group, AppEntry, AppSpawnSpec, SessionLaunchContext,
 };
+use crate::audio::{enforce_isolated_audio_sink, NullAudioSink};
 use crate::compositor::{
     CapturedFrame, CompositorConfig, CompositorDiagnostics, HeadlessCompositorHandle,
 };
@@ -96,6 +97,8 @@ pub struct DebugIsolationInfo {
     pub used_bwrap: bool,
     pub used_dbus_session: bool,
     pub masked_gamepad_nodes: Vec<String>,
+    /// Private discard-only PipeWire sink the debug app's audio is routed to (never the host DAC).
+    pub audio_sink: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -406,6 +409,7 @@ pub fn run_one_shot_launch_test(
                 used_bwrap: false,
                 used_dbus_session: false,
                 masked_gamepad_nodes: Vec::new(),
+                audio_sink: None,
             },
             process: ProcessStatusInfo {
                 pid: None,
@@ -447,11 +451,14 @@ pub fn run_one_shot_launch_test(
         web_port: None,
     };
 
+    // Isolate the debug app's audio: route it to a private null sink drained by PipeWire so it
+    // never plays on the host's speakers/DAC, and never gets recorded by host apps.
+    let null_sink = NullAudioSink::start(&format!("{}-{seq}", std::process::id()));
     let spawn_res = spawn_isolated_app(&AppSpawnSpec {
         entry: &req.target.entry,
         wayland_display: comp.wayland_display(),
         x11_display: x11_display.as_deref(),
-        pipewire_sink: None,
+        pipewire_sink: null_sink.as_ref().map(NullAudioSink::sink_name),
         session_ctx: &session_ctx,
         xdg_runtime_dir: Some(&rt_dir),
         log_path: log_path.clone(),
@@ -496,6 +503,7 @@ pub fn run_one_shot_launch_test(
                     used_bwrap: false,
                     used_dbus_session: false,
                     masked_gamepad_nodes: Vec::new(),
+                    audio_sink: None,
                 },
                 process: ProcessStatusInfo {
                     pid: None,
@@ -523,6 +531,7 @@ pub fn run_one_shot_launch_test(
         used_bwrap: spawned.used_bwrap,
         used_dbus_session: spawned.used_dbus_session,
         masked_gamepad_nodes: spawned.masked_gamepad_nodes.clone(),
+        audio_sink: null_sink.as_ref().map(|s| s.sink_name().to_owned()),
     };
 
     let mut proc_status = ProcessStatusInfo {
@@ -545,7 +554,18 @@ pub fn run_one_shot_launch_test(
     let mut latest_shm: Option<StoredShmSnapshot> = None;
 
     // Actively tick the isolated Wayland compositor while monitoring the app.
+    let mut last_audio_jail = Instant::now();
     while Instant::now() < deadline {
+        if let Some(ref sink) = null_sink
+            && last_audio_jail.elapsed() >= Duration::from_millis(300)
+        {
+            last_audio_jail = Instant::now();
+            enforce_isolated_audio_sink(
+                sink.sink_name(),
+                comp.wayland_display(),
+                Some(spawned.child.id()),
+            );
+        }
         let pres_ms = (now_us() / 1000) as u32;
         if let Ok(Some(frame)) = comp.tick_and_capture(pres_ms) {
             ever_saw_frame = true;
@@ -1101,11 +1121,14 @@ impl DebugSessionManager {
             web_port: None,
         };
 
+        // Isolate the debug app's audio: route it to a private null sink drained by PipeWire so
+        // it never plays on the host's speakers/DAC or gets recorded by host apps.
+        let null_sink = NullAudioSink::start(&format!("{}-{seq}", std::process::id()));
         let spawned = spawn_isolated_app(&AppSpawnSpec {
             entry: &target.entry,
             wayland_display: comp.wayland_display(),
             x11_display: x11_display.as_deref(),
-            pipewire_sink: None,
+            pipewire_sink: null_sink.as_ref().map(NullAudioSink::sink_name),
             session_ctx: &session_ctx,
             xdg_runtime_dir: Some(&rt_dir),
             log_path: log_path.clone(),
@@ -1132,6 +1155,7 @@ impl DebugSessionManager {
                 used_bwrap: spawned.used_bwrap,
                 used_dbus_session: spawned.used_dbus_session,
                 masked_gamepad_nodes: spawned.masked_gamepad_nodes,
+                audio_sink: null_sink.as_ref().map(|s| s.sink_name().to_owned()),
             },
             process: ProcessStatusInfo {
                 pid: Some(pid),
@@ -1163,6 +1187,14 @@ impl DebugSessionManager {
             .name(format!("waydeck-{session_id}"))
             .spawn(move || {
                 let _audio_guard = bg_audio_guard;
+                let null_sink = null_sink;
+                let audio_jail = null_sink.as_ref().map(|s| {
+                    (
+                        s.sink_name().to_owned(),
+                        bg_comp.wayland_display().to_owned(),
+                        spawned.child.id(),
+                    )
+                });
                 run_debug_session_worker(
                     bg_sid,
                     spawned.child,
@@ -1171,7 +1203,9 @@ impl DebugSessionManager {
                     bg_stop,
                     worker_cmd_rx,
                     bg_engine,
+                    audio_jail,
                 );
+                drop(null_sink);
             })
             .context("failed spawning debug session worker thread")?;
 
@@ -1487,11 +1521,19 @@ fn run_debug_session_worker(
     stop_flag: Arc<AtomicBool>,
     cmd_rx: Receiver<DebugWorkerCmd>,
     engine_cfg: DebugEngineConfig,
+    audio_jail: Option<(String, String, u32)>,
 ) {
     let mut latest_shm: Option<StoredShmSnapshot> = None;
     let mut pending_screenshot_replies: Vec<ScreenshotReply> = Vec::new();
+    let mut last_audio_jail = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
+        if let Some((sink, wayland_display, root_pid)) = &audio_jail
+            && last_audio_jail.elapsed() >= Duration::from_millis(300)
+        {
+            last_audio_jail = Instant::now();
+            enforce_isolated_audio_sink(sink, wayland_display, Some(*root_pid));
+        }
         // Drain worker commands.
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {

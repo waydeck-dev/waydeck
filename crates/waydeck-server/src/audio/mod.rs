@@ -290,6 +290,91 @@ impl AudioPipeline {
     }
 }
 
+/// A private, discard-only PipeWire `Audio/Sink` node used to isolate debug Wayland sessions
+/// (MCP `test_app_launch` / `start_debug_session`): anything the debug app plays is routed into
+/// this null node and drained, so it never reaches the host's speakers/DAC or recording streams.
+///
+/// Implemented by keeping a `pw-cli` client alive for the session lifetime: it creates an
+/// adapter node on `support.null-audio-sink` over stdin and the node disappears when the client
+/// quits/exits (i.e. when this guard is dropped), leaving nothing behind in the host session.
+/// The node name is passed to the app via `PULSE_SINK` / `PIPEWIRE_NODE`.
+pub struct NullAudioSink {
+    node_name: String,
+    client: std::process::Child,
+}
+
+impl NullAudioSink {
+    pub fn start(session_tag: &str) -> Option<Self> {
+        let node_name = format!("waydeck-debug-null-{session_tag}");
+        let node_desc = format!("Waydeck Debug Null Audio Sink ({node_name})");
+        let mut client = std::process::Command::new("pw-cli")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let Some(mut stdin) = client.stdin.take() else {
+            let _ = client.kill();
+            let _ = client.wait();
+            return None;
+        };
+        let create_line = format!(
+            "create-node adapter {{ factory.name=support.null-audio-sink node.name={node_name} node.description=\"{node_desc}\" node.virtual=true media.class=Audio/Sink audio.channels=2 audio.position=[ FL FR ] }}\n"
+        );
+        if std::io::Write::write_all(&mut stdin, create_line.as_bytes()).is_err() {
+            let _ = client.kill();
+            let _ = client.wait();
+            return None;
+        }
+        let _ = std::io::Write::flush(&mut stdin);
+        // Keep stdin open for the lifetime of the guard so the pw-cli client (and its node)
+        // stays alive; stash the pipe handle in a thread that writes nothing and holds it.
+        let node_guard = std::thread::Builder::new()
+            .name("waydeck-null-sink-hold".into())
+            .spawn(move || {
+                let _stdin = stdin;
+                loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
+            })
+            .ok();
+        // The holding thread parks on sleep forever; it is detached and exits when the process
+        // ends. To close stdin deterministically, Drop sends `quit` first.
+        let sink = Self {
+            node_name,
+            client,
+        };
+        let _ = node_guard;
+        if !wait_for_pulse_sink(sink.sink_name(), Duration::from_millis(800)) {
+            warn!(
+                session = %session_tag,
+                sink = %sink.sink_name(),
+                "debug null audio sink created but not visible via pactl; audio will not be isolated"
+            );
+        } else {
+            info!(
+                session = %session_tag,
+                sink = %sink.sink_name(),
+                "created isolated debug null audio sink (debug session audio never reaches host speakers)"
+            );
+        }
+        Some(sink)
+    }
+
+    pub fn sink_name(&self) -> &str {
+        &self.node_name
+    }
+}
+
+impl Drop for NullAudioSink {
+    fn drop(&mut self) {
+        // Closing the pw-cli client tears down the node. Kill directly (stdin was moved into the
+        // holder thread) — PipeWire drops the client's objects when the connection closes.
+        let _ = self.client.kill();
+        let _ = self.client.wait();
+    }
+}
+
 /// Waits up to `timeout` for `sink_name` to appear in `pipewire-pulse` (`pactl list short sinks`).
 pub fn wait_for_pulse_sink(sink_name: &str, timeout: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
