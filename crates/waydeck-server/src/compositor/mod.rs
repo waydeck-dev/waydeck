@@ -10,6 +10,34 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+/// Returns the `DRI_PRIME=...` selector for the GPU backing `renderD*` so XWayland spawns
+/// with glamor on the same GPU as the compositor/encoder.
+fn xwayland_dri_prime_for_drm(drm_device: &str) -> Option<String> {
+    let node = std::path::Path::new(drm_device).file_name()?.to_str()?;
+    let pci = std::fs::read_link(format!("/sys/class/drm/{node}/device")).ok()?;
+    let pci = std::fs::canonicalize(&pci).unwrap_or(pci);
+    let mut best: Option<String> = None;
+    for comp in pci.components() {
+        let name = comp.as_os_str().to_string_lossy().into_owned();
+        if is_pci_address(&name) {
+            best = Some(name);
+        }
+    }
+    best.map(|addr| format!("pci-{addr}"))
+}
+
+fn is_pci_address(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 12
+        && b[0..4].iter().all(|c| c.is_ascii_hexdigit())
+        && b[4] == b':'
+        && b[5..7].iter().all(|c| c.is_ascii_hexdigit())
+        && b[7] == b':'
+        && b[8..10].iter().all(|c| c.is_ascii_hexdigit())
+        && b[10] == b'.'
+        && b[11].is_ascii_hexdigit()
+}
+
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::Sender as CbSender;
 use serde::Serialize;
@@ -48,7 +76,8 @@ use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, Display, DisplayHandle};
+use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, Resource};
 use smithay::utils::{
     DeviceFd, IsAlive, Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER,
 };
@@ -121,6 +150,55 @@ pub struct CompositorConfig {
     pub enable_xwayland: bool,
     /// Enable the server-composited stream OSD (floating toolbar + virtual keyboard).
     pub enable_osd: bool,
+}
+
+/// A surface with no content commit for this long is considered idle; a mapped window stacked
+/// above it that commits content may then take over Direct Scanout (static dialog over a static
+/// app, or a game finishing its loading screen after the launcher went idle).
+const ACTIVE_IDLE_US: u64 = 150_000;
+/// A non-active window committing at least this many content frames within
+/// `SUSTAINED_WINDOW_US` is actively rendering and may take over a still-live active window
+/// when stacked above it (new game/launcher window over an old animating one).
+const SUSTAINED_COMMITS: u32 = 3;
+const SUSTAINED_WINDOW_US: u64 = 500_000;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SurfaceActivity {
+    last_commit_us: u64,
+    burst_start_us: u64,
+    burst_commits: u32,
+}
+
+/// Decides whether a freshly committed surface should replace the active Direct Scanout target.
+/// `active_pos`/`cand_pos` are positions in the MRU window stack (larger = more recently promoted).
+fn should_switch_active(
+    active_pos: Option<usize>,
+    active_last_commit_us: u64,
+    cand_pos: usize,
+    cand_burst_commits: u32,
+    cand_is_focused: bool,
+    now_us: u64,
+) -> bool {
+    let Some(active_pos) = active_pos else {
+        return true;
+    };
+    let active_idle = active_last_commit_us == 0
+        || now_us.saturating_sub(active_last_commit_us) >= ACTIVE_IDLE_US;
+    // If the current target has stopped producing content (loading pause, app hiccup, or a
+    // one-shot window that grabbed scanout), any real window that is actually painting may
+    // take over so the stream never freezes on a stale frame. Focus is NOT changed by this
+    // hand-off, so a loading game keeps its input focus/activation.
+    if active_idle {
+        return true;
+    }
+    // An actively painting target may only be replaced by a real window stacked above it.
+    if cand_pos <= active_pos {
+        return false;
+    }
+    // A newly mapped real window (game/launcher/dialog) that already received provisional
+    // focus takes over at its first content frame; otherwise require sustained rendering.
+    // Transient helper windows are rejected by `consider_active_switch` before reaching here.
+    cand_is_focused || cand_burst_commits >= SUSTAINED_COMMITS
 }
 
 /// Frame captured by the headless Wayland compositor at a `FramePacer` tick.
@@ -980,6 +1058,29 @@ impl ManagedWindow {
     fn matches_x11(&self, target: &X11Surface) -> bool {
         matches!(self, Self::X11(x) if x == target)
     }
+
+    fn is_helper(&self) -> bool {
+        matches!(self, Self::X11(x) if is_transient_x11_helper(x))
+    }
+}
+
+/// Returns `true` for an XWayland window that is a transient helper rather than real content.
+///
+/// Steam/Proton/CEF/IME create many override-redirect and `steam_proton` helper windows during
+/// game startup (empty title/class, `Default IME`, `rundll32`, clipboard/overlay helpers) that
+/// map, maybe commit one blank frame, and then stay silent. They must never take keyboard focus
+/// or the Direct Scanout target, otherwise a live game is displaced and the stream freezes on a
+/// black/blank frame while audio keeps playing. Real games/launchers/dialogs carry a non-empty
+/// title and a real WM_CLASS (e.g. `Cyberpunk 2077` / `steam_app_1091500`).
+fn is_transient_x11_helper_parts(title: &str, class: &str) -> bool {
+    title.trim().is_empty()
+        || class.trim().is_empty()
+        || title == "Default IME"
+        || class == "steam_proton"
+}
+
+fn is_transient_x11_helper(window: &X11Surface) -> bool {
+    is_transient_x11_helper_parts(&window.title(), &window.class())
 }
 
 struct CompositorStateInner {
@@ -1035,6 +1136,12 @@ struct CompositorStateInner {
     active_focus: Option<FocusTarget>,
     /// Active focused backing `WlSurface` (Direct Scanout target).
     active_surface: Option<WlSurface>,
+    /// Per-root-surface content commit activity used to choose the active Direct Scanout
+    /// target. Transient X11 helper windows (Steam overlay/IME/CEF popups) map and get a
+    /// wl_surface (sometimes committing a single blank frame) and then stay silent; they must
+    /// not displace a live, continuously painting surface (that freezes the stream: black
+    /// screen with audio). Tracked by root `wl_surface` id -> activity counters.
+    surface_activity: HashMap<ObjectId, SurfaceActivity>,
     /// True once the current `active_surface` has committed at least one frame buffer.
     active_surface_committed: bool,
     /// Dimensions of the last committed frame from `active_surface`, used to invert
@@ -1065,8 +1172,16 @@ impl CompositorStateInner {
     fn promote_wayland(&mut self, surface: ToplevelSurface) {
         self.window_stack.retain(|w| !w.matches_wayland(&surface));
         self.configure_toplevel_fullscreen(&surface);
+        let wl_surface = surface.wl_surface().clone();
         self.window_stack.push(ManagedWindow::Wayland(surface));
         self.ensure_focus();
+        // Give the freshly mapped toplevel input focus/activation immediately (clients expect
+        // a new window to be active), while keeping the displayed Direct Scanout surface on the
+        // previous window until the new one actually commits content.
+        self.apply_focus(
+            Some(FocusTarget::Wayland(wl_surface)),
+            self.active_surface.clone(),
+        );
     }
 
     fn promote_x11(&mut self, window: X11Surface) {
@@ -1076,8 +1191,26 @@ impl CompositorStateInner {
             return;
         }
         self.window_stack.retain(|w| !w.matches_x11(&window));
+        let has_surface = window.wl_surface().is_some();
+        // Transient helper windows (Steam/CEF/IME/overlay/Proton helper processes) must neither
+        // take input focus nor the Direct Scanout target. They are created as BOTH normal and
+        // override-redirect X11 windows, and repeatedly stealing focus from a loading game
+        // stalls its render/init loop. Real games/launchers/dialogs carry a non-empty title and
+        // a real WM_CLASS.
+        let focus_candidate = !is_transient_x11_helper(&window);
+        let win_for_focus = window.clone();
         self.window_stack.push(ManagedWindow::X11(window));
         self.ensure_focus();
+        // A newly mapped WM-managed X11 window (game/launcher/dialog) must be told it is
+        // activated right away; Wine/Proton/DXGI titles may not render their first frame (or
+        // even finish loading) while the WM considers a previous window active. Display stays
+        // on the previous surface until the new one commits real content.
+        if focus_candidate && has_surface {
+            self.apply_focus(
+                Some(FocusTarget::X11(win_for_focus)),
+                self.active_surface.clone(),
+            );
+        }
     }
 
     fn drop_pending_frames(&mut self) {
@@ -1101,26 +1234,172 @@ impl CompositorStateInner {
 
     fn ensure_focus(&mut self) {
         self.window_stack.retain(|w| w.alive());
+        self.surface_activity.retain(|id, _| {
+            self.active_surface.as_ref().is_some_and(|s| s.id() == *id)
+                || self
+                    .window_stack
+                    .iter()
+                    .any(|w| w.wl_surface().is_some_and(|s| s.id() == *id))
+        });
 
-        // Pick the topmost mapped window that already has a backing WlSurface.
-        let top_pair = self
+        // Keep the current active surface while its window is still alive/mapped. Changing the
+        // active Direct Scanout target is driven by real content commits
+        // (`consider_active_switch`), NOT by merely mapping/associating a new wl_surface:
+        // XWayland helper windows (Steam overlay/IME/CEF popups) are mapped and get a
+        // wl_surface, could commit a single initial blank frame, and then stay silent forever.
+        // Letting them replace a running game freezes the stream (black screen, audio only).
+        let active_pair = self.window_stack.iter().rev().find_map(|w| {
+            let (f, s) = w.focus_target()?;
+            (self.active_surface.as_ref() == Some(&s)).then_some((f, s))
+        });
+        let (surface_focus, target_surface) = if let Some((f, s)) = active_pair {
+            (Some(f), Some(s))
+        } else {
+            // No live active surface: prefer real windows over transient helpers, and within
+            // each group prefer a window that has actually committed content, falling back to
+            // the topmost surface-bearing window when nothing has painted yet (fresh startup).
+            let mut real_with_content: Option<(FocusTarget, WlSurface)> = None;
+            let mut real_topmost: Option<(FocusTarget, WlSurface)> = None;
+            let mut helper_with_content: Option<(FocusTarget, WlSurface)> = None;
+            let mut helper_topmost: Option<(FocusTarget, WlSurface)> = None;
+            for w in self.window_stack.iter().rev() {
+                let Some((f, s)) = w.focus_target() else {
+                    continue;
+                };
+                let has_content = self
+                    .surface_activity
+                    .get(&s.id())
+                    .is_some_and(|a| a.last_commit_us > 0);
+                if w.is_helper() {
+                    if has_content && helper_with_content.is_none() {
+                        helper_with_content = Some((f.clone(), s.clone()));
+                    }
+                    if helper_topmost.is_none() {
+                        helper_topmost = Some((f, s));
+                    }
+                } else {
+                    if has_content && real_with_content.is_none() {
+                        real_with_content = Some((f.clone(), s.clone()));
+                    }
+                    if real_topmost.is_none() {
+                        real_topmost = Some((f, s));
+                    }
+                }
+            }
+            match real_with_content
+                .or(real_topmost)
+                .or(helper_with_content)
+                .or(helper_topmost)
+            {
+                Some((f, s)) => (Some(f), Some(s)),
+                None => (None, None),
+            }
+        };
+        // Keep provisional input focus (a newly mapped game/launcher window that has been
+        // activated before its first frame arrives) as long as that window is still alive.
+        let focus_still_live = self.active_focus.as_ref().is_some_and(|f| {
+            f.alive()
+                && self
+                    .window_stack
+                    .iter()
+                    .any(|w| w.focus_target().is_some_and(|(wf, _)| &wf == f))
+        });
+        let target_focus = if focus_still_live {
+            self.active_focus.clone()
+        } else {
+            surface_focus
+        };
+        self.apply_focus(target_focus, target_surface);
+    }
+
+    /// Records a real content-buffer commit from the root surface `root` and updates its
+    /// activity/burst counters used to decide Direct Scanout hand-off.
+    fn record_content_commit(&mut self, root: &WlSurface) {
+        let id = root.id();
+        let now = now_us();
+        let entry = self.surface_activity.entry(id).or_default();
+        if entry.burst_start_us == 0
+            || now.saturating_sub(entry.burst_start_us) > SUSTAINED_WINDOW_US
+        {
+            entry.burst_start_us = now;
+            entry.burst_commits = 0;
+        }
+        entry.last_commit_us = now;
+        entry.burst_commits = entry.burst_commits.saturating_add(1);
+    }
+
+    /// Called after a mapped window commits real content. Switches the active surface when:
+    /// - no live active surface remains (startup / app closed), or
+    /// - or the candidate is a real window that either has focus (newly mapped
+    ///   game/launcher/dialog painting its first content frame), is actively rendering
+    ///   (>= `SUSTAINED_COMMITS` in a burst window) while stacked above the active one, or the
+    ///   active target is idle (no content commit for `ACTIVE_IDLE_US`), in which case any
+    ///   painting real window may take over and the stream never freezes on a stale frame.
+    /// Only the Direct Scanout target changes here; input focus/activation is left untouched
+    /// so a loading game is never deactivated. Transient helper windows
+    /// (`is_transient_x11_helper`) are never candidates.
+    fn consider_active_switch(&mut self, root: &WlSurface) {
+        if self
+            .active_surface
+            .as_ref()
+            .is_some_and(|a| a.id() == root.id())
+        {
+            return;
+        }
+        let root_id = root.id();
+        let Some(cand_pos) = self
             .window_stack
             .iter()
-            .rev()
-            .find_map(|w| w.focus_target());
-        let (target_focus, target_surface) = match top_pair {
-            Some((f, s)) => (Some(f), Some(s)),
-            None => (None, None),
+            .position(|w| w.wl_surface().is_some_and(|s| s.id() == root_id))
+        else {
+            return;
         };
+        if self.window_stack[cand_pos].is_helper() {
+            return;
+        }
+        let Some((cand_focus, cand_surface)) = self.window_stack[cand_pos].focus_target() else {
+            return;
+        };
+        let cand_is_focused = self.active_focus.as_ref() == Some(&cand_focus);
+        let Some(cand_activity) = self.surface_activity.get(&root_id).copied() else {
+            return;
+        };
+        let now = now_us();
+        let active_id = self.active_surface.as_ref().map(|s| s.id());
+        let active_pos = active_id.as_ref().and_then(|id| {
+            self.window_stack
+                .iter()
+                .position(|w| w.wl_surface().is_some_and(|s| s.id() == *id))
+        });
+        let active_last = active_id
+            .as_ref()
+            .and_then(|id| self.surface_activity.get(id))
+            .map(|a| a.last_commit_us)
+            .unwrap_or(0);
+        if !should_switch_active(
+            active_pos,
+            active_last,
+            cand_pos,
+            cand_activity.burst_commits,
+            cand_is_focused,
+            now,
+        ) {
+            return;
+        }
+        let target_focus = self.active_focus.clone().or(Some(cand_focus));
+        self.apply_focus(target_focus, Some(cand_surface));
+    }
 
-        let changed = self.active_focus.as_ref() != target_focus.as_ref()
-            || self.active_surface.as_ref() != target_surface.as_ref();
-        if changed {
+    fn apply_focus(&mut self, target_focus: Option<FocusTarget>, target_surface: Option<WlSurface>) {
+        let surface_changed = self.active_surface.as_ref() != target_surface.as_ref();
+        let focus_changed = self.active_focus.as_ref() != target_focus.as_ref();
+        if !surface_changed && !focus_changed {
+            return;
+        }
+        if surface_changed {
             // Drop any stale unconsumed DMA-BUF AND stale SHM cache (e.g. Lutris) so the
             // newly focused window (KDE Desktop / Steam / game) takes over with zero flicker!
             self.drop_pending_frames();
-
-            self.active_focus = target_focus.clone();
             self.active_surface = target_surface;
             self.active_surface_committed = false;
             self.active_frame_size = None;
@@ -1128,6 +1407,9 @@ impl CompositorStateInner {
             self.cursor_surface = None;
             self.cursor_surface_transparent = false;
             self.sync_cursor_shared();
+        }
+        if focus_changed {
+            self.active_focus = target_focus.clone();
 
             // Deactivate non-top X11 windows and activate/raise the newly focused top window.
             let active_x11_id = match self.active_focus {
@@ -1994,30 +2276,55 @@ impl CompositorHandler for CompositorStateInner {
         }
 
         // Only capture buffers from the active surface tree.
-        let is_target = self
+        let mut is_target = self
             .active_surface
             .as_ref()
             .is_some_and(|a| *a == root);
+        let mut recorded_activity = false;
         if !is_target {
-            // Release unused background surface buffers immediately so clients don't stall
-            // (including explicit-sync release_point if attached, otherwise Xwayland/Vulkan blocks on syncobj).
-            with_states(surface, |states| {
-                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
-                if let Some(BufferAssignment::NewBuffer(buf)) = attrs.current().buffer.take() {
-                    let release_point = states
-                        .cached_state
-                        .get::<DrmSyncobjCachedState>()
-                        .current()
-                        .release_point
-                        .take();
-                    InflightDmabufLease {
-                        buffer: buf,
-                        release_point,
+            let root_id = root.id();
+            let belongs_to_window = self
+                .window_stack
+                .iter()
+                .any(|w| w.wl_surface().is_some_and(|s| s.id() == root_id));
+            // Peek (without consuming) whether this commit carries real content, so a window
+            // that actually starts painting can become the active surface and get its first
+            // frame captured instead of being dropped.
+            let has_content = belongs_to_window
+                && with_states(surface, |states| {
+                    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                    match attrs.current().buffer.as_ref() {
+                        Some(BufferAssignment::NewBuffer(buf)) => buffer_has_content(buf),
+                        _ => false,
                     }
-                    .release();
-                }
-            });
-            return;
+                });
+            if has_content {
+                self.record_content_commit(&root);
+                recorded_activity = true;
+                self.consider_active_switch(&root);
+                is_target = self.active_surface.as_ref().is_some_and(|a| *a == root);
+            }
+            if !is_target {
+                // Background surface: release its buffer immediately so XWayland/Vulkan never
+                // blocks on buffer reuse (including explicit-sync release_point), then return.
+                with_states(surface, |states| {
+                    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                    if let Some(BufferAssignment::NewBuffer(buf)) = attrs.current().buffer.take() {
+                        let release_point = states
+                            .cached_state
+                            .get::<DrmSyncobjCachedState>()
+                            .current()
+                            .release_point
+                            .take();
+                        InflightDmabufLease {
+                            buffer: buf,
+                            release_point,
+                        }
+                        .release();
+                    }
+                });
+                return;
+            }
         }
 
         let committed_us = now_us();
@@ -2166,6 +2473,17 @@ impl CompositorHandler for CompositorStateInner {
 
         if let Some((_, new_frame)) = best_frame {
             self.active_surface_committed = true;
+            let is_content = match &new_frame {
+                LatestSurfaceFrame::Dmabuf(d) => {
+                    d.dmabuf.width() >= MIN_CONTENT_DIM && d.dmabuf.height() >= MIN_CONTENT_DIM
+                }
+                LatestSurfaceFrame::Shm(s) => {
+                    s.width >= MIN_CONTENT_DIM && s.height >= MIN_CONTENT_DIM
+                }
+            };
+            if is_content && !recorded_activity {
+                self.record_content_commit(&root);
+            }
             self.total_commits = self.total_commits.saturating_add(1);
             match &new_frame {
                 LatestSurfaceFrame::Dmabuf(d) => {
@@ -2587,6 +2905,21 @@ delegate_keyboard_shortcuts_inhibit!(CompositorStateInner);
 delegate_xwayland_keyboard_grab!(CompositorStateInner);
 delegate_xwayland_shell!(CompositorStateInner);
 
+/// Minimum buffer dimension for a commit to count as real window content.
+const MIN_CONTENT_DIM: u32 = 64;
+
+/// Returns `true` when a committed buffer is large enough to be real window content.
+/// Filters out 1x1 / tiny placeholder buffers that toolkits and Wine helper windows use.
+fn buffer_has_content(buf: &WlBuffer) -> bool {
+    if let Ok(dmabuf) = get_dmabuf(buf) {
+        return dmabuf.width() >= MIN_CONTENT_DIM && dmabuf.height() >= MIN_CONTENT_DIM;
+    }
+    with_buffer_contents(buf, |_, _, spec| {
+        spec.width >= MIN_CONTENT_DIM as i32 && spec.height >= MIN_CONTENT_DIM as i32
+    })
+    .unwrap_or(false)
+}
+
 /// Returns `true` when an SHM cursor buffer has an alpha channel and every pixel is fully transparent
 /// (the standard XWayland / Wine / SDL blank-cursor trick for hiding the pointer in fullscreen games).
 fn is_cursor_buffer_transparent(buf: &WlBuffer) -> bool {
@@ -2851,6 +3184,7 @@ fn run_compositor_loop(
         window_stack: Vec::new(),
         active_focus: None,
         active_surface: None,
+        surface_activity: HashMap::new(),
         active_surface_committed: false,
         active_frame_size: None,
         latest_frame: None,
@@ -3005,10 +3339,14 @@ fn run_compositor_loop(
 
     // Optional XWayland spawn for Steam / Proton / X11 games.
     if cfg.enable_xwayland && std::path::Path::new("/usr/bin/Xwayland").exists() {
+        let mut xwayland_env: Vec<(String, String)> = Vec::new();
+        if let Some(dri_prime) = xwayland_dri_prime_for_drm(&cfg.drm_device) {
+            xwayland_env.push(("DRI_PRIME".to_owned(), dri_prime));
+        }
         match XWayland::spawn(
             &dh,
             None,
-            std::iter::empty::<(String, String)>(),
+            xwayland_env.into_iter(),
             true,
             Stdio::null(),
             Stdio::null(),
@@ -3131,6 +3469,113 @@ fn map_surface_to_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_shot_unfocused_window_above_live_game_does_not_steal() {
+        let now = 10_000_000;
+        // Live game (pos 0) committed 16ms ago; an unfocused window above it (e.g. a helper
+        // that was not given focus) committing a single frame must not take over scanout.
+        assert!(!should_switch_active(
+            Some(0),
+            now - 16_000,
+            1,
+            1,
+            false,
+            now
+        ));
+    }
+
+    #[test]
+    fn focused_new_window_takes_over_on_first_content_frame() {
+        let now = 10_000_000;
+        // A newly mapped real game/launcher/dialog receives provisional focus; once it paints
+        // its first content frame it becomes the Direct Scanout target even over a live game.
+        assert!(should_switch_active(
+            Some(0),
+            now - 16_000,
+            1,
+            1,
+            true,
+            now
+        ));
+    }
+
+    #[test]
+    fn sustained_new_window_above_live_game_takes_over() {
+        let now = 10_000_000;
+        // A new game/launcher window (higher in stack) rendering >= 3 frames in its burst wins.
+        assert!(should_switch_active(
+            Some(0),
+            now - 16_000,
+            1,
+            SUSTAINED_COMMITS,
+            false,
+            now
+        ));
+    }
+
+    #[test]
+    fn background_window_below_live_game_never_steals() {
+        let now = 10_000_000;
+        assert!(!should_switch_active(
+            Some(1),
+            now - 16_000,
+            0,
+            SUSTAINED_COMMITS + 5,
+            false,
+            now
+        ));
+    }
+
+    #[test]
+    fn idle_active_hands_off_to_painting_window() {
+        let now = 10_000_000;
+        // Static dialog over a static game: active idle for > ACTIVE_IDLE_US, single frame wins.
+        assert!(should_switch_active(
+            Some(0),
+            now - ACTIVE_IDLE_US - 1,
+            1,
+            1,
+            false,
+            now
+        ));
+        // Recovery: a one-shot/transient window became active and went idle; a real window
+        // below it that keeps painting (the running game) must take the stream back.
+        assert!(should_switch_active(
+            Some(1),
+            now - ACTIVE_IDLE_US - 1,
+            0,
+            1,
+            false,
+            now
+        ));
+        // Fresh startup with no active surface.
+        assert!(should_switch_active(None, 0, 0, 1, false, now));
+    }
+
+    #[test]
+    fn transient_x11_helper_classification() {
+        // Samples taken from the 2026-12-18 Cyberpunk 2077 launch journal.
+        assert!(is_transient_x11_helper_parts("", ""));
+        assert!(is_transient_x11_helper_parts("", "steam_proton"));
+        assert!(is_transient_x11_helper_parts("Default IME", "steam_proton"));
+        assert!(is_transient_x11_helper_parts("rundll32", "steam_proton"));
+        assert!(is_transient_x11_helper_parts("", "steam_app_1091500"));
+        assert!(is_transient_x11_helper_parts("Chromium clipboard", ""));
+        // Real game/launcher windows must stay eligible for focus and scanout.
+        assert!(!is_transient_x11_helper_parts(
+            "Cyberpunk 2077 (C) 2020 by CD Projekt RED",
+            "steam_app_1091500"
+        ));
+        assert!(!is_transient_x11_helper_parts(
+            "REDlauncher",
+            "steam_app_1091500"
+        ));
+        assert!(!is_transient_x11_helper_parts(
+            "steamwebhelper",
+            "Steamwebhelper"
+        ));
+    }
 
     #[test]
     fn aspect_fit_pointer_mapping_matches_shader_letterbox() {
