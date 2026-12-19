@@ -150,6 +150,10 @@ pub struct CompositorConfig {
     pub enable_xwayland: bool,
     /// Enable the server-composited stream OSD (floating toolbar + virtual keyboard).
     pub enable_osd: bool,
+    /// Disable advertising `wp_linux_drm_syncobj_v1` explicit sync (fall back to implicit sync).
+    /// Kept per-compositor so isolated debug sessions can A/B explicit sync without touching
+    /// the live streaming compositor's environment.
+    pub disable_syncobj: bool,
 }
 
 /// A surface with no content commit for this long is considered idle; a mapped window stacked
@@ -161,6 +165,20 @@ const ACTIVE_IDLE_US: u64 = 150_000;
 /// when stacked above it (new game/launcher window over an old animating one).
 const SUSTAINED_COMMITS: u32 = 3;
 const SUSTAINED_WINDOW_US: u64 = 500_000;
+
+/// Optional commit-path tracing for debugging scanout hand-off (`WAYDECK_TRACE_COMMITS=1`).
+fn commit_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("WAYDECK_TRACE_COMMITS").as_deref(),
+            Ok("1" | "true" | "yes")
+        )
+    })
+}
+
+static TRACE_COMMIT_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static TRACE_FOCUS_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SurfaceActivity {
@@ -306,6 +324,8 @@ pub struct CompositorDiagnostics {
     pub connected_clients_total: u64,
     pub active_clients: u64,
     pub windows: Vec<WindowDiagnostics>,
+    pub active_surface_desc: Option<String>,
+    pub active_surface_idle_ms: u64,
     pub active_frame_size: Option<(u32, u32)>,
     pub total_commits: u64,
     pub total_dmabuf_commits: u64,
@@ -1384,10 +1404,52 @@ impl CompositorStateInner {
             cand_is_focused,
             now,
         ) {
+            if commit_trace_enabled() {
+                let now_ms = now / 1000;
+                let last = TRACE_COMMIT_LAST_MS.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last) >= 200 {
+                    TRACE_COMMIT_LAST_MS.store(now_ms, Ordering::Relaxed);
+                    let desc = self.describe_surface(root);
+                    let active_desc = self
+                        .active_surface
+                        .as_ref()
+                        .map(|s| self.describe_surface(s))
+                        .unwrap_or_else(|| "none".into());
+                    info!(
+                        %desc,
+                        active=%active_desc,
+                        cand_pos,
+                        active_pos = ?active_pos,
+                        active_idle_ms = (now.saturating_sub(active_last)) / 1000,
+                        cand_burst = cand_activity.burst_commits,
+                        cand_is_focused,
+                        "TRACE_COMMIT switch rejected"
+                    );
+                }
+            }
             return;
         }
         let target_focus = self.active_focus.clone().or(Some(cand_focus));
         self.apply_focus(target_focus, Some(cand_surface));
+    }
+
+    fn describe_surface(&self, s: &WlSurface) -> String {
+        for w in &self.window_stack {
+            if w.wl_surface().as_ref().is_some_and(|ws| ws.id() == s.id()) {
+                return match w {
+                    ManagedWindow::X11(x) => format!(
+                        "x11:{:x}:'{}':{}:or={}:helper={}",
+                        x.window_id(),
+                        x.title(),
+                        x.class(),
+                        x.is_override_redirect(),
+                        w.is_helper()
+                    ),
+                    ManagedWindow::Wayland(_) => "wayland-toplevel".to_string(),
+                };
+            }
+        }
+        "orphan-surface".to_string()
     }
 
     fn apply_focus(&mut self, target_focus: Option<FocusTarget>, target_surface: Option<WlSurface>) {
@@ -1397,6 +1459,16 @@ impl CompositorStateInner {
             return;
         }
         if surface_changed {
+            let old = self
+                .active_surface
+                .as_ref()
+                .map(|s| self.describe_surface(s))
+                .unwrap_or_else(|| "none".into());
+            let new = target_surface
+                .as_ref()
+                .map(|s| self.describe_surface(s))
+                .unwrap_or_else(|| "none".into());
+            info!(%old, %new, "SCANOUT_SWITCH");
             // Drop any stale unconsumed DMA-BUF AND stale SHM cache (e.g. Lutris) so the
             // newly focused window (KDE Desktop / Steam / game) takes over with zero flicker!
             self.drop_pending_frames();
@@ -1409,6 +1481,14 @@ impl CompositorStateInner {
             self.sync_cursor_shared();
         }
         if focus_changed {
+            if commit_trace_enabled() {
+                let now_ms = now_us() / 1000;
+                let last = TRACE_FOCUS_LAST_MS.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last) >= 200 {
+                    TRACE_FOCUS_LAST_MS.store(now_ms, Ordering::Relaxed);
+                    info!(old_focus = ?self.active_focus, new_focus = ?target_focus, surface_changed, "TRACE_FOCUS");
+                }
+            }
             self.active_focus = target_focus.clone();
 
             // Deactivate non-top X11 windows and activate/raise the newly focused top window.
@@ -2162,6 +2242,16 @@ impl CompositorStateInner {
             connected_clients_total: self.client_counters.connected_total.load(Ordering::Relaxed),
             active_clients: self.client_counters.active.load(Ordering::Relaxed),
             windows,
+            active_surface_desc: self
+                .active_surface
+                .as_ref()
+                .map(|s| self.describe_surface(s)),
+            active_surface_idle_ms: self
+                .active_surface
+                .as_ref()
+                .and_then(|s| self.surface_activity.get(&s.id()))
+                .map(|a| now_us().saturating_sub(a.last_commit_us) / 1000)
+                .unwrap_or(u64::MAX),
             active_frame_size: self.active_frame_size,
             total_commits: self.total_commits,
             total_dmabuf_commits: self.total_dmabuf_commits,
@@ -2298,6 +2388,20 @@ impl CompositorHandler for CompositorStateInner {
                         _ => false,
                     }
                 });
+            if commit_trace_enabled() && belongs_to_window {
+                let now_ms = now_us() / 1000;
+                let last = TRACE_COMMIT_LAST_MS.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last) >= 200 {
+                    TRACE_COMMIT_LAST_MS.store(now_ms, Ordering::Relaxed);
+                    let desc = self.describe_surface(&root);
+                    let active_desc = self
+                        .active_surface
+                        .as_ref()
+                        .map(|s| self.describe_surface(s))
+                        .unwrap_or_else(|| "none".into());
+                    info!(%desc, has_content, active=%active_desc, "TRACE_COMMIT non-target");
+                }
+            }
             if has_content {
                 self.record_content_commit(&root);
                 recorded_activity = true;
@@ -3111,20 +3215,30 @@ fn run_compositor_loop(
                 }
             };
 
-            let syncobj = match OpenOptions::new().read(true).write(true).open(&cfg.drm_device) {
-                Ok(file) => {
-                    let drm_fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
-                    if supports_syncobj_eventfd(&drm_fd) {
-                        info!("advertising wp_linux_drm_syncobj_v1 explicit sync");
-                        Some(DrmSyncobjState::new::<CompositorStateInner>(&dh, drm_fd))
-                    } else {
-                        warn!("DRM render node does not support syncobj eventfd; explicit sync disabled");
+            let disable_syncobj = cfg.disable_syncobj
+                || matches!(
+                    std::env::var("WAYDECK_DISABLE_SYNCOBJ").as_deref(),
+                    Ok("1" | "true" | "yes")
+                );
+            let syncobj = if disable_syncobj {
+                warn!("WAYDECK_DISABLE_SYNCOBJ set; explicit sync disabled, using implicit sync only");
+                None
+            } else {
+                match OpenOptions::new().read(true).write(true).open(&cfg.drm_device) {
+                    Ok(file) => {
+                        let drm_fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
+                        if supports_syncobj_eventfd(&drm_fd) {
+                            info!("advertising wp_linux_drm_syncobj_v1 explicit sync");
+                            Some(DrmSyncobjState::new::<CompositorStateInner>(&dh, drm_fd))
+                        } else {
+                            warn!("DRM render node does not support syncobj eventfd; explicit sync disabled");
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, drm_device = %cfg.drm_device, "failed opening DRM device for syncobj");
                         None
                     }
-                }
-                Err(e) => {
-                    warn!(error = %e, drm_device = %cfg.drm_device, "failed opening DRM device for syncobj");
-                    None
                 }
             };
             (Some(global), syncobj)

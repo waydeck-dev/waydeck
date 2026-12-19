@@ -656,6 +656,7 @@ fn main() -> Result<()> {
                     drm_device,
                     vulkan_device_index: vulkan_device,
                     default_enable_xwayland: !no_xwayland,
+                    disable_syncobj: false,
                 },
             })
         }

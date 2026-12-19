@@ -14,7 +14,7 @@ use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use waydeck_proto::{InputEvent, KeyModifiers, PixelFormat, VideoCodec};
-use waydeck_sync::now_us;
+use waydeck_sync::{FramePacer, PacingMode, PllConfig, now_us};
 
 use crate::apps::{
     default_state_dir, is_executable_available, read_log_tail, spawn_isolated_app,
@@ -39,6 +39,8 @@ pub struct DebugEngineConfig {
     pub drm_device: String,
     pub vulkan_device_index: Option<i32>,
     pub default_enable_xwayland: bool,
+    #[serde(default)]
+    pub disable_syncobj: bool,
 }
 
 impl Default for DebugEngineConfig {
@@ -47,6 +49,7 @@ impl Default for DebugEngineConfig {
             drm_device: "/dev/dri/renderD129".into(),
             vulkan_device_index: None,
             default_enable_xwayland: true,
+            disable_syncobj: false,
         }
     }
 }
@@ -119,6 +122,36 @@ pub struct LaunchTimings {
     pub time_to_first_frame_ms: Option<u64>,
 }
 
+/// Mirrors `session::stream telemetry` so an isolated debug session can be compared
+/// directly against a live Moonlight stream to tell "compositor got no frame commit"
+/// apart from "encoder/network did not send".
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct StreamFidelity {
+    /// Pacing mode matching the real streaming loop (`FixedPeriod` for Moonlight clients).
+    pub pacing_mode: String,
+    pub ticks: u64,
+    pub captures: u64,
+    pub wait_timeouts: u64,
+    pub wait_us: u64,
+    pub cap_us: u64,
+    /// Commit rate derived from compositor `total_commits` over the last sampling window.
+    pub source_fps: f64,
+    /// Capture rate derived from `tick_and_capture` successes over the last sampling window.
+    pub capture_fps: f64,
+    pub last_total_commits: u64,
+    pub last_dmabuf_commits: u64,
+    pub last_shm_commits: u64,
+}
+
+impl StreamFidelity {
+    fn fixed_period() -> Self {
+        Self {
+            pacing_mode: "FixedPeriod".into(),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedDebugTarget {
     pub entry: AppEntry,
@@ -170,6 +203,7 @@ pub struct DebugSessionSnapshot {
     pub process: ProcessStatusInfo,
     pub compositor: CompositorDiagnostics,
     pub timings: LaunchTimings,
+    pub stream_fidelity: StreamFidelity,
     pub log_path: String,
     pub log_tail: String,
     pub screenshot_path: Option<String>,
@@ -379,6 +413,8 @@ pub fn run_one_shot_launch_test(
             connected_clients_total: 0,
             active_clients: 0,
             windows: Vec::new(),
+            active_surface_desc: None,
+            active_surface_idle_ms: u64::MAX,
             active_frame_size: None,
             total_commits: 0,
             total_dmabuf_commits: 0,
@@ -439,6 +475,7 @@ pub fn run_one_shot_launch_test(
         fps_den: 1,
         enable_xwayland: req.enable_xwayland,
         enable_osd: false,
+        disable_syncobj: engine_cfg.disable_syncobj,
     })
     .context("failed starting isolated Wayland debug compositor")?;
 
@@ -478,6 +515,8 @@ pub fn run_one_shot_launch_test(
                 connected_clients_total: 0,
                 active_clients: 0,
                 windows: Vec::new(),
+                active_surface_desc: None,
+                active_surface_idle_ms: u64::MAX,
                 active_frame_size: None,
                 total_commits: 0,
                 total_dmabuf_commits: 0,
@@ -699,6 +738,8 @@ pub fn run_one_shot_launch_test(
         connected_clients_total: 0,
         active_clients: 0,
         windows: Vec::new(),
+        active_surface_desc: None,
+        active_surface_idle_ms: u64::MAX,
         active_frame_size: None,
         total_commits: 0,
         total_dmabuf_commits: 0,
@@ -956,6 +997,7 @@ struct DebugSessionSharedState {
     isolation: DebugIsolationInfo,
     process: ProcessStatusInfo,
     timings: LaunchTimings,
+    stream_fidelity: StreamFidelity,
     log_path: PathBuf,
     created_at: Instant,
     last_activity: Instant,
@@ -1109,6 +1151,7 @@ impl DebugSessionManager {
                 fps_den: 1,
                 enable_xwayland,
                 enable_osd: false,
+                disable_syncobj: engine_cfg.disable_syncobj,
             })
             .context("failed starting isolated Wayland debug compositor")?,
         );
@@ -1166,6 +1209,7 @@ impl DebugSessionManager {
                 status_detail: format!("running (pid {pid})"),
             },
             timings: LaunchTimings::default(),
+            stream_fidelity: StreamFidelity::fixed_period(),
             log_path: log_path.clone(),
             created_at: now,
             last_activity: now,
@@ -1181,6 +1225,7 @@ impl DebugSessionManager {
         let bg_stop = Arc::clone(&stop_flag);
         let bg_engine = engine_cfg;
         let bg_sid = session_id.clone();
+        let bg_fps = fps;
         let bg_audio_guard = spawned.audio_isolation_guard;
 
         let worker = thread::Builder::new()
@@ -1204,6 +1249,7 @@ impl DebugSessionManager {
                     worker_cmd_rx,
                     bg_engine,
                     audio_jail,
+                    bg_fps,
                 );
                 drop(null_sink);
             })
@@ -1295,7 +1341,7 @@ impl DebugSessionManager {
             }
         }
 
-        let (target, isolation, process, mut timings, log_path, age_secs, ttl_secs, active) = {
+        let (target, isolation, process, mut timings, stream_fidelity, log_path, age_secs, ttl_secs, active) = {
             let mut st = shared.lock().unwrap();
             st.last_activity = Instant::now();
             (
@@ -1303,6 +1349,7 @@ impl DebugSessionManager {
                 st.isolation.clone(),
                 st.process.clone(),
                 st.timings.clone(),
+                st.stream_fidelity.clone(),
                 st.log_path.clone(),
                 st.created_at.elapsed().as_secs(),
                 st.ttl_secs,
@@ -1333,6 +1380,7 @@ impl DebugSessionManager {
             process,
             compositor,
             timings,
+            stream_fidelity,
             log_path: log_path.display().to_string(),
             log_tail,
             screenshot_path,
@@ -1513,6 +1561,7 @@ impl Drop for DebugSessionManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_debug_session_worker(
     session_id: String,
     mut child: Child,
@@ -1522,10 +1571,29 @@ fn run_debug_session_worker(
     cmd_rx: Receiver<DebugWorkerCmd>,
     engine_cfg: DebugEngineConfig,
     audio_jail: Option<(String, String, u32)>,
+    fps: u32,
 ) {
     let mut latest_shm: Option<StoredShmSnapshot> = None;
     let mut pending_screenshot_replies: Vec<ScreenshotReply> = Vec::new();
     let mut last_audio_jail = Instant::now();
+
+    // Drive the isolated compositor with the SAME pacing/frame-notify semantics as the live
+    // Moonlight session (`session/mod.rs`): a FixedPeriod FramePacer that wakes early on
+    // `wait_frame_ready` once the active surface has committed at least one frame, and counts
+    // `wait_timeouts` when the app stops committing. This makes the debug session's telemetry
+    // directly comparable to `stream telemetry` (source_fps=0.0 / wait_timeouts growing).
+    let mut pacer = FramePacer::new(fps, 1, PacingMode::FixedPeriod, PllConfig::default());
+    let mut ever_got_frame = false;
+    let mut waiting_commit = false;
+    let mut ticks: u64 = 0;
+    let mut captures: u64 = 0;
+    let mut wait_timeouts: u64 = 0;
+    let mut wait_us: u64 = 0;
+    let mut cap_us: u64 = 0;
+    let mut fps_window = Instant::now();
+    let mut window_commits: u64 = 0;
+    let mut window_captures: u64 = 0;
+    let mut last_total_commits: u64 = 0;
 
     while !stop_flag.load(Ordering::Relaxed) {
         if let Some((sink, wayland_display, root_pid)) = &audio_jail
@@ -1549,8 +1617,35 @@ fn run_debug_session_worker(
             break;
         }
 
-        let pres_ms = (now_us() / 1000) as u32;
-        if let Ok(Some(frame)) = comp.tick_and_capture(pres_ms) {
+        let iter_t0 = now_us();
+        let tick_actual_us = if ever_got_frame && waiting_commit {
+            if comp.wait_frame_ready(Duration::from_millis(12)) {
+                let now = now_us();
+                pacer.reanchor(now);
+                now
+            } else {
+                wait_timeouts = wait_timeouts.saturating_add(1);
+                now_us()
+            }
+        } else {
+            pacer.wait_next_tick().actual_us
+        };
+        wait_us = wait_us.saturating_add(now_us().saturating_sub(iter_t0));
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let pres_ms = (tick_actual_us / 1000) as u32;
+        ticks = ticks.saturating_add(1);
+        let cap_t0 = now_us();
+        let cap_res = comp.tick_and_capture(pres_ms);
+        cap_us = cap_us.saturating_add(now_us().saturating_sub(cap_t0));
+        if let Ok(Some(frame)) = cap_res {
+            ever_got_frame = true;
+            waiting_commit = false;
+            comp.drain_frame_notify();
+            captures = captures.saturating_add(1);
+            window_captures = window_captures.saturating_add(1);
             match frame {
                 CapturedFrame::Dmabuf { release_token, .. } => {
                     if !pending_screenshot_replies.is_empty() {
@@ -1589,14 +1684,19 @@ fn run_debug_session_worker(
                     latest_shm = Some(snap);
                 }
             }
-        } else if !pending_screenshot_replies.is_empty()
-            && let Some(ref shm) = latest_shm
-        {
-            let res = encode_shm_to_png(shm)
-                .map(|png| (png, None))
-                .map_err(|e| format!("SHM screenshot encode failed: {e}"));
-            for reply in pending_screenshot_replies.drain(..) {
-                let _ = reply.send(res.clone());
+        } else {
+            if cap_res.is_ok() && ever_got_frame {
+                waiting_commit = true;
+            }
+            if !pending_screenshot_replies.is_empty()
+                && let Some(ref shm) = latest_shm
+            {
+                let res = encode_shm_to_png(shm)
+                    .map(|png| (png, None))
+                    .map_err(|e| format!("SHM screenshot encode failed: {e}"));
+                for reply in pending_screenshot_replies.drain(..) {
+                    let _ = reply.send(res.clone());
+                }
             }
         }
 
@@ -1616,6 +1716,26 @@ fn run_debug_session_worker(
                 if d.total_commits > 0 && st.timings.time_to_first_frame_ms.is_none() {
                     st.timings.time_to_first_frame_ms = Some(elapsed_ms);
                 }
+                let cur_commits = d.total_commits;
+                window_commits = window_commits.saturating_add(cur_commits.saturating_sub(last_total_commits));
+                last_total_commits = cur_commits;
+                st.stream_fidelity.last_total_commits = cur_commits;
+                st.stream_fidelity.last_dmabuf_commits = d.total_dmabuf_commits;
+                st.stream_fidelity.last_shm_commits = d.total_shm_commits;
+            }
+            let dt = fps_window.elapsed();
+            if dt >= Duration::from_millis(500) {
+                let secs = dt.as_secs_f64().max(0.001);
+                st.stream_fidelity.source_fps = window_commits as f64 / secs;
+                st.stream_fidelity.capture_fps = window_captures as f64 / secs;
+                st.stream_fidelity.ticks = ticks;
+                st.stream_fidelity.captures = captures;
+                st.stream_fidelity.wait_timeouts = wait_timeouts;
+                st.stream_fidelity.wait_us = wait_us;
+                st.stream_fidelity.cap_us = cap_us;
+                fps_window = Instant::now();
+                window_commits = 0;
+                window_captures = 0;
             }
             st.last_activity.elapsed() >= Duration::from_secs(st.ttl_secs)
         };
@@ -1630,8 +1750,6 @@ fn run_debug_session_worker(
             debug!(session_id = %session_id, "debug session TTL expired; shutting down");
             break;
         }
-
-        thread::sleep(Duration::from_millis(33));
     }
 
     for reply in pending_screenshot_replies.drain(..) {

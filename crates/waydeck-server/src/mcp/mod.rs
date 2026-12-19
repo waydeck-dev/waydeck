@@ -52,6 +52,8 @@ pub struct McpPersistedConfig {
     pub vulkan_device_index: Option<i32>,
     #[serde(default = "default_true")]
     pub default_enable_xwayland: bool,
+    #[serde(default)]
+    pub disable_syncobj: bool,
 }
 
 fn default_true() -> bool {
@@ -70,6 +72,7 @@ impl Default for McpPersistedConfig {
             drm_device: default_drm_device(),
             vulkan_device_index: None,
             default_enable_xwayland: true,
+            disable_syncobj: false,
         }
     }
 }
@@ -128,6 +131,7 @@ impl McpPersistedConfig {
             drm_device: self.drm_device.clone(),
             vulkan_device_index: self.vulkan_device_index,
             default_enable_xwayland: self.default_enable_xwayland,
+            disable_syncobj: self.disable_syncobj,
         }
     }
 }
@@ -141,6 +145,7 @@ pub struct McpConfigPatch {
     pub drm_device: Option<String>,
     pub vulkan_device_index: Option<Option<i32>>,
     pub default_enable_xwayland: Option<bool>,
+    pub disable_syncobj: Option<bool>,
 }
 
 pub struct McpState {
@@ -280,6 +285,7 @@ impl McpState {
             drm_device: debug_cfg.drm_device,
             vulkan_device_index: debug_cfg.vulkan_device_index,
             default_enable_xwayland: debug_cfg.default_enable_xwayland,
+            disable_syncobj: debug_cfg.disable_syncobj,
         }
     }
 
@@ -310,6 +316,9 @@ impl McpState {
         }
         if let Some(xw) = patch.default_enable_xwayland {
             debug_cfg.default_enable_xwayland = xw;
+        }
+        if let Some(disable) = patch.disable_syncobj {
+            debug_cfg.disable_syncobj = disable;
         }
         self.debug_manager.update_engine_config(debug_cfg);
 

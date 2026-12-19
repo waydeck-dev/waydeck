@@ -409,6 +409,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             fps_den: cfg.fps_den,
             enable_xwayland: cfg.enable_xwayland,
             enable_osd: cfg.osd_enabled,
+            disable_syncobj: false,
         })?;
         Some(Arc::new(comp))
     } else {
@@ -574,6 +575,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     drm_device: cfg.drm_device.clone(),
                     vulkan_device_index: cfg.vulkan_device_index,
                     default_enable_xwayland: cfg.enable_xwayland,
+                    disable_syncobj: false,
                 },
                 config_path: Some(mcp_config_path),
             }

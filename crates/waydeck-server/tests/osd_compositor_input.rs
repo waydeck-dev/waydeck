@@ -61,6 +61,7 @@ fn osd_toolbar_opens_acts_and_collapses_via_compositor_input() {
         fps_den: 1,
         enable_xwayland: false,
         enable_osd: true,
+        disable_syncobj: false,
     })
     .expect("start isolated compositor");
     let osd = comp.osd().expect("OSD must be enabled by config");
@@ -175,6 +176,7 @@ fn osd_toolbar_drags_and_retracts_via_compositor_input() {
         fps_den: 1,
         enable_xwayland: false,
         enable_osd: true,
+        disable_syncobj: false,
     })
     .expect("start isolated compositor");
     let osd = comp.osd().expect("OSD must be enabled by config");
