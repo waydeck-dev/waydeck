@@ -20,6 +20,10 @@ use crate::plugins::{
 };
 use crate::session::ResolutionPreset;
 use crate::transport::SessionConfig;
+use waydeck_gpu::{
+    EncoderBackend, GpuConfig, GpuDevice, default_gpu_config_path, discover_devices, find_device,
+    resolve_gpu,
+};
 
 /// Single-file Vue 3 + TypeScript + Vite bundle embedded directly in `waydeck-server`.
 const EMBEDDED_WEBUI_HTML: &str = include_str!("../../../../webui/dist/index.html");
@@ -187,6 +191,7 @@ pub struct ServerStatusResponse {
     pub transport: String,
     pub gpu_name: String,
     pub encoder_name: String,
+    pub active_gpu: Option<ActiveGpuInfo>,
     pub wayland_display: Option<String>,
     pub unique_id: Option<String>,
     pub ports: Option<MoonlightPortsInfo>,
@@ -218,12 +223,43 @@ pub enum WebCommand {
     UpdateConfig(TuningConfigPatch),
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveGpuInfo {
+    pub device_id: String,
+    pub device_name: String,
+    pub vendor: String,
+    pub backend: String,
+    pub backend_label: String,
+    pub drm_device: Option<String>,
+    pub vulkan_device_index: Option<i32>,
+    /// Default FFmpeg encoder label for this GPU/backend (e.g. `hevc_vulkan`).
+    pub encoder_name: String,
+    pub adapter_notes: String,
+}
+
+impl ActiveGpuInfo {
+    pub fn from_resolved(resolved: &waydeck_gpu::ResolvedGpu) -> Self {
+        Self {
+            device_id: resolved.device.id.clone(),
+            device_name: resolved.gpu_name().to_owned(),
+            vendor: resolved.vendor().as_str().to_owned(),
+            backend: resolved.backend.as_str().to_owned(),
+            backend_label: resolved.backend.display_name().to_owned(),
+            drm_device: resolved.drm_device().map(str::to_owned),
+            vulkan_device_index: resolved.vulkan_device_index(),
+            encoder_name: resolved.default_encoder_name(),
+            adapter_notes: resolved.adapter_notes().to_owned(),
+        }
+    }
+}
+
 pub struct WebSnapshot {
     pub hostname: String,
     pub mode: String,
     pub transport: String,
     pub gpu_name: String,
     pub encoder_name: String,
+    pub active_gpu: Option<ActiveGpuInfo>,
     pub wayland_display: Option<String>,
     pub web_port: u16,
     pub active_session: Option<ActiveSessionInfo>,
@@ -609,6 +645,7 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                 transport: snap.transport.clone(),
                 gpu_name: snap.gpu_name.clone(),
                 encoder_name: snap.encoder_name.clone(),
+                active_gpu: snap.active_gpu.clone(),
                 wayland_display: snap.wayland_display.clone(),
                 unique_id,
                 ports,
@@ -770,6 +807,95 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                 })
                 .to_string(),
             )
+        }
+
+        ("GET", "/api/gpu") => {
+            let devices = discover_devices();
+            let saved = GpuConfig::load(None);
+            let active = ctx.snapshot.lock().unwrap().active_gpu.clone();
+            let body = build_gpu_status_json(active, &devices, &saved);
+            ("200 OK", body.to_string())
+        }
+
+        ("POST", "/api/gpu") => {
+            #[derive(Deserialize)]
+            struct GpuConfigReq {
+                device: Option<String>,
+                backend: Option<String>,
+            }
+            let Ok(patch) = serde_json::from_slice::<GpuConfigReq>(&req.body) else {
+                return (
+                    "400 Bad Request",
+                    json_err("invalid GPU config JSON: expected {\"device\":\"auto|<id>\",\"backend\":\"auto|vulkan|vaapi\"}"),
+                );
+            };
+            let mut cfg = GpuConfig::load(None);
+            if let Some(dev) = patch.device {
+                cfg.device = dev;
+            }
+            if let Some(backend) = patch.backend {
+                let raw = backend.trim();
+                if raw.is_empty() || raw.eq_ignore_ascii_case(waydeck_gpu::AUTO) {
+                    cfg.backend = waydeck_gpu::AUTO.to_owned();
+                } else if let Some(parsed) = EncoderBackend::parse_str(raw) {
+                    if !parsed.is_implemented() {
+                        return (
+                            "400 Bad Request",
+                            json_err(&format!(
+                                "编码后端 {} 在 Waydeck 中尚未实现（预留接口）",
+                                parsed.display_name()
+                            )),
+                        );
+                    }
+                    cfg.backend = parsed.as_str().to_owned();
+                } else {
+                    return (
+                        "400 Bad Request",
+                        json_err(&format!(
+                            "未知的编码后端 `{raw}`：仅支持 auto / vulkan / vaapi（nvenc / qsv 为预留接口）"
+                        )),
+                    );
+                }
+            }
+            let cfg = cfg.normalized();
+            let devices = discover_devices();
+            if let Err(e) = resolve_gpu(&devices, &cfg) {
+                return (
+                    "400 Bad Request",
+                    json_err(&format!("GPU / 编码器组合不可用：{e}")),
+                );
+            }
+            let path = default_gpu_config_path();
+            match cfg.save(Some(&path)) {
+                Ok(written) => {
+                    let active = ctx.snapshot.lock().unwrap().active_gpu.clone();
+                    let mut body = build_gpu_status_json(active, &devices, &cfg);
+                    let pending_restart = body
+                        .get("pending_restart")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if let Some(obj) = body.as_object_mut() {
+                        let message = if pending_restart {
+                            format!(
+                                "GPU 配置已保存到 {}，重启 waydeck-core 后生效",
+                                written.display()
+                            )
+                        } else {
+                            format!(
+                                "GPU 配置已保存到 {}（与当前运行配置一致）",
+                                written.display()
+                            )
+                        };
+                        obj.insert("message".into(), serde_json::json!(message));
+                    }
+                    info!(path = %written.display(), device = %cfg.device, backend = %cfg.backend, "GPU config saved from Web UI");
+                    ("200 OK", body.to_string())
+                }
+                Err(e) => (
+                    "500 Internal Server Error",
+                    json_err(&format!("保存 GPU 配置失败: {e}")),
+                ),
+            }
         }
 
         ("GET", "/api/apps") => {
@@ -1297,6 +1423,45 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
 
         _ => ("404 Not Found", json_err("API route not found")),
     }
+}
+
+fn build_gpu_status_json(
+    active: Option<ActiveGpuInfo>,
+    devices: &[GpuDevice],
+    saved: &GpuConfig,
+) -> serde_json::Value {
+    let config_path = default_gpu_config_path().display().to_string();
+    let config_device_id = if saved.device == waydeck_gpu::AUTO {
+        None
+    } else {
+        find_device(devices, &saved.device).map(|d| d.id.clone())
+    };
+    let saved_resolved = resolve_gpu(devices, saved).ok();
+    let pending_restart = match (&active, &saved_resolved) {
+        (Some(a), Some(r)) => a.device_id != r.device.id || a.backend != r.backend.as_str(),
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let backends: Vec<serde_json::Value> = EncoderBackend::ALL
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "backend": b.as_str(),
+                "label": b.display_name(),
+                "implemented": b.is_implemented(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "ok": true,
+        "config_path": config_path,
+        "config": saved,
+        "config_device_id": config_device_id,
+        "pending_restart": pending_restart,
+        "active": active,
+        "devices": devices,
+        "backends": backends,
+    })
 }
 
 fn build_mcp_status_json(ctx: &WebSharedContext) -> serde_json::Value {

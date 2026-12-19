@@ -1967,9 +1967,24 @@ dependencies = [
  "libc",
  "tracing",
  "tracing-subscriber",
+ "waydeck-gpu",
  "waydeck-proto",
  "waydeck-server",
  "waydeck-sync",
+]
+
+[[package]]
+name = "waydeck-gpu"
+version = "0.2.4"
+dependencies = [
+ "anyhow",
+ "ash",
+ "cc",
+ "pkg-config",
+ "serde",
+ "toml",
+ "tracing",
+ "waydeck-proto",
 ]
 
 [[package]]
@@ -2004,6 +2019,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "waydeck-compat-moonlight",
+ "waydeck-gpu",
  "waydeck-proto",
  "waydeck-sync",
  "zbus",

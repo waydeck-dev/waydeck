@@ -31,6 +31,7 @@ fn default_test_snapshot() -> WebSnapshot {
         transport: "moonlight".into(),
         gpu_name: "Test GPU".into(),
         encoder_name: "hevc_vulkan".into(),
+        active_gpu: None,
         wayland_display: Some("wayland-live".into()),
         web_port: 0,
         active_session: None,

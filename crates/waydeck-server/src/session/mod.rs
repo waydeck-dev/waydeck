@@ -32,7 +32,8 @@ use crate::capture::{
     DesktopCaptureConfig, DesktopCaptureHandle, default_desktop_config_dir,
 };
 use crate::compositor::{CapturedFrame, CompositorConfig, HeadlessCompositorHandle};
-use crate::encode::{EncoderBackend, EncoderConfig, VideoEncoder, probe_vulkan_devices};
+use crate::encode::{EncoderBackend, EncoderConfig, VideoEncoder};
+use waydeck_gpu::{GpuConfig, discover_devices, resolve_gpu};
 use crate::input::{InputManager, InputManagerConfig};
 use crate::mcp::debug_session::DebugEngineConfig;
 use crate::mcp::{McpPersistedConfig, default_mcp_config_path};
@@ -42,8 +43,8 @@ use crate::transport::{
     SessionConfig, SessionTransport, TransportEvent,
 };
 use crate::web::{
-    ActiveSessionInfo, TuningConfig, TuningConfigPatch, WebCommand, WebMcpConfig, WebSnapshot,
-    WebUiServer,
+    ActiveGpuInfo, ActiveSessionInfo, TuningConfig, TuningConfigPatch, WebCommand, WebMcpConfig,
+    WebSnapshot, WebUiServer,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,9 +166,9 @@ pub struct ServerRuntimeConfig {
     pub web_bind_addr: Option<SocketAddr>,
     pub mcp_enabled: bool,
     pub mcp_token: Option<String>,
-    pub encoder_backend: EncoderBackend,
-    pub vulkan_device_index: Option<i32>,
-    pub drm_device: String,
+    /// Desired GPU / encoder backend selection (persisted in `gpu.toml`, overridable by CLI).
+    /// Resolved once at server startup into a concrete device + backend.
+    pub gpu_config: GpuConfig,
     pub width: u32,
     pub height: u32,
     pub fps_num: u32,
@@ -234,6 +235,7 @@ fn stable_moonlight_app_id(id: &str, box_art_png: Option<&[u8]>) -> u32 {
 
 fn build_server_capabilities(
     cfg: &ServerRuntimeConfig,
+    encoder_backend: EncoderBackend,
     has_intra_refresh: bool,
 ) -> ServerCapabilities {
     let mut caps = ServerCapabilities::VSYNC_PLL
@@ -250,9 +252,11 @@ fn build_server_capabilities(
     if cfg.input_cfg.enable_uinput_gamepad {
         caps |= ServerCapabilities::RUMBLE_FEEDBACK;
     }
-    match cfg.encoder_backend {
+    match encoder_backend {
         EncoderBackend::Vulkan => caps |= ServerCapabilities::HEVC_VULKAN,
         EncoderBackend::Vaapi => caps |= ServerCapabilities::HEVC_VAAPI,
+        // NVENC / QSV are reserved in the abstraction and never resolved as active backends.
+        EncoderBackend::Nvenc | EncoderBackend::Qsv => {}
     }
     if cfg.mode == ServerMode::Compositor {
         caps |= ServerCapabilities::DIRECT_SCANOUT;
@@ -319,6 +323,7 @@ fn desktop_moonlight_app() -> MoonlightAppEntry {
 fn get_or_create_desktop_capture(
     slot: &mut Option<Arc<DesktopCaptureHandle>>,
     cfg: &ServerRuntimeConfig,
+    vulkan_device_index: Option<i32>,
 ) -> Arc<DesktopCaptureHandle> {
     if let Some(existing) = slot {
         existing.retry_if_needed();
@@ -329,7 +334,7 @@ fn get_or_create_desktop_capture(
             .desktop_config_dir
             .clone()
             .unwrap_or_else(default_desktop_config_dir),
-        vulkan_device_index: cfg.vulkan_device_index,
+        vulkan_device_index,
     }));
     handle.spawn_start();
     *slot = Some(Arc::clone(&handle));
@@ -386,23 +391,43 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
         cfg.input_cfg.enable_uinput_kbm = true;
         cfg.input_cfg.enable_uinput_abs_pointer = true;
     }
-    let vk_devs = probe_vulkan_devices().unwrap_or_default();
-    let best_gpu = vk_devs
-        .iter()
-        .find(|d| d.has_video_encode_h265 && d.vendor_id == 0x1002)
-        .or_else(|| vk_devs.first());
-    let gpu_name = best_gpu
-        .map(|d| d.name.clone())
-        .unwrap_or_else(|| "Unknown GPU".into());
-    let has_ir = best_gpu.map(|d| d.has_intra_refresh).unwrap_or(false);
-    let srv_caps = build_server_capabilities(&cfg, has_ir);
+    let gpu_devices = discover_devices();
+    let resolved_gpu = resolve_gpu(&gpu_devices, &cfg.gpu_config)
+        .context("failed resolving GPU/encoder selection")?;
+    let encoder_backend = resolved_gpu.backend;
+    let selected_vulkan_device_index = resolved_gpu.vulkan_device_index();
+    let selected_drm_device = resolved_gpu.drm_device().unwrap_or_default().to_owned();
+    let gpu_name = resolved_gpu.gpu_name().to_owned();
+    let has_ir = resolved_gpu
+        .backend_cap()
+        .map(|c| c.features.iter().any(|f| f == "intra_refresh"))
+        .unwrap_or(false);
+    let srv_caps = build_server_capabilities(&cfg, encoder_backend, has_ir);
+    let enc_label_init = resolved_gpu.default_encoder_name();
+    let active_gpu_info = ActiveGpuInfo::from_resolved(&resolved_gpu);
+    info!(
+        gpu = %gpu_name,
+        gpu_id = %resolved_gpu.device.id,
+        backend = %encoder_backend.as_str(),
+        encoder = %resolved_gpu.default_encoder_name(),
+        drm_device = %selected_drm_device,
+        vulkan_device_index = ?selected_vulkan_device_index,
+        state = if cfg.gpu_config.device == "auto" { "auto" } else { cfg.gpu_config.device.as_str() },
+        "resolved GPU and hardware encoder backend"
+    );
 
     // Optional headless Smithay Wayland + XWayland compositor.
     let compositor = if cfg.mode == ServerMode::Compositor {
+        if selected_drm_device.is_empty() {
+            anyhow::bail!(
+                "selected GPU {} has no DRM render node required by compositor mode",
+                gpu_name
+            );
+        }
         let comp = HeadlessCompositorHandle::start(CompositorConfig {
             socket_name: cfg.wayland_socket.clone(),
-            drm_device: cfg.drm_device.clone(),
-            vulkan_device_index: cfg.vulkan_device_index,
+            drm_device: selected_drm_device.clone(),
+            vulkan_device_index: selected_vulkan_device_index,
             width: cfg.width,
             height: cfg.height,
             fps_num: cfg.fps_num,
@@ -422,7 +447,11 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     // host's real Wayland session via portal + PipeWire. In compositor mode the handle is
     // created lazily when the Moonlight client launches the "Desktop" app.
     let mut desktop_capture: Option<Arc<DesktopCaptureHandle>> = if cfg.mode == ServerMode::Desktop {
-        let handle = get_or_create_desktop_capture(&mut None, &cfg);
+        let handle = get_or_create_desktop_capture(
+            &mut None,
+            &cfg,
+            selected_vulkan_device_index,
+        );
         Some(handle)
     } else {
         None
@@ -491,17 +520,13 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             })?);
             let disc = if let Some(disc_addr) = cfg.discovery_addr {
                 let stream_port = udp.local_addr()?.port();
-                let enc_label = match cfg.encoder_backend {
-                    EncoderBackend::Vulkan => "hevc_vulkan",
-                    EncoderBackend::Vaapi => "hevc_vaapi",
-                };
                 match DiscoveryHandle::spawn(
                     disc_addr,
                     DiscoveryInfo {
                         stream_port,
                         hostname: host_name(),
                         gpu_name: gpu_name.clone(),
-                        encoder_name: enc_label.into(),
+                        encoder_name: enc_label_init.clone(),
                         mode: cfg.mode.as_str().into(),
                         capabilities: srv_caps,
                     },
@@ -519,17 +544,14 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
         }
     };
 
-    let enc_label_init = match cfg.encoder_backend {
-        EncoderBackend::Vulkan => "hevc_vulkan",
-        EncoderBackend::Vaapi => "hevc_vaapi",
-    };
     let web_ui = if let Some(web_addr) = cfg.web_bind_addr {
         let initial_snap = WebSnapshot {
             hostname: host_name(),
             mode: cfg.mode.as_str().into(),
             transport: cfg.transport.as_str().into(),
             gpu_name: gpu_name.clone(),
-            encoder_name: enc_label_init.into(),
+            encoder_name: enc_label_init.clone(),
+            active_gpu: Some(active_gpu_info),
             wayland_display: compositor.as_ref().map(|c| c.wayland_display().to_owned()),
             web_port: web_addr.port(),
             active_session: None,
@@ -572,8 +594,8 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 enabled: cfg.mcp_enabled,
                 auth_token: cfg.mcp_token.clone(),
                 debug_cfg: DebugEngineConfig {
-                    drm_device: cfg.drm_device.clone(),
-                    vulkan_device_index: cfg.vulkan_device_index,
+                    drm_device: selected_drm_device.clone(),
+                    vulkan_device_index: selected_vulkan_device_index,
                     default_enable_xwayland: cfg.enable_xwayland,
                     disable_syncobj: false,
                 },
@@ -1082,9 +1104,9 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                 let (new_w, new_h) = preset.resolve(sess.width, sess.height);
                                 if (new_w, new_h) != active_stream_size {
                                     let enc_cfg = EncoderConfig {
-                                        backend: cfg.encoder_backend,
-                                        vulkan_device_index: cfg.vulkan_device_index,
-                                        drm_device: cfg.drm_device.clone(),
+                                        backend: encoder_backend,
+                                        vulkan_device_index: selected_vulkan_device_index,
+                                        drm_device: selected_drm_device.clone(),
                                         width: new_w,
                                         height: new_h,
                                         fps_num: sess.fps_num,
@@ -1201,7 +1223,11 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     if use_desktop_source {
                         // Ensure the portal/PipeWire capture exists (compositor mode creates it
                         // lazily on LaunchApp) and retry if the previous attempt failed.
-                        let _ = get_or_create_desktop_capture(&mut desktop_capture, &cfg);
+                        let _ = get_or_create_desktop_capture(
+                            &mut desktop_capture,
+                            &cfg,
+                            selected_vulkan_device_index,
+                        );
                     }
                     desktop_input_active.store(use_desktop_source, Ordering::Relaxed);
                     compositor_output_size = (eff_w, eff_h);
@@ -1259,9 +1285,9 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     };
 
                     let enc_cfg = EncoderConfig {
-                        backend: cfg.encoder_backend,
-                        vulkan_device_index: cfg.vulkan_device_index,
-                        drm_device: cfg.drm_device.clone(),
+                        backend: encoder_backend,
+                        vulkan_device_index: selected_vulkan_device_index,
+                        drm_device: selected_drm_device.clone(),
                         width: eff_w,
                         height: eff_h,
                         fps_num: sess.fps_num,
@@ -1611,7 +1637,11 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         ever_got_wayland_frame = false;
                         desktop_waiting_frame = false;
                         need_idr = true;
-                        let _ = get_or_create_desktop_capture(&mut desktop_capture, &cfg);
+                        let _ = get_or_create_desktop_capture(
+                            &mut desktop_capture,
+                            &cfg,
+                            selected_vulkan_device_index,
+                        );
                         let _ = transport_dyn.send_app_status(AppStatus {
                             app_id,
                             state: AppLifecycleState::Running,

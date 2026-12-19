@@ -3,6 +3,8 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import {
   api,
   type AppEntryInfo,
+  type GpuConfigPatch,
+  type GpuStatusResponse,
   type McpConfigPatch,
   type McpStatusResponse,
   type PairedClientInfo,
@@ -15,16 +17,18 @@ import {
   type UpsertAppPayload,
 } from './api'
 import OverviewTab from './components/OverviewTab.vue'
+import GpuTab from './components/GpuTab.vue'
 import PairingTab from './components/PairingTab.vue'
 import TuningTab from './components/TuningTab.vue'
 import AppsTab from './components/AppsTab.vue'
 import PluginsTab from './components/PluginsTab.vue'
 import McpTab from './components/McpTab.vue'
 
-type TabId = 'overview' | 'pairing' | 'tuning' | 'apps' | 'plugins' | 'mcp'
+type TabId = 'overview' | 'gpu' | 'pairing' | 'tuning' | 'apps' | 'plugins' | 'mcp'
 
 const activeTab = ref<TabId>('overview')
 const status = ref<ServerStatusResponse | null>(null)
+const gpuInfo = ref<GpuStatusResponse | null>(null)
 const clients = ref<PairedClientInfo[]>([])
 const apps = ref<AppEntryInfo[]>([])
 const appsConfigPath = ref('')
@@ -59,6 +63,14 @@ const refreshStatus = async () => {
     offlineErr.value = null
   } catch (e) {
     offlineErr.value = e instanceof Error ? e.message : '无法连接到 Waydeck 服务端'
+  }
+}
+
+const refreshGpu = async () => {
+  try {
+    gpuInfo.value = await api.getGpu()
+  } catch (e) {
+    showToast(e instanceof Error ? e.message : '探测 GPU 失败', 'err')
   }
 }
 
@@ -127,6 +139,13 @@ const runAction = async (fn: () => Promise<string>) => {
     busy.value = false
   }
 }
+
+const onSaveGpu = (patch: GpuConfigPatch) =>
+  runAction(async () => {
+    const r = await api.updateGpuConfig(patch)
+    gpuInfo.value = r
+    return r.message || 'GPU 配置已保存'
+  })
 
 const onSubmitPin = (pin: string) =>
   runAction(async () => {
@@ -260,7 +279,14 @@ const onCopyHost = async () => {
 }
 
 onMounted(async () => {
-  await Promise.all([refreshStatus(), refreshClients(), refreshApps(), refreshPlugins(), refreshMcp()])
+  await Promise.all([
+    refreshStatus(),
+    refreshGpu(),
+    refreshClients(),
+    refreshApps(),
+    refreshPlugins(),
+    refreshMcp(),
+  ])
   pollTimer = window.setInterval(() => {
     refreshStatus()
     if (activeTab.value === 'pairing') refreshClients()
@@ -290,6 +316,16 @@ onUnmounted(() => {
       <nav class="nav-list">
         <button class="nav-btn" :class="{ active: activeTab === 'overview' }" @click="activeTab = 'overview'">
           <span>总览与控制</span>
+        </button>
+        <button class="nav-btn" :class="{ active: activeTab === 'gpu' }" @click="activeTab = 'gpu'; refreshGpu()">
+          <span>GPU 与编码器</span>
+          <span
+            v-if="status?.active_gpu"
+            class="nav-badge"
+            style="background: var(--accent-soft); color: var(--accent)"
+          >
+            {{ status.active_gpu.vendor.toUpperCase() }}
+          </span>
         </button>
         <button class="nav-btn" :class="{ active: activeTab === 'pairing' }" @click="activeTab = 'pairing'; refreshClients()">
           <span>配对管理</span>
@@ -380,6 +416,13 @@ onUnmounted(() => {
             @copy-host="onCopyHost"
             @change-strategy="onChangeStrategy"
             @change-resolution="onChangeResolution"
+          />
+          <GpuTab
+            v-else-if="activeTab === 'gpu'"
+            :gpu="gpuInfo"
+            :busy="busy"
+            @save="onSaveGpu"
+            @refresh="refreshGpu"
           />
           <PairingTab
             v-else-if="activeTab === 'pairing'"

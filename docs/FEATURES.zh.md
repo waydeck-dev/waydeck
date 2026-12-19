@@ -22,9 +22,11 @@
 ## 3. 零拷贝 GPU 视频编码与弱网优化
 
 - **Vulkan 与 VAAPI 双后端**：优先使用 Vulkan Compute + FFmpeg `hevc_vulkan` / `h264_vulkan` 硬件编码，并提供 VAAPI 回退路径。
+- **GPU 抽象与多厂商适配（`waydeck-gpu`）**：统一枚举 DRM render node、Vulkan 物理设备与 PCI 信息，识别 AMD / NVIDIA / Intel 显卡；按厂商适配器探测编码后端（Vulkan Video `VK_KHR_video_encode_*`、VAAPI libva 编码 profile/entrypoint、DMA-BUF 零拷贝与 Intra Refresh 特性）及 H.264 / HEVC / AV1 编码协议矩阵。当前已实现 Vulkan Video 与 VAAPI，NVENC / QSV 仅保留适配器与接口占位（选择时显式提示未实现）。
+- **WebUI「GPU 与编码器」配置页**：在管理后台查看当前生效的 GPU/后端与每张显卡的协议能力，选择「自动」或显式显卡与编码后端，保存到 `~/.config/waydeck/gpu.toml`（重启 `waydeck-core` 后生效）；命令行 `--gpu` / `--drm-device` / `--vulkan-device` / `--encoder` 可覆盖配置，`/api/status` 同步返回 `active_gpu`。
 - **码控策略与自适应码率（ABR）**：支持多种码控策略、自适应 VBV 缓冲以及基于网络状态的实时硬件码率调节。
 - **广域网（WAN）高延迟优化**：包含 `SO_SNDBUF` 发送缓冲上限控制、IDR 关键帧风暴冷却保护，以及基于 `reed-solomon-erasure` 的 UDP 前向纠错（FEC）。
-- **硬件探测与基准测试工具**：提供 `waydeck-server probe-gpu`（检测 Vulkan 编码扩展、DRM 节点与 `/dev/uinput`）及 `waydeck-server benchmark`（实测零拷贝计算与编码吞吐/延迟）。
+- **硬件探测与基准测试工具**：提供 `waydeck-core probe-gpu`（检测 DRM 节点、Vulkan/VAAPI 编码能力与 `/dev/uinput`）及 `waydeck-core benchmark`（实测零拷贝计算与编码吞吐/延迟，支持 `--gpu` / `--encoder` 选择设备与后端）。
 
 ## 4. Moonlight / GameStream 协议兼容
 

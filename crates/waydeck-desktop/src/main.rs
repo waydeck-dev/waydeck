@@ -14,10 +14,10 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use tracing::{info, warn};
+use waydeck_gpu::GpuConfig;
 use waydeck_proto::{PixelFormat, VideoCodec};
 use waydeck_server::audio::AudioSourceMode;
 use waydeck_server::capture::default_desktop_config_dir;
-use waydeck_server::encode::EncoderBackend;
 use waydeck_server::input::InputManagerConfig;
 use waydeck_server::session::{
     ResolutionPreset, ServerMode, ServerRuntimeConfig, TransportKind, run_server,
@@ -195,8 +195,9 @@ struct Cli {
     #[arg(long)]
     moonlight_auto_pin: Option<String>,
 
-    #[arg(long, value_enum, default_value_t = CliBackend::Vulkan)]
-    encoder: CliBackend,
+    /// Encoder backend override (default: `gpu.toml`, then auto).
+    #[arg(long, value_enum)]
+    encoder: Option<CliBackend>,
 
     #[arg(long, value_enum, default_value_t = CliCodecArg::Hevc)]
     codec: CliCodecArg,
@@ -236,11 +237,16 @@ struct Cli {
     #[arg(long, default_value_t = 128_000)]
     audio_bitrate_bps: u32,
 
+    /// GPU selector override: device id, DRM node (e.g. `/dev/dri/renderD128`) or `auto`.
+    #[arg(long)]
+    gpu: Option<String>,
+
     #[arg(long)]
     vulkan_device: Option<i32>,
 
-    #[arg(long, default_value = "/dev/dri/renderD129")]
-    drm_device: String,
+    /// Legacy alias selecting the GPU by DRM render node.
+    #[arg(long)]
+    drm_device: Option<String>,
 
     #[arg(long)]
     no_uinput_gamepad: bool,
@@ -309,6 +315,25 @@ fn cmd_run(args: Cli) -> Result<()> {
         "starting waydeck-desktop (desktop capture streaming app)"
     );
 
+    let mut gpu_cfg = GpuConfig::load(None);
+    if let Some(g) = args.gpu.clone() {
+        gpu_cfg.device = g;
+    }
+    if let Some(d) = args.drm_device.clone() {
+        gpu_cfg.device = d;
+    }
+    if let Some(vk) = args.vulkan_device {
+        gpu_cfg.device = format!("vulkan:{vk}");
+    }
+    if let Some(enc) = args.encoder {
+        gpu_cfg.backend = match enc {
+            CliBackend::Vulkan => "vulkan",
+            CliBackend::Vaapi => "vaapi",
+        }
+        .to_owned();
+    }
+    let gpu_config = gpu_cfg.normalized();
+
     let runtime_cfg = ServerRuntimeConfig {
         mode: ServerMode::Desktop,
         transport: TransportKind::Moonlight,
@@ -326,12 +351,7 @@ fn cmd_run(args: Cli) -> Result<()> {
             .mcp_token
             .or_else(|| std::env::var("WAYDECK_MCP_TOKEN").ok())
             .filter(|s| !s.trim().is_empty()),
-        encoder_backend: match args.encoder {
-            CliBackend::Vulkan => EncoderBackend::Vulkan,
-            CliBackend::Vaapi => EncoderBackend::Vaapi,
-        },
-        vulkan_device_index: args.vulkan_device,
-        drm_device: args.drm_device,
+        gpu_config,
         width: args.width,
         height: args.height,
         fps_num: args.fps,

@@ -1,4 +1,4 @@
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -160,65 +160,8 @@ fn map_drm_fourcc(fourcc: u32) -> (vk::Format, u32) {
     }
 }
 
-pub fn probe_devices() -> Result<Vec<VulkanDeviceInfo>> {
-    let entry = unsafe { ash::Entry::load() }.context("failed to load libvulkan.so.1")?;
-    let app_info = vk::ApplicationInfo::default()
-        .application_name(c"waydeck-probe")
-        .api_version(vk::API_VERSION_1_3);
-    let ici = vk::InstanceCreateInfo::default().application_info(&app_info);
-    let inst = unsafe { entry.create_instance(&ici, None) }
-        .context("vkCreateInstance failed during GPU probe")?;
-
-    let phys_devs = unsafe { inst.enumerate_physical_devices() }
-        .context("vkEnumeratePhysicalDevices failed")?;
-
-    let mut out = Vec::with_capacity(phys_devs.len());
-    for (idx, pdev) in phys_devs.into_iter().enumerate() {
-        let mut drv_props = vk::PhysicalDeviceDriverProperties::default();
-        let props = {
-            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv_props);
-            unsafe { inst.get_physical_device_properties2(pdev, &mut props2) };
-            props2.properties
-        };
-
-        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        let driver_name = unsafe { CStr::from_ptr(drv_props.driver_name.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-
-        let exts = unsafe { inst.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
-        let has_ext = |target: &str| {
-            exts.iter().any(|e| {
-                unsafe { CStr::from_ptr(e.extension_name.as_ptr()) }
-                    .to_str()
-                    .map(|s| s == target)
-                    .unwrap_or(false)
-            })
-        };
-
-        out.push(VulkanDeviceInfo {
-            index: idx as u32,
-            name,
-            driver_name,
-            vendor_id: props.vendor_id,
-            device_id: props.device_id,
-            has_video_encode_h265: has_ext("VK_KHR_video_encode_h265"),
-            has_video_encode_av1: has_ext("VK_KHR_video_encode_av1"),
-            has_intra_refresh: has_ext("VK_KHR_video_encode_intra_refresh"),
-            has_dmabuf_import: has_ext("VK_EXT_external_memory_dma_buf"),
-            has_drm_modifier: has_ext("VK_EXT_image_drm_format_modifier"),
-            has_external_semaphore_fd: has_ext("VK_KHR_external_semaphore_fd"),
-        });
-    }
-
-    unsafe { inst.destroy_instance(None) };
-    Ok(out)
-}
-
 fn select_best_device(requested: Option<i32>) -> Result<VulkanDeviceInfo> {
-    let devs = probe_devices()?;
+    let devs = waydeck_gpu::probe_vulkan_devices()?;
     if devs.is_empty() {
         bail!("no Vulkan GPU detected");
     }
@@ -229,7 +172,8 @@ fn select_best_device(requested: Option<i32>) -> Result<VulkanDeviceInfo> {
         return Ok(devs[idx as usize].clone());
     }
 
-    // Prefer discrete AMD GPU (0x1002 = RX 9070 GRE) with H.265 video encode + DMA-BUF support.
+    // Capability-driven fallback only. Explicit GPU/backend choice happens in
+    // `waydeck_gpu::resolve_gpu`; here we just pick the most capable Vulkan device.
     let best = devs
         .into_iter()
         .max_by_key(|d| {
@@ -237,14 +181,17 @@ fn select_best_device(requested: Option<i32>) -> Result<VulkanDeviceInfo> {
             if d.has_video_encode_h265 {
                 score += 100;
             }
-            if d.has_dmabuf_import && d.has_drm_modifier {
+            if d.has_video_encode_av1 {
+                score += 15;
+            }
+            if d.has_video_encode_h264 {
+                score += 5;
+            }
+            if d.has_dmabuf_import && d.has_drm_modifier && d.has_external_semaphore_fd {
                 score += 50;
             }
             if d.has_intra_refresh {
                 score += 20;
-            }
-            if d.vendor_id == 0x1002 {
-                score += 30;
             }
             score
         })

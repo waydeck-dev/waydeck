@@ -13,6 +13,7 @@
 - `crates/waydeck-proto`：线协议类型（`HdrMetadata`、`PixelFormat`、`VideoCodec`、`ControlMessage`、`InputEvent`）、Reed-Solomon FEC 以及音视频分包组帧。
 - `crates/waydeck-sync`：时钟同步（`ClockPing`/`ClockPong`）、软件 PLL 帧节拍器（`FramePacer`）以及 WAN/LAN 自适应码率与码控策略（`AdaptiveLinkController`）。
 - `crates/waydeck-compat-moonlight`：Moonlight / GameStream 兼容层（HTTP/HTTPS 配对、RTSP 协商、`_nvstream._tcp` mDNS、含 `PTYPE_HDR_INFO` `0x010e` 的 ENet 控制通道、RTP/FEC 音视频、键位映射）。
+- `crates/waydeck-gpu`：GPU / 编码器抽象与探测库——统一 `GpuDevice` / `EncoderBackend`（Vulkan、VAAPI、NVENC、QSV）模型，AMD / NVIDIA / Intel 厂商适配器（后端优先级与 FFmpeg 编码器映射），DRM 节点 / Vulkan 物理设备（含 `VK_KHR_video_encode_*`、DMA-BUF 特性）/ libva 编码 profile 探测（`csrc/vaapi_probe.c`），auto 或显式设备/后端解析，以及 `~/.config/waydeck/gpu.toml`（可用 `WAYDECK_GPU_CONFIG` 覆盖）持久化。NVENC / QSV 仅保留适配器与接口占位，尚未实现编码管线。
 - `crates/waydeckd`：监管进程二进制（`waydeckd`），作为服务唯一入口解析参数、拉起 `waydeck-core`、提供崩溃退避重启、进程组信号转发与可选 HTTP 健康检查；不链接 Smithay/FFmpeg/Vulkan，见 `docs/process-split.md`。
 - `crates/waydeck-desktop`：独立桌面串流应用二进制（`waydeck-desktop`），通过 xdg-desktop-portal ScreenCast + PipeWire 捕获当前桌面并复用 `waydeck-server` 库的会话循环/编码/传输/音频/输入/WebUI，见 `docs/features/desktop-capture.md`。
 - `crates/waydeck-server`：核心库与串流核心二进制（`waydeck-core`）及探测工具（`waydeck-probe`），包含：
@@ -21,7 +22,7 @@
   - `input/`：虚拟 `wl_seat` 键鼠注入与带 `FF_RUMBLE` 震动回传的 `/dev/uinput` Xbox 360 手柄；通过 `bubblewrap`（`bwrap`）隔离宿主机物理手柄。
   - `apps/` 与 `plugins/`：应用目录（`~/.config/waydeck/apps.toml`）、插件发现/仓库安装/本地创建/配置/卸载，以及基于 `rsvg-convert` 的 SVG/PNG 封面生成。
   - `capture/`：桌面串流捕获源（`xdg-desktop-portal` ScreenCast + PipeWire DMA-BUF，`ServerMode::Desktop` 使用）。
-  - `web/`：内置 HTTP 管理后台、配对接口/页面以及 Streamable HTTP MCP 端点（`/mcp`，默认端口 `47990`）。
+  - `web/`：内置 HTTP 管理后台（含「GPU 与编码器」配置页与 `/api/gpu` 接口）、配对接口/页面以及 Streamable HTTP MCP 端点（`/mcp`，默认端口 `47990`）。
   - `mcp/`：Model Context Protocol 服务（Streamable HTTP + `waydeck-core mcp` stdio 代理/独立模式），提供串流调优、应用/插件管理以及隔离 Wayland 启动调试（`test_app_launch`，支持输入注入与截图交互调试会话）。
 
 ### 相关仓库
@@ -51,6 +52,7 @@
   - `vendor/wayland-backend/`：修复 `wayland-backend 0.3.17` 服务端对象创建回调后 `map.with(...).unwrap()` 导致合成器线程 panic 的问题（见 `vendor/wayland-backend/PATCHES.md` 与 `docs/bugs/2026-12-18-steam-bigpicture-stream-exit-on-launch.md`）。
   - `vendor/smithay/`：修复 Smithay 0.7.0 XWM 在 FocusIn/FocusOut 时把 `_NET_ACTIVE_WINDOW` 写成根窗口而不是焦点客户端窗口的问题，否则 Wine 会把全屏游戏窗口标记为 Iconic 并停止出帧（2077 声音正常但串流 0 帧，见 `vendor/smithay/PATCHES.md` 与 `docs/bugs/2026-12-19-cyberpunk-2077-waydeck-stream-zero-frame.md`）。
   - 升级对应 crate 后需确认上游是否已包含同等修复，再决定是否移除补丁。
+- **GPU / 编码器选择**：`waydeck-gpu` 负责设备探测与后端解析；`~/.config/waydeck/gpu.toml`（或 `WAYDECK_GPU_CONFIG`）持久化所选设备与后端，CLI 的 `--gpu` / `--drm-device` / `--vulkan-device` / `--encoder` 会覆盖配置文件，WebUI「GPU 与编码器」页保存后需重启 `waydeck-core` 生效。不要在业务代码中硬编码 `/dev/dri/renderD*` 或按 `vendor_id == 0x1002` 偏置；新增厂商或编码后端应在 `waydeck-gpu` 的 `VendorAdapter` / `BackendCapability` 与各 `encode/` 实现中扩展，未实现的 NVENC / QSV 必须显式占位并报错。
 - **文档语言统一用中文**：`AGENT.md`、`docs/`（含 `docs/bugs/`）下的文档一律使用简体中文撰写；代码标识符、协议字段、原始日志与命令可保留英文。每篇 Bug 记录需包含现象、复现方式（如有）、排查过程、根因、修复方案与验证结果，并在 `docs/bugs/README.md` 中登记。对外英文入口 `README.md` 与 `README.zh.md` 保持双语对应；`docs/FEATURES.md` 与 `docs/FEATURES.zh.md` 均为中文内容，需同步更新。
 - **文档与实现一致**：`README.md`、`README.zh.md`、`docs/FEATURES.md` 与 `docs/FEATURES.zh.md` 只写已经实现并验证过的功能。
 

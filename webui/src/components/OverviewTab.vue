@@ -171,6 +171,16 @@ const hostAddress = () => {
           <th>运行模式 / 传输层</th>
           <td class="mono">{{ status.mode }} / {{ status.transport }}</td>
         </tr>
+        <tr v-if="status.active_gpu">
+          <th>GPU / 编码后端</th>
+          <td class="mono">
+            {{ status.active_gpu.device_name }} · {{ status.active_gpu.backend_label }}
+            ({{ status.active_gpu.encoder_name }})
+            <template v-if="status.active_gpu.drm_device">
+              · {{ status.active_gpu.drm_device }}
+            </template>
+          </td>
+        </tr>
         <tr>
           <th>Wayland 合成器</th>
           <td class="mono">{{ status.wayland_display || '未启用 (test-pattern 模式)' }}</td>

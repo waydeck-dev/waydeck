@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 use waydeck_compat_moonlight::MoonlightServer;
 
+use waydeck_gpu::{GpuConfig, discover_devices, resolve_gpu};
 use crate::apps::AppCatalog;
-use crate::encode::probe_vulkan_devices;
 use crate::plugins::PluginCatalog;
 use crate::session::ResolutionPreset;
 use crate::web::{TuningConfig, TuningConfigPatch, WebCommand, WebSnapshot};
@@ -61,7 +61,7 @@ fn default_true() -> bool {
 }
 
 fn default_drm_device() -> String {
-    "/dev/dri/renderD129".to_owned()
+    waydeck_gpu::default_drm_device()
 }
 
 impl Default for McpPersistedConfig {
@@ -193,20 +193,27 @@ impl McpState {
     ) -> Result<Self> {
         let catalog = AppCatalog::load(apps_config.as_deref())?;
         let plugins = PluginCatalog::load();
-        let vk_devs = probe_vulkan_devices().unwrap_or_default();
-        let gpu_name = vk_devs
-            .iter()
-            .find(|d| d.has_video_encode_h265 && d.vendor_id == 0x1002)
-            .or_else(|| vk_devs.first())
-            .map(|d| d.name.clone())
+        let devices = discover_devices();
+        let resolved = resolve_gpu(&devices, &GpuConfig::default()).ok();
+        let gpu_name = resolved
+            .as_ref()
+            .map(|r| r.gpu_name().to_owned())
             .unwrap_or_else(|| "Unknown GPU".into());
+        let encoder_name = resolved
+            .as_ref()
+            .map(|r| r.default_encoder_name())
+            .unwrap_or_else(|| "hevc_vulkan".into());
+        let active_gpu = resolved
+            .as_ref()
+            .map(crate::web::ActiveGpuInfo::from_resolved);
         let hostname = get_hostname();
         let snap = WebSnapshot {
             hostname,
             mode: "standalone".into(),
             transport: "none".into(),
             gpu_name,
-            encoder_name: "hevc_vulkan".into(),
+            encoder_name,
+            active_gpu,
             wayland_display: None,
             web_port: 0,
             active_session: None,

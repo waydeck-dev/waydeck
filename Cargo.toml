@@ -4,6 +4,7 @@ members = [
     "crates/waydeck-proto",
     "crates/waydeck-sync",
     "crates/waydeck-compat-moonlight",
+    "crates/waydeck-gpu",
     "crates/waydeck-server",
     "crates/waydeckd",
     "crates/waydeck-desktop",
@@ -30,6 +31,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 waydeck-proto = { path = "crates/waydeck-proto" }
 waydeck-sync = { path = "crates/waydeck-sync" }
 waydeck-compat-moonlight = { path = "crates/waydeck-compat-moonlight" }
+waydeck-gpu = { path = "crates/waydeck-gpu" }
 
 # Local fix for a wayland-backend 0.3.17 server-side panic (see
 # vendor/wayland-backend/PATCHES.md). It is triggered when a client is killed

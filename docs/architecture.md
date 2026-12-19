@@ -73,6 +73,7 @@
 - 直接用 `ash` 手写完整 `VK_KHR_video_encode_h265` 需要自行维护 SPS/PPS/VPS 比特流打包与 DPB 参考帧状态机，维护成本极高。
 - 宿主机 `FFmpeg n9.1`（`libavutil 61.19`）已原生编译开启 `--enable-vulkan --enable-libdrm --enable-libopus`，支持 `AVVulkanFramesContext` 与 `hevc_vulkan`（含 `async_depth=1`、`tune=ull`、`usage=stream`、`content=rendered`、`rc_mode=cbr`）。
 - 我们用 Rust `ash` 通过 `VK_EXT_external_memory_dma_buf` + `VK_EXT_image_drm_modifier` 导入合成器 `DMA-BUF`，在 RX 9070 GRE 上执行轻量 Compute Shader 完成色彩空间与格式转换（`BGRA → NV12 420f` / `P010`），再通过 `AVVulkanFramesContext` 零拷贝交由 `hevc_vulkan` 编码，同时保留 `hevc_vaapi` 作为可切换后端。
+- 显卡与编码后端选择已抽离到 `waydeck-gpu` crate（DRM/Vulkan/VAAPI 能力探测、AMD / NVIDIA / Intel 厂商适配器、auto 或显式解析以及 `gpu.toml` 持久化），WebUI 提供「GPU 与编码器」配置页；默认仍以 AMD Vulkan Video 零拷贝为主路径，VAAPI 作为通用回退，NVIDIA 的 NVENC 与 Intel 的 QSV 已预留适配器与占位接口但尚未接入编码管线。
 
 ### 3. 为什么把原版 Moonlight 作为第一优先级客户端？
 - **零分发与全平台开箱即用**：Moonlight 已覆盖 macOS、Windows、Linux、iOS / iPadOS、Android 与 Android TV / Apple TV，配对、解码、音频、键鼠/手柄、HDR 均由成熟客户端完成，Waydeck 无需维护独立客户端即可让所有设备直接开玩。

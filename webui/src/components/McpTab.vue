@@ -19,7 +19,7 @@ const emit = defineEmits<{
 const enabled = ref(true)
 const authToken = ref('')
 const showToken = ref(false)
-const drmDevice = ref('/dev/dri/renderD129')
+const drmDevice = ref('')
 const vulkanDeviceIndex = ref('')
 const defaultEnableXwayland = ref(true)
 const dirty = ref(false)
@@ -86,7 +86,7 @@ const onSave = () => {
   }
   const patch: McpConfigPatch = {
     enabled: enabled.value,
-    drm_device: drmDevice.value.trim() || '/dev/dri/renderD129',
+    drm_device: drmDevice.value.trim() || props.mcp?.debug_engine.drm_device || '/dev/dri/renderD128',
     vulkan_device_index: parsedVk,
     default_enable_xwayland: defaultEnableXwayland.value,
   }

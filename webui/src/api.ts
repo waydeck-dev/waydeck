@@ -210,12 +210,85 @@ export interface McpTestResponse {
   message: string
 }
 
+export interface ActiveGpuInfo {
+  device_id: string
+  device_name: string
+  vendor: string
+  backend: string
+  backend_label: string
+  drm_device: string | null
+  vulkan_device_index: number | null
+  encoder_name: string
+  adapter_notes: string
+}
+
+export interface CodecCapability {
+  codec: string
+  encode: boolean
+}
+
+export interface BackendCapability {
+  backend: string
+  label: string
+  available: boolean
+  implemented: boolean
+  usable: boolean
+  codecs: CodecCapability[]
+  features: string[]
+  notes: string
+}
+
+export interface GpuDeviceInfo {
+  id: string
+  name: string
+  vendor: string
+  vendor_id: number
+  device_id: number
+  pci_bus: string | null
+  pci_driver: string | null
+  drm_node: string | null
+  vulkan_device_index: number | null
+  vulkan_driver: string | null
+  is_discrete: boolean
+  adapter_notes: string
+  backends: BackendCapability[]
+}
+
+export interface GpuConfigInfo {
+  device: string
+  backend: string
+}
+
+export interface GpuBackendSummary {
+  backend: string
+  label: string
+  implemented: boolean
+}
+
+export interface GpuStatusResponse {
+  ok: boolean
+  config_path: string
+  config: GpuConfigInfo
+  config_device_id: string | null
+  pending_restart: boolean
+  active: ActiveGpuInfo | null
+  devices: GpuDeviceInfo[]
+  backends: GpuBackendSummary[]
+  message?: string
+}
+
+export interface GpuConfigPatch {
+  device?: string
+  backend?: string
+}
+
 export interface ServerStatusResponse {
   hostname: string
   mode: string
   transport: string
   gpu_name: string
   encoder_name: string
+  active_gpu: ActiveGpuInfo | null
   wayland_display: string | null
   unique_id: string | null
   ports: MoonlightPortsInfo | null
@@ -268,6 +341,12 @@ export const api = {
     }),
   updateConfig: (patch: Partial<TuningConfig>) =>
     requestJson<{ ok: boolean; config: TuningConfig; message: string }>('/api/config', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  getGpu: () => requestJson<GpuStatusResponse>('/api/gpu'),
+  updateGpuConfig: (patch: GpuConfigPatch) =>
+    requestJson<GpuStatusResponse>('/api/gpu', {
       method: 'POST',
       body: JSON.stringify(patch),
     }),

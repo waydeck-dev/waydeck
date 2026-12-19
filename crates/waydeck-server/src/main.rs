@@ -11,10 +11,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use waydeck_proto::{
     PixelFormat, VideoCodec, DEFAULT_DISCOVERY_PORT, DEFAULT_SERVER_PORT,
 };
+use waydeck_gpu::{GpuConfig, discover_devices, find_device, resolve_gpu};
 use waydeck_server::apps::AppCatalog;
 use waydeck_server::plugins::PluginCatalog;
 use waydeck_server::audio::AudioSourceMode;
-use waydeck_server::encode::{probe_vulkan_devices, EncoderBackend, EncoderConfig, VideoEncoder};
+use waydeck_server::encode::{EncoderConfig, VideoEncoder};
 use waydeck_server::input::InputManagerConfig;
 use waydeck_server::mcp::debug_session::DebugEngineConfig;
 use waydeck_server::mcp::{run_stdio_mcp, StdioMcpOptions};
@@ -108,6 +109,38 @@ enum CliBackend {
     Vaapi,
 }
 
+impl CliBackend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Vulkan => "vulkan",
+            Self::Vaapi => "vaapi",
+        }
+    }
+}
+
+fn build_gpu_config(
+    persisted: GpuConfig,
+    gpu: Option<String>,
+    drm_device: Option<String>,
+    vulkan_device: Option<i32>,
+    encoder: Option<CliBackend>,
+) -> GpuConfig {
+    let mut cfg = persisted;
+    if let Some(g) = gpu {
+        cfg.device = g;
+    }
+    if let Some(drm) = drm_device {
+        cfg.device = drm;
+    }
+    if let Some(vk) = vulkan_device {
+        cfg.device = format!("vulkan:{vk}");
+    }
+    if let Some(enc) = encoder {
+        cfg.backend = enc.as_str().to_owned();
+    }
+    cfg.normalized()
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliCodec {
     Hevc,
@@ -182,8 +215,9 @@ enum Commands {
 
     /// Run a real zero-copy GPU Compute + hardware encode throughput & latency benchmark.
     Benchmark {
-        #[arg(long, value_enum, default_value_t = CliBackend::Vulkan)]
-        encoder: CliBackend,
+        /// Encoder backend override (default: `gpu.toml` / auto resolution).
+        #[arg(long, value_enum)]
+        encoder: Option<CliBackend>,
         #[arg(long, value_enum, default_value_t = CliCodec::Hevc)]
         codec: CliCodec,
         #[arg(long, value_enum, default_value_t = CliPixelFormat::Nv12Bt601Full)]
@@ -198,10 +232,15 @@ enum Commands {
         bitrate_kbps: u32,
         #[arg(long, default_value_t = 180)]
         frames: u32,
+        /// GPU selector override: device id, DRM node (e.g. `/dev/dri/renderD128`) or `auto`.
+        #[arg(long)]
+        gpu: Option<String>,
+        /// Legacy alias selecting the GPU by Vulkan physical device index.
         #[arg(long)]
         vulkan_device: Option<i32>,
-        #[arg(long, default_value = "/dev/dri/renderD129")]
-        drm_device: String,
+        /// Legacy alias selecting the GPU by DRM render node.
+        #[arg(long)]
+        drm_device: Option<String>,
         /// Optional path to write the raw Annex-B HEVC/AV1 bitstream for ffprobe/ffmpeg validation.
         #[arg(long)]
         dump_bitstream: Option<PathBuf>,
@@ -230,9 +269,10 @@ enum Commands {
         /// Optional TOML app catalog path when running in standalone mode.
         #[arg(long)]
         apps_config: Option<PathBuf>,
-        /// DRM render node for isolated Wayland debug sessions in standalone mode.
-        #[arg(long, default_value = "/dev/dri/renderD129")]
-        drm_device: String,
+        /// Optional DRM render node for isolated Wayland debug sessions in standalone mode
+        /// (default: auto-resolved GPU render node).
+        #[arg(long)]
+        drm_device: Option<String>,
         /// Optional Vulkan physical device index for isolated debug sessions.
         #[arg(long)]
         vulkan_device: Option<i32>,
@@ -284,8 +324,9 @@ enum Commands {
         discovery_bind: SocketAddr,
         #[arg(long)]
         no_discovery: bool,
-        #[arg(long, value_enum, default_value_t = CliBackend::Vulkan)]
-        encoder: CliBackend,
+        /// Encoder backend override (default: `gpu.toml`, then auto).
+        #[arg(long, value_enum)]
+        encoder: Option<CliBackend>,
         #[arg(long, value_enum, default_value_t = CliCodec::Hevc)]
         codec: CliCodec,
         #[arg(long, value_enum, default_value_t = CliPixelFormat::Nv12Bt601Full)]
@@ -306,6 +347,15 @@ enum Commands {
         /// Aspect-ratio-preserving resolution scale preset (`native`, `1080p`, `860p`, `720p`)
         #[arg(long, value_enum, default_value_t = CliResolutionPreset::Native)]
         resolution_preset: CliResolutionPreset,
+        /// GPU selector override: device id, DRM node (e.g. `/dev/dri/renderD128`) or `auto`.
+        #[arg(long)]
+        gpu: Option<String>,
+        /// Legacy alias selecting the GPU by Vulkan physical device index.
+        #[arg(long)]
+        vulkan_device: Option<i32>,
+        /// Legacy alias selecting the GPU by DRM render node.
+        #[arg(long)]
+        drm_device: Option<String>,
         #[arg(long, default_value_t = 1)]
         base_fec_m: u16,
         #[arg(long, value_enum, default_value_t = CliAudio::Pipewire)]
@@ -314,10 +364,6 @@ enum Commands {
         audio_sink_name: String,
         #[arg(long, default_value_t = 128_000)]
         audio_bitrate_bps: u32,
-        #[arg(long)]
-        vulkan_device: Option<i32>,
-        #[arg(long, default_value = "/dev/dri/renderD129")]
-        drm_device: String,
         #[arg(long)]
         wayland_socket: Option<String>,
         #[arg(long)]
@@ -349,26 +395,67 @@ enum Commands {
 }
 
 fn cmd_probe_gpu() -> Result<()> {
-    let devs = probe_vulkan_devices()?;
-    println!("Detected {} Vulkan physical device(s):", devs.len());
+    let devs = discover_devices();
+    println!("Detected {} GPU device(s) via DRM/Vulkan/VAAPI:", devs.len());
     for d in &devs {
         println!(
-            "  [{}] {} ({}) vendor=0x{:04x} device=0x{:04x}",
-            d.index, d.name, d.driver_name, d.vendor_id, d.device_id
+            "  [{}] {} (vendor={} 0x{:04x}, device=0x{:04x}, discrete={})",
+            d.id, d.name, d.vendor.as_str(), d.vendor_id, d.device_id, d.is_discrete
         );
         println!(
-            "      hevc_encode={} av1_encode={} intra_refresh={} dmabuf={} drm_mod={} ext_sem_fd={}",
-            d.has_video_encode_h265,
-            d.has_video_encode_av1,
-            d.has_intra_refresh,
-            d.has_dmabuf_import,
-            d.has_drm_modifier,
-            d.has_external_semaphore_fd
+            "      drm_node={} vulkan_index={} pci_bus={} pci_driver={} vulkan_driver={}",
+            d.drm_node.as_deref().unwrap_or("-"),
+            d.vulkan_device_index
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "-".into()),
+            d.pci_bus.as_deref().unwrap_or("-"),
+            d.pci_driver.as_deref().unwrap_or("-"),
+            d.vulkan_driver.as_deref().unwrap_or("-"),
         );
+        for b in &d.backends {
+            let codecs: Vec<&str> = b
+                .codecs
+                .iter()
+                .filter(|c| c.encode)
+                .map(|c| c.codec.as_str())
+                .collect();
+            println!(
+                "      backend {:<6} usable={} available={} implemented={} codecs=[{}] features=[{}] {}",
+                b.backend.as_str(),
+                b.usable,
+                b.available,
+                b.implemented,
+                codecs.join(","),
+                b.features.join(","),
+                b.notes
+            );
+        }
+    }
+    match resolve_gpu(&devs, &GpuConfig::default()) {
+        Ok(r) => println!(
+            "Auto selection -> {} ({}) | backend={} | encoder={} | drm={} | vk_index={:?}",
+            r.gpu_name(),
+            r.device.id,
+            r.backend.as_str(),
+            r.default_encoder_name(),
+            r.drm_device().unwrap_or("-"),
+            r.vulkan_device_index()
+        ),
+        Err(e) => println!("Auto selection failed: {e}"),
     }
     println!(
-        "DRM renderD129 exists: {}",
-        std::path::Path::new("/dev/dri/renderD129").exists()
+        "/dev/dri render nodes: {}",
+        std::fs::read_dir("/dev/dri")
+            .map(|rd| {
+                let mut names: Vec<String> = rd
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n.starts_with("renderD"))
+                    .collect();
+                names.sort();
+                names.join(", ")
+            })
+            .unwrap_or_default()
     );
     println!(
         "/dev/uinput RW accessible: {}",
@@ -387,7 +474,7 @@ fn cmd_probe_gpu() -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_benchmark(
-    encoder: CliBackend,
+    encoder: Option<CliBackend>,
     codec: CliCodec,
     pixel_format: CliPixelFormat,
     width: u32,
@@ -395,24 +482,53 @@ fn cmd_benchmark(
     fps: u32,
     bitrate_kbps: u32,
     frames: u32,
+    gpu: Option<String>,
     vulkan_device: Option<i32>,
-    drm_device: String,
+    drm_device: Option<String>,
     dump_bitstream: Option<PathBuf>,
 ) -> Result<()> {
-    let backend = match encoder {
-        CliBackend::Vulkan => EncoderBackend::Vulkan,
-        CliBackend::Vaapi => EncoderBackend::Vaapi,
-    };
+    let gpu_cfg = build_gpu_config(GpuConfig::load(None), gpu, drm_device, vulkan_device, encoder);
+    let devices = discover_devices();
+    let resolved = resolve_gpu(&devices, &gpu_cfg)?;
+    let codec_value: VideoCodec = codec.into();
+    if !resolved.supports_codec(codec_value) {
+        let supported: Vec<&str> = resolved
+            .backend_cap()
+            .map(|b| {
+                b.codecs
+                    .iter()
+                    .filter(|c| c.encode)
+                    .map(|c| c.codec.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        bail!(
+            "selected GPU/backend does not advertise codec {:?} (supported: [{}])",
+            codec_value,
+            supported.join(", ")
+        );
+    }
+    println!("Selected GPU : {} ({})", resolved.gpu_name(), resolved.device.id);
+    println!(
+        "Backend      : {} (encoder {})",
+        resolved.backend.display_name(),
+        resolved.ffmpeg_encoder(codec_value).unwrap_or("unknown")
+    );
+    println!(
+        "DRM / Vulkan : {} / vk_index={:?}",
+        resolved.drm_device().unwrap_or("-"),
+        resolved.vulkan_device_index()
+    );
     let mut enc = VideoEncoder::new(EncoderConfig {
-        backend,
-        vulkan_device_index: vulkan_device,
-        drm_device,
+        backend: resolved.backend,
+        vulkan_device_index: resolved.vulkan_device_index(),
+        drm_device: resolved.drm_device().unwrap_or_default().to_owned(),
         width,
         height,
         fps_num: fps,
         fps_den: 1,
         bitrate_kbps,
-        codec: codec.into(),
+        codec: codec_value,
         pixel_format: pixel_format.into(),
     })?;
 
@@ -597,6 +713,7 @@ fn main() -> Result<()> {
             fps,
             bitrate_kbps,
             frames,
+            gpu,
             vulkan_device,
             drm_device,
             dump_bitstream,
@@ -609,6 +726,7 @@ fn main() -> Result<()> {
             fps,
             bitrate_kbps,
             frames,
+            gpu,
             vulkan_device,
             drm_device,
             dump_bitstream,
@@ -647,6 +765,17 @@ fn main() -> Result<()> {
             let resolved_token = mcp_token
                 .or_else(|| std::env::var("WAYDECK_MCP_TOKEN").ok())
                 .filter(|s| !s.trim().is_empty());
+            let drm_device = match drm_device {
+                Some(d) => d,
+                None => {
+                    let devices = discover_devices();
+                    let from_vk = vulkan_device.and_then(|idx| {
+                        find_device(&devices, &format!("vulkan:{idx}"))
+                            .and_then(|d| d.drm_node.clone())
+                    });
+                    from_vk.unwrap_or_else(waydeck_gpu::default_drm_device)
+                }
+            };
             run_stdio_mcp(StdioMcpOptions {
                 server_url: resolved_url,
                 standalone,
@@ -690,6 +819,7 @@ fn main() -> Result<()> {
             audio,
             audio_sink_name,
             audio_bitrate_bps,
+            gpu,
             vulkan_device,
             drm_device,
             wayland_socket,
@@ -742,12 +872,13 @@ fn main() -> Result<()> {
                 mcp_token: mcp_token
                     .or_else(|| std::env::var("WAYDECK_MCP_TOKEN").ok())
                     .filter(|s| !s.trim().is_empty()),
-                encoder_backend: match encoder {
-                    CliBackend::Vulkan => EncoderBackend::Vulkan,
-                    CliBackend::Vaapi => EncoderBackend::Vaapi,
-                },
-                vulkan_device_index: vulkan_device,
-                drm_device,
+                gpu_config: build_gpu_config(
+                    GpuConfig::load(None),
+                    gpu,
+                    drm_device,
+                    vulkan_device,
+                    encoder,
+                ),
                 width,
                 height,
                 fps_num: fps,

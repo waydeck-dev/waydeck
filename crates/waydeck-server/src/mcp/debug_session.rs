@@ -46,7 +46,7 @@ pub struct DebugEngineConfig {
 impl Default for DebugEngineConfig {
     fn default() -> Self {
         Self {
-            drm_device: "/dev/dri/renderD129".into(),
+            drm_device: waydeck_gpu::default_drm_device(),
             vulkan_device_index: None,
             default_enable_xwayland: true,
             disable_syncobj: false,

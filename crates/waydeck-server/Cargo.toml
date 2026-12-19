@@ -22,6 +22,7 @@ crossbeam-channel.workspace = true
 evdev = "0.13"
 libc.workspace = true
 waydeck-compat-moonlight.workspace = true
+waydeck-gpu.workspace = true
 waydeck-proto.workspace = true
 waydeck-sync.workspace = true
 serde.workspace = true
