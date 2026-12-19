@@ -1559,21 +1559,34 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                             );
                         }
                     }
-                    if request_idr {
-                        let rec = link_ctrl.on_nack_with_severity(missing_slices.max(2), true, now);
-                        let active_fec_pct = if let Some(ref ml) = moonlight_arc {
-                            let desired_fec_pct = link_ctrl
-                                .recommended_moonlight_fec_pct(session_base_fec_pct)
-                                .min(session_fec_max_pct);
-                            if desired_fec_pct != last_applied_fec_pct {
-                                ml.update_video_tuning(None, None, Some(desired_fec_pct), None);
-                                last_applied_fec_pct = desired_fec_pct;
-                            }
-                            desired_fec_pct
+                    // Consume both unrecoverable-drop NACKs (IDR requests) and FEC-recovered
+                    // loss feedback (`request_idr == false`, Moonlight PTYPE_FRAME_FEC_STATUS).
+                    // FEC-recovered events only raise FEC protection pressure and never slash
+                    // bitrate on their own.
+                    let bitrate_checkpoint = link_ctrl.bitrate_checkpoint();
+                    let rec = link_ctrl.on_nack_with_severity(
+                        if request_idr {
+                            missing_slices.max(2)
                         } else {
-                            session_base_fec_pct
-                        };
+                            missing_slices.max(1)
+                        },
+                        request_idr,
+                        now,
+                    );
+                    let active_fec_pct = if let Some(ref ml) = moonlight_arc {
+                        let desired_fec_pct = link_ctrl
+                            .recommended_moonlight_fec_pct(session_base_fec_pct)
+                            .min(session_fec_max_pct);
+                        if desired_fec_pct != last_applied_fec_pct {
+                            ml.update_video_tuning(None, None, Some(desired_fec_pct), None);
+                            last_applied_fec_pct = desired_fec_pct;
+                        }
+                        desired_fec_pct
+                    } else {
+                        session_base_fec_pct
+                    };
 
+                    if request_idr {
                         let target_video_kbps = link_ctrl
                             .video_bitrate_with_fec_budget(session_base_fec_pct, active_fec_pct);
                         let delta_pct = if last_applied_bitrate_kbps > 0 {
@@ -1587,13 +1600,16 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                             link_ctrl.strategy().backoff_apply_gate();
                         // Only reconfigure hardware encoder bitrate on actual bitrate changes
                         // driven by unrecoverable congestion (never on benign FEC-only reordering).
+                        let mut backoff_applied = false;
                         if rec.bitrate_changed
-                            && target_video_kbps != last_applied_bitrate_kbps
                             && delta_pct >= min_delta_pct
                             && since_apply_us >= min_cooldown_us
-                            && let Some(enc) = encoder.as_mut()
                         {
-                            if enc.set_bitrate_kbps(target_video_kbps).is_ok() {
+                            if target_video_kbps == last_applied_bitrate_kbps {
+                                backoff_applied = true;
+                            } else if let Some(enc) = encoder.as_mut()
+                                && enc.set_bitrate_kbps(target_video_kbps).is_ok()
+                            {
                                 info!(
                                     strategy = link_ctrl.strategy().as_str(),
                                     from_kbps = last_applied_bitrate_kbps,
@@ -1605,18 +1621,36 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                 last_bitrate_apply_us = now;
                                 // Codec reopen starts cleanly on an IDR frame.
                                 need_idr = true;
+                                backoff_applied = true;
                             }
                         }
-                        debug!(
-                            nack_fid,
-                            missing_slices,
-                            request_idr,
-                            fec_m = rec.fec_m,
-                            fec_pct = active_fec_pct,
-                            bitrate_kbps = target_video_kbps,
-                            "handled VideoNack"
-                        );
+                        if rec.bitrate_changed && !backoff_applied {
+                            // Encoder was not reconfigured (apply gate, missing encoder or
+                            // encoder error). Roll back the controller bitrate so the next
+                            // backoff cuts from the encoder's actual bitrate instead of
+                            // drifting away from it.
+                            link_ctrl.restore_bitrate_checkpoint(bitrate_checkpoint);
+                            debug!(
+                                nack_fid,
+                                missing_slices,
+                                target_kbps = target_video_kbps,
+                                applied_kbps = last_applied_bitrate_kbps,
+                                delta_pct,
+                                since_apply_ms = since_apply_us / 1000,
+                                "adaptive WAN backoff deferred; rolled back controller bitrate"
+                            );
+                        }
                     }
+                    debug!(
+                        nack_fid,
+                        missing_slices,
+                        request_idr,
+                        fec_m = rec.fec_m,
+                        fec_pct = active_fec_pct,
+                        bitrate_kbps = link_ctrl.current_bitrate_kbps(),
+                        applied_kbps = last_applied_bitrate_kbps,
+                        "handled VideoNack"
+                    );
                 }
                 TransportEvent::BitrateHint(hint) => {
                     let rec = link_ctrl.on_link_metrics(
@@ -2201,6 +2235,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
         let now = now_us();
         if active_session.is_some() && now.saturating_sub(last_clean_tick_us) >= 1_000_000 {
             last_clean_tick_us = now;
+            let recovery_checkpoint = link_ctrl.bitrate_checkpoint();
             let _rec = link_ctrl.on_clean_tick(now);
             let active_fec_pct = if let Some(ref ml) = moonlight_arc {
                 let desired_fec_pct = link_ctrl
@@ -2228,18 +2263,24 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 && delta_pct >= rec_min_delta_pct
                 && now.saturating_sub(last_bitrate_apply_us) >= rec_min_cooldown_us
                 && let Some(enc) = encoder.as_mut()
-                && enc.set_bitrate_kbps(target_video_kbps).is_ok()
             {
-                info!(
-                    strategy = link_ctrl.strategy().as_str(),
-                    from_kbps = last_applied_bitrate_kbps,
-                    to_kbps = target_video_kbps,
-                    fec_pct = active_fec_pct,
-                    "adaptive WAN bitrate recovery applied"
-                );
-                last_applied_bitrate_kbps = target_video_kbps;
-                last_bitrate_apply_us = now;
-                need_idr = true;
+                if enc.set_bitrate_kbps(target_video_kbps).is_ok() {
+                    info!(
+                        strategy = link_ctrl.strategy().as_str(),
+                        from_kbps = last_applied_bitrate_kbps,
+                        to_kbps = target_video_kbps,
+                        fec_pct = active_fec_pct,
+                        "adaptive WAN bitrate recovery applied"
+                    );
+                    last_applied_bitrate_kbps = target_video_kbps;
+                    last_bitrate_apply_us = now;
+                    need_idr = true;
+                } else {
+                    // Encoder rejected the recovery target: keep the controller anchored to
+                    // the bitrate the encoder is actually running so telemetry and the next
+                    // backoff calculation stay truthful.
+                    link_ctrl.restore_bitrate_checkpoint(recovery_checkpoint);
+                }
             }
         }
         if now.saturating_sub(last_telemetry_us) >= 250_000 {
@@ -2268,7 +2309,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             let telemetry = ServerTelemetry {
                 render_us: last_render_us,
                 encode_us: last_encode_us,
-                bitrate_kbps: link_ctrl.current_bitrate_kbps(),
+                bitrate_kbps: last_applied_bitrate_kbps,
                 pll_adjust_us: pll_st.adjust_us.round() as i32,
                 pll_period_us: pll_st.current_period_us.round() as u32,
                 fec_m: link_ctrl.current_fec_m(),
@@ -2308,7 +2349,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 }
                 let loss_events = recent_loss.len() as u32;
                 let cap_kbps = active_session_video_cap_kbps.max(1);
-                let current_kbps = link_ctrl.current_bitrate_kbps();
+                let current_kbps = last_applied_bitrate_kbps;
                 let throttled_pct = if current_kbps < cap_kbps {
                     (((cap_kbps - current_kbps) as f64 / cap_kbps as f64) * 100.0).round() as i32
                 } else {
@@ -2383,7 +2424,8 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     pll_adj_us = pll_st.adjust_us.round() as i64,
                     margin_us = pll_st.last_margin_us.round() as i64,
                     fec_m = link_ctrl.current_fec_m(),
-                    bitrate_kbps = link_ctrl.current_bitrate_kbps(),
+                    bitrate_kbps = last_applied_bitrate_kbps,
+                    controller_bitrate_kbps = link_ctrl.current_bitrate_kbps(),
                     "stream telemetry"
                 );
                 last_log_us = now;

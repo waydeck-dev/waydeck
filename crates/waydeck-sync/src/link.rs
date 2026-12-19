@@ -190,6 +190,18 @@ pub struct LinkRecommendation {
     pub bitrate_changed: bool,
 }
 
+/// Snapshot of the adaptive bitrate backoff state.
+///
+/// Callers gate encoder reconfiguration behind cooldown / min-delta checks. If a proposed
+/// backoff is rejected or the encoder rejects the new bitrate, the checkpoint lets them
+/// roll back `current_bitrate_kbps` / `last_backoff_ts_us` so the controller always cuts
+/// from the bitrate the encoder is actually producing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitrateCheckpoint {
+    bitrate_kbps: u32,
+    last_backoff_ts_us: Option<u64>,
+}
+
 /// Adaptive FEC + AIMD bitrate controller (`docs/protocol-and-pll.md` §4 & `docs/milestones.md` M3).
 ///
 /// Keeps overhead minimal on clean wired/5GHz LAN (`fec_m = 1` XOR packet),
@@ -261,6 +273,22 @@ impl AdaptiveLinkController {
         self.current_bitrate_kbps
     }
 
+    /// Capture the bitrate backoff state before a proposal that may not be applied.
+    pub fn bitrate_checkpoint(&self) -> BitrateCheckpoint {
+        BitrateCheckpoint {
+            bitrate_kbps: self.current_bitrate_kbps,
+            last_backoff_ts_us: self.last_backoff_ts_us,
+        }
+    }
+
+    /// Restore a previously captured bitrate checkpoint after a backoff proposal could not
+    /// be applied to the encoder. FEC state is intentionally left untouched because FEC
+    /// tuning is applied independently of the encoder bitrate gate.
+    pub fn restore_bitrate_checkpoint(&mut self, checkpoint: BitrateCheckpoint) {
+        self.current_bitrate_kbps = checkpoint.bitrate_kbps;
+        self.last_backoff_ts_us = checkpoint.last_backoff_ts_us;
+    }
+
     /// Effective minimum bitrate floor for the active strategy.
     /// `Smooth` allows dipping lower (800 kbps) to prioritize fluidity over detail;
     /// `Quality` enforces a higher floor (40% of cap, min 1500 kbps).
@@ -310,6 +338,7 @@ impl AdaptiveLinkController {
         // (parity shard arrives before the last data shard). Never slash bitrate on
         // FEC-recovered events alone; only record mild FEC pressure.
         if !is_unrecoverable {
+            self.last_nack_ts_us = Some(now_us);
             if now_us.saturating_sub(self.fec_window_start_us) >= 1_000_000 {
                 self.fec_window_start_us = now_us;
                 self.fec_window_events = 1;
@@ -620,6 +649,62 @@ mod tests {
         assert_eq!(ctrl.current_bitrate_kbps(), 800);
         // Stronger FEC ceiling allowed in Smooth mode
         assert!(ctrl.recommended_moonlight_fec_pct(20) <= 30);
+    }
+
+    #[test]
+    fn bitrate_checkpoint_rolls_back_unapplied_backoff() {
+        let mut ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig {
+            strategy: RateControlStrategy::Smooth,
+            min_bitrate_kbps: 1_500,
+            initial_bitrate_kbps: 10_000,
+            max_bitrate_kbps: 10_000,
+            base_fec_m: 1,
+            max_fec_m: 6,
+        });
+        let checkpoint = ctrl.bitrate_checkpoint();
+        let rec = ctrl.on_nack_with_severity(2, true, 1_000_000);
+        assert!(rec.bitrate_changed);
+        assert_eq!(ctrl.current_bitrate_kbps(), 6_000);
+
+        // Encoder rejected / gate deferred the backoff -> controller bitrate rolls back,
+        // while FEC pressure from the loss event remains applied.
+        ctrl.restore_bitrate_checkpoint(checkpoint);
+        assert_eq!(ctrl.current_bitrate_kbps(), 10_000);
+        assert_eq!(ctrl.current_fec_m(), 3);
+
+        // A later accepted backoff cuts from the real bitrate, not the discarded target.
+        let rec = ctrl.on_nack_with_severity(2, true, 3_000_000);
+        assert_eq!(rec.target_bitrate_kbps, 6_000);
+    }
+
+    #[test]
+    fn fec_recovered_feedback_raises_fec_but_never_bitrate() {
+        let mut ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig {
+            strategy: RateControlStrategy::Balanced,
+            min_bitrate_kbps: 1_500,
+            initial_bitrate_kbps: 10_000,
+            max_bitrate_kbps: 10_000,
+            base_fec_m: 1,
+            max_fec_m: 6,
+        });
+        for i in 0..12u64 {
+            let rec = ctrl.on_nack_with_severity(1, false, 1_000_000 + i * 20_000);
+            assert!(!rec.bitrate_changed);
+            assert_eq!(rec.target_bitrate_kbps, 10_000);
+        }
+        assert_eq!(ctrl.current_fec_m(), 3);
+        assert_eq!(ctrl.recommended_moonlight_fec_pct(20), 22);
+
+        // Recovered-loss feedback counts as link activity, so clean tick must not
+        // immediately relax FEC while loss continues.
+        ctrl.on_clean_tick(1_300_000);
+        assert_eq!(ctrl.current_fec_m(), 3);
+
+        // After sustained quiet, FEC relaxes back to baseline.
+        for i in 0..10u64 {
+            ctrl.on_clean_tick(10_000_000 + i * 1_000_000);
+        }
+        assert_eq!(ctrl.current_fec_m(), 1);
     }
 
     #[test]
