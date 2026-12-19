@@ -12,3 +12,4 @@
 - [2026-12-18 Moonlight 申请码率 4/5 Mbps 时服务端显示 7 Mbps 且实际峰值超过 10 Mbps：OSD 临时抬码 + 未按总预算扣除 FEC/音频](2026-12-18-moonlight-bitrate-overshoot-osd-boost.md)
 - [2026-12-18 浮动工具栏按钮固定在右边缘无法拖动，且点开菜单后停在边缘不收回：命中区过小 + 吸附阈值余量不足丢失停靠态](2026-12-18-osd-toolbar-drag-and-retract.md)
 - [2026-12-18 Steam 启动《赛博朋克 2077》黑屏/卡加载：XWayland 瞬时辅助窗口抢占 Direct Scanout 目标](2026-12-18-cyberpunk-helper-window-steals-scanout.md)
+- [2026-12-19 赛博朋克 2077 在 Waydeck 串流中 0 帧冻结（有声音无画面）：Smithay XWM 把 `_NET_ACTIVE_WINDOW` 写成根窗口，Wine 将全屏游戏标记为 Iconic](2026-12-19-cyberpunk-2077-waydeck-stream-zero-frame.md)
