@@ -49,6 +49,21 @@ impl VulkanDeviceInfo {
     pub fn has_zero_copy_import(&self) -> bool {
         self.has_dmabuf_import && self.has_drm_modifier && self.has_external_semaphore_fd
     }
+
+    /// Whether this Vulkan physical device is backed by the given DRM render node.
+    ///
+    /// Uses `VK_EXT_physical_device_drm` render major/minor when the driver exposes it.
+    /// Drivers without that extension return `true` here because device pairing was
+    /// already performed during discovery (PCI bus / vendor:device), keeping this a
+    /// mismatch guard rather than a second discovery mechanism.
+    pub fn matches_drm_node(&self, drm_node: &str) -> bool {
+        match (self.drm_render_major, self.drm_render_minor) {
+            (Some(major), Some(minor)) => {
+                crate::discovery::drm_node_major_minor(drm_node) == Some((major, minor))
+            }
+            _ => true,
+        }
+    }
 }
 
 pub fn probe_vulkan_devices() -> Result<Vec<VulkanDeviceInfo>> {

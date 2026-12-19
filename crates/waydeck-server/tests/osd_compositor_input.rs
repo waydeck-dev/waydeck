@@ -51,10 +51,13 @@ fn osd_toolbar_opens_acts_and_collapses_via_compositor_input() {
         eprintln!("skip: {drm} not present");
         return;
     }
+    let Ok(pipeline) = waydeck_gpu::resolve_pipeline_pair(drm, None) else {
+        eprintln!("skip: no single-GPU pipeline for {drm}");
+        return;
+    };
     let comp = HeadlessCompositorHandle::start(CompositorConfig {
         socket_name: Some(format!("waydeck-osd-test-{}", std::process::id())),
-        drm_device: drm.into(),
-        vulkan_device_index: None,
+        pipeline: pipeline.clone(),
         width: WIDTH,
         height: HEIGHT,
         fps_num: 60,
@@ -166,10 +169,13 @@ fn osd_toolbar_drags_and_retracts_via_compositor_input() {
         eprintln!("skip: {drm} not present");
         return;
     }
+    let Ok(pipeline) = waydeck_gpu::resolve_pipeline_pair(drm, None) else {
+        eprintln!("skip: no single-GPU pipeline for {drm}");
+        return;
+    };
     let comp = HeadlessCompositorHandle::start(CompositorConfig {
         socket_name: Some(format!("waydeck-osd-drag-{}", std::process::id())),
-        drm_device: drm.into(),
-        vulkan_device_index: None,
+        pipeline: pipeline.clone(),
         width: WIDTH,
         height: HEIGHT,
         fps_num: 60,

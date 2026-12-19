@@ -5,7 +5,7 @@ use waydeck_proto::VideoCodec;
 
 use crate::adapters::{adapter_for, ffmpeg_encoder_name};
 use crate::config::GpuConfig;
-use crate::types::{BackendCapability, EncoderBackend, GpuDevice, GpuVendor};
+use crate::types::{BackendCapability, EncoderBackend, GpuDevice, GpuVendor, PipelineGpu};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedGpu {
@@ -61,6 +61,131 @@ impl ResolvedGpu {
     pub fn adapter_notes(&self) -> &str {
         &self.device.adapter_notes
     }
+
+    /// The single GPU pair used by every stage of the streaming pipeline.
+    ///
+    /// Resolution has already verified that the chosen device exposes both a DRM render
+    /// node and a Vulkan physical device; this remains fallible as a defense-in-depth
+    /// check for hand-built values so no caller can accidentally mix GPUs.
+    pub fn pipeline_gpu(&self) -> Result<PipelineGpu> {
+        pipeline_gpu_from_device(&self.device)
+    }
+}
+
+fn pipeline_gpu_from_device(device: &GpuDevice) -> Result<PipelineGpu> {
+    let Some(drm_node) = device
+        .drm_node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        bail!(
+            "GPU {} ({}) 缺少 DRM render node：Waydeck 单 GPU 管线要求合成器、桌面捕获与编码器使用同一张 GPU，禁止跨卡拷贝",
+            device.name,
+            device.id
+        );
+    };
+    let Some(vk_index) = device.vulkan_device_index else {
+        bail!(
+            "GPU {} ({}) 未匹配到 Vulkan 物理设备：Waydeck 单 GPU 管线要求同一张 GPU 同时提供 DRM render node 与 Vulkan 设备（禁止跨卡拷贝）",
+            device.name,
+            device.id
+        );
+    };
+    let vulkan_device_index = i32::try_from(vk_index).map_err(|_| {
+        anyhow::anyhow!("Vulkan 物理设备索引 {} 超出支持范围", vk_index)
+    })?;
+    Ok(PipelineGpu {
+        device_id: device.id.clone(),
+        name: device.name.clone(),
+        vendor: device.vendor,
+        drm_node: drm_node.to_owned(),
+        vulkan_device_index,
+    })
+}
+
+/// Validate/normalize a DRM render node + optional Vulkan physical-device index into
+/// one single-GPU pipeline pair.
+///
+/// `drm_device` accepts any selector understood by [`find_device`] (full render node
+/// path, node basename, PCI bus or device id). When `vulkan_device_index` is `None`,
+/// the index paired with that DRM node during discovery is filled in; when provided,
+/// both must belong to the same [`GpuDevice`]. Mismatches are rejected instead of
+/// silently falling back to another GPU (which would force cross-GPU copies).
+pub fn pipeline_pair_from_devices(
+    devices: &[GpuDevice],
+    drm_device: &str,
+    vulkan_device_index: Option<i32>,
+) -> Result<PipelineGpu> {
+    let selector = drm_device.trim();
+    if selector.is_empty() {
+        bail!("DRM render node 为空：无法确定单 GPU 管线使用的显卡");
+    }
+    let Some(device) = find_device(devices, selector) else {
+        bail!(
+            "未找到 DRM render node / GPU `{}` 对应的设备（已探测：{}）",
+            selector,
+            if devices.is_empty() {
+                "无".to_owned()
+            } else {
+                devices
+                    .iter()
+                    .map(|d| d.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+    };
+    let pair = pipeline_gpu_from_device(device)?;
+    let Some(idx) = vulkan_device_index else {
+        return Ok(pair);
+    };
+    if idx < 0 {
+        bail!("Vulkan 物理设备索引 {} 非法", idx);
+    }
+    let vk_device = devices
+        .iter()
+        .find(|d| d.vulkan_device_index == Some(idx as u32));
+    let Some(vk_device) = vk_device else {
+        bail!(
+            "未找到 Vulkan 物理设备索引 {}（已探测：{}）",
+            idx,
+            devices
+                .iter()
+                .map(|d| format!(
+                    "{}={}",
+                    d.id,
+                    d.vulkan_device_index
+                        .map(|i| i.to_string())
+                        .unwrap_or_else(|| "-".into())
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    };
+    if vk_device.id != device.id {
+        bail!(
+            "DRM 节点 `{}`（{}）与 Vulkan 设备索引 {}（{}）不属于同一张 GPU：Waydeck 管线只允许选择一张显卡，禁止跨显卡拷贝",
+            pair.drm_node,
+            device.name,
+            idx,
+            vk_device.name
+        );
+    }
+    Ok(PipelineGpu {
+        vulkan_device_index: idx,
+        ..pair
+    })
+}
+
+/// Discover hardware and normalize a DRM node + optional Vulkan index into a
+/// single-GPU pipeline pair.
+pub fn resolve_pipeline_pair(
+    drm_device: &str,
+    vulkan_device_index: Option<i32>,
+) -> Result<PipelineGpu> {
+    let devices = crate::discovery::discover_devices();
+    pipeline_pair_from_devices(&devices, drm_device, vulkan_device_index)
 }
 
 /// Resolve a user device selector (id, DRM node, node basename, PCI address,
@@ -96,6 +221,11 @@ pub fn find_device<'a>(devices: &'a [GpuDevice], selector: &str) -> Option<&'a G
 /// Heuristic auto-selection score. Capability-driven, with vendor adapter priority order
 /// deciding which usable backend represents a device.
 pub fn device_score(device: &GpuDevice, backend_filter: Option<EncoderBackend>) -> i32 {
+    if !device.is_pipeline_ready() {
+        // Single-GPU pipeline requires both the DRM render node and Vulkan device on the
+        // same physical GPU; a device missing either half can never drive the pipeline.
+        return i32::MIN;
+    }
     let adapter = adapter_for(device.vendor);
     let mut best = i32::MIN;
     for (rank, &backend) in adapter.backend_priority().iter().enumerate() {
@@ -214,7 +344,7 @@ pub fn resolve_gpu(devices: &[GpuDevice], cfg: &GpuConfig) -> Result<ResolvedGpu
                     .map(|b| format!("（要求后端 {}）", b.display_name()))
                     .unwrap_or_default();
                 anyhow::anyhow!(
-                    "未找到可用的 GPU 编码后端{wanted}：已探测 {} 个设备{}",
+                    "未找到可用的 GPU 编码后端{wanted}：已探测 {} 个设备{}；单 GPU 管线要求同一张显卡同时具备 DRM render node 与 Vulkan 物理设备",
                     devices.len(),
                     if devices.is_empty() {
                         "；请检查 /dev/dri 与 Vulkan/VAAPI 驱动".to_owned()
@@ -250,6 +380,9 @@ pub fn resolve_gpu(devices: &[GpuDevice], cfg: &GpuConfig) -> Result<ResolvedGpu
             })?
     };
 
+    // Explicit selections also have to be pipeline-complete: reject DRM-only or
+    // Vulkan-only entries instead of later letting a stage auto-pick another GPU.
+    pipeline_gpu_from_device(&device)?;
     let backend = choose_backend(&device, requested_backend)?;
     Ok(ResolvedGpu { device, backend })
 }
@@ -464,5 +597,75 @@ mod tests {
         let cfg = GpuConfig::new("pci-0000:99:00.0", "auto");
         let err = resolve_gpu(&devs, &cfg).unwrap_err().to_string();
         assert!(err.contains("未找到指定的 GPU 设备"), "{err}");
+    }
+
+    #[test]
+    fn pipeline_requires_same_gpu_with_drm_and_vulkan() {
+        let mut devs = sample_devices();
+        // DRM-only (VAAPI-capable) and Vulkan-only entries cannot form the pipeline.
+        devs.push(device(
+            "pci-0000:05:00.0",
+            "AMD VAAPI only",
+            GpuVendor::Amd,
+            Some("/dev/dri/renderD130"),
+            None,
+            true,
+            vec![cap(
+                EncoderBackend::Vaapi,
+                &[VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
+                &[],
+            )],
+        ));
+        devs.push(device(
+            "vulkan-3",
+            "Vulkan only",
+            GpuVendor::Amd,
+            None,
+            Some(3),
+            true,
+            vec![cap(
+                EncoderBackend::Vulkan,
+                &[VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1],
+                &["zero_copy_dmabuf"],
+            )],
+        ));
+
+        // Auto still picks the main AMD which has both halves.
+        let resolved = resolve_gpu(&devs, &GpuConfig::default()).unwrap();
+        assert_eq!(resolved.device.id, "pci-0000:04:00.0");
+        let pair = resolved.pipeline_gpu().unwrap();
+        assert_eq!(pair.device_id, "pci-0000:04:00.0");
+        assert_eq!(pair.drm_node, "/dev/dri/renderD128");
+        assert_eq!(pair.vulkan_device_index, 0);
+
+        let err = resolve_gpu(&devs, &GpuConfig::new("pci-0000:05:00.0", "auto"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Vulkan") && err.contains("禁止跨卡拷贝"), "{err}");
+        let err = resolve_gpu(&devs, &GpuConfig::new("vulkan:3", "vulkan"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("DRM") && err.contains("禁止跨卡拷贝"), "{err}");
+    }
+
+    #[test]
+    fn pipeline_pair_normalizes_and_rejects_cross_gpu_mix() {
+        let devs = sample_devices();
+        let pair = pipeline_pair_from_devices(&devs, "/dev/dri/renderD129", None).unwrap();
+        assert_eq!(pair.device_id, "pci-0000:00:02.0");
+        assert_eq!(pair.drm_node, "/dev/dri/renderD129");
+        assert_eq!(pair.vulkan_device_index, 1);
+
+        let same = pipeline_pair_from_devices(&devs, "renderD129", Some(1)).unwrap();
+        assert_eq!(same, pair);
+
+        // renderD129 belongs to Intel (vk 1); pairing it with AMD vk 0 must fail.
+        let err = pipeline_pair_from_devices(&devs, "/dev/dri/renderD129", Some(0))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("不属于同一张 GPU") && err.contains("禁止跨显卡拷贝"),
+            "{err}"
+        );
     }
 }

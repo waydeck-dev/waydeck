@@ -141,8 +141,8 @@ use crate::osd::{KeyInject, OsdHandle, OsdState};
 #[derive(Debug, Clone)]
 pub struct CompositorConfig {
     pub socket_name: Option<String>,
-    pub drm_device: String,
-    pub vulkan_device_index: Option<i32>,
+    /// Single resolved GPU for the whole pipeline (compositor + XWayland + encoder).
+    pub pipeline: waydeck_gpu::PipelineGpu,
     pub width: u32,
     pub height: u32,
     pub fps_num: u32,
@@ -3060,7 +3060,7 @@ fn is_cursor_buffer_transparent(buf: &WlBuffer) -> bool {
     res.unwrap_or(false)
 }
 
-fn build_dmabuf_formats(vk_device_index: Option<i32>) -> Vec<DrmFormat> {
+fn build_dmabuf_formats(vk_device_index: i32) -> Vec<DrmFormat> {
     let fourccs = [
         Fourcc::Xrgb8888,
         Fourcc::Argb8888,
@@ -3196,13 +3196,13 @@ fn run_compositor_loop(
 
     // Initialize linux-dmabuf-v1 + linux-drm-syncobj-v1 bound to RX 9070 GRE render node!
     let mut dmabuf_state = DmabufState::new();
-    let formats = build_dmabuf_formats(cfg.vulkan_device_index);
-    let (dmabuf_global, drm_syncobj_state) = match DrmNode::from_path(&cfg.drm_device) {
+    let formats = build_dmabuf_formats(cfg.pipeline.vulkan_device_index);
+    let (dmabuf_global, drm_syncobj_state) = match DrmNode::from_path(&cfg.pipeline.drm_node) {
         Ok(node) => {
             let global = match DmabufFeedbackBuilder::new(node.dev_id(), formats.clone()).build() {
                 Ok(feedback) => {
                     info!(
-                        drm_device = %cfg.drm_device,
+                        drm_device = %cfg.pipeline.drm_node,
                         format_count = formats.len(),
                         "advertising zwp_linux_dmabuf_v1 v4 feedback on GPU render node"
                     );
@@ -3224,7 +3224,7 @@ fn run_compositor_loop(
                 warn!("WAYDECK_DISABLE_SYNCOBJ set; explicit sync disabled, using implicit sync only");
                 None
             } else {
-                match OpenOptions::new().read(true).write(true).open(&cfg.drm_device) {
+                match OpenOptions::new().read(true).write(true).open(&cfg.pipeline.drm_node) {
                     Ok(file) => {
                         let drm_fd = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
                         if supports_syncobj_eventfd(&drm_fd) {
@@ -3236,7 +3236,7 @@ fn run_compositor_loop(
                         }
                     }
                     Err(e) => {
-                        warn!(error = %e, drm_device = %cfg.drm_device, "failed opening DRM device for syncobj");
+                        warn!(error = %e, drm_device = %cfg.pipeline.drm_node, "failed opening DRM device for syncobj");
                         None
                     }
                 }
@@ -3244,7 +3244,7 @@ fn run_compositor_loop(
             (Some(global), syncobj)
         }
         Err(e) => {
-            warn!(error = %e, drm_device = %cfg.drm_device, "DrmNode::from_path failed; using v3 dmabuf fallback");
+            warn!(error = %e, drm_device = %cfg.pipeline.drm_node, "DrmNode::from_path failed; using v3 dmabuf fallback");
             let global = dmabuf_state.create_global::<CompositorStateInner>(&dh, formats);
             (Some(global), None)
         }
@@ -3454,7 +3454,7 @@ fn run_compositor_loop(
     // Optional XWayland spawn for Steam / Proton / X11 games.
     if cfg.enable_xwayland && std::path::Path::new("/usr/bin/Xwayland").exists() {
         let mut xwayland_env: Vec<(String, String)> = Vec::new();
-        if let Some(dri_prime) = xwayland_dri_prime_for_drm(&cfg.drm_device) {
+        if let Some(dri_prime) = xwayland_dri_prime_for_drm(&cfg.pipeline.drm_node) {
             xwayland_env.push(("DRI_PRIME".to_owned(), dri_prime));
         }
         match XWayland::spawn(

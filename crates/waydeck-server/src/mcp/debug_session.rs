@@ -25,6 +25,7 @@ use crate::compositor::{
     CapturedFrame, CompositorConfig, CompositorDiagnostics, HeadlessCompositorHandle,
 };
 use crate::encode::{EncoderBackend, EncoderConfig, VideoEncoder};
+use waydeck_gpu::PipelineGpu;
 
 const MAX_CONCURRENT_DEBUG_SESSIONS: usize = 2;
 const DEFAULT_DEBUG_TTL_SECS: u64 = 120;
@@ -41,6 +42,39 @@ pub struct DebugEngineConfig {
     pub default_enable_xwayland: bool,
     #[serde(default)]
     pub disable_syncobj: bool,
+}
+
+impl DebugEngineConfig {
+    /// Build a debug-engine config from the single resolved pipeline GPU.
+    pub fn from_pipeline(
+        pipeline: PipelineGpu,
+        default_enable_xwayland: bool,
+        disable_syncobj: bool,
+    ) -> Self {
+        Self {
+            drm_device: pipeline.drm_node,
+            vulkan_device_index: Some(pipeline.vulkan_device_index),
+            default_enable_xwayland,
+            disable_syncobj,
+        }
+    }
+
+    /// Normalize the persisted DRM node + Vulkan index into one GPU pair.
+    ///
+    /// Debug sessions are pipelines too: compositor, XWayland, screenshot encoder and
+    /// desktop capture must all use the same physical GPU. Missing Vulkan indices are
+    /// filled from hardware discovery; mismatched DRM/Vulkan pairs are rejected rather
+    /// than falling back to another GPU.
+    pub fn resolved_pipeline(&self) -> Result<PipelineGpu> {
+        waydeck_gpu::resolve_pipeline_pair(&self.drm_device, self.vulkan_device_index)
+            .with_context(|| {
+                format!(
+                    "debug session GPU pair is invalid (drm_device={}, vulkan_device_index={:?}); \
+                     the whole pipeline must use one GPU",
+                    self.drm_device, self.vulkan_device_index
+                )
+            })
+    }
 }
 
 impl Default for DebugEngineConfig {
@@ -465,10 +499,10 @@ pub fn run_one_shot_launch_test(
         });
     }
 
+    let pipeline = engine_cfg.resolved_pipeline()?;
     let comp = HeadlessCompositorHandle::start(CompositorConfig {
         socket_name: Some(socket_name.clone()),
-        drm_device: engine_cfg.drm_device.clone(),
-        vulkan_device_index: engine_cfg.vulkan_device_index,
+        pipeline,
         width,
         height,
         fps_num: fps,
@@ -1140,11 +1174,11 @@ impl DebugSessionManager {
         let log_path = make_debug_log_path(&target.entry.id, seq);
 
         let engine_cfg = self.engine_config();
+        let pipeline = engine_cfg.resolved_pipeline()?;
         let comp = Arc::new(
             HeadlessCompositorHandle::start(CompositorConfig {
                 socket_name: Some(socket_name),
-                drm_device: engine_cfg.drm_device.clone(),
-                vulkan_device_index: engine_cfg.vulkan_device_index,
+                pipeline,
                 width,
                 height,
                 fps_num: fps,
@@ -1773,10 +1807,10 @@ fn capture_dmabuf_png(frame: &CapturedFrame, engine_cfg: &DebugEngineConfig) -> 
     }
 
     let (enc_w, enc_h) = scale_even_fit(desc.width, desc.height, SCREENSHOT_MAX_WIDTH);
+    let pipeline = engine_cfg.resolved_pipeline()?;
     let mut enc = VideoEncoder::new(EncoderConfig {
         backend: EncoderBackend::Vulkan,
-        vulkan_device_index: engine_cfg.vulkan_device_index,
-        drm_device: engine_cfg.drm_device.clone(),
+        pipeline: pipeline.clone(),
         width: enc_w,
         height: enc_h,
         fps_num: 30,
@@ -1788,8 +1822,7 @@ fn capture_dmabuf_png(frame: &CapturedFrame, engine_cfg: &DebugEngineConfig) -> 
     .or_else(|_| {
         VideoEncoder::new(EncoderConfig {
             backend: EncoderBackend::Vaapi,
-            vulkan_device_index: engine_cfg.vulkan_device_index,
-            drm_device: engine_cfg.drm_device.clone(),
+            pipeline,
             width: enc_w,
             height: enc_h,
             fps_num: 30,

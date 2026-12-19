@@ -20,6 +20,14 @@ use waydeck_server::transport::{
 };
 use waydeck_sync::{now_us, ClockSyncEstimator};
 
+fn pipeline_gpu() -> waydeck_gpu::PipelineGpu {
+    let devices = waydeck_gpu::discover_devices();
+    waydeck_gpu::resolve_gpu(&devices, &waydeck_gpu::GpuConfig::default())
+        .expect("resolve GPU pipeline")
+        .pipeline_gpu()
+        .expect("single GPU pipeline")
+}
+
 #[test]
 fn opus_2_5ms_and_5ms_roundtrip_preserves_signal() {
     for frame_samples in [120u16, 240u16] {
@@ -68,6 +76,7 @@ fn vulkan_zero_copy_test_pattern_shm_and_ondemand_idr() {
 
     let mut enc = VideoEncoder::new(EncoderConfig {
         backend: EncoderBackend::Vulkan,
+        pipeline: pipeline_gpu(),
         width: 1280,
         height: 720,
         fps_num: 60,
@@ -75,7 +84,6 @@ fn vulkan_zero_copy_test_pattern_shm_and_ondemand_idr() {
         bitrate_kbps: 20_000,
         codec: VideoCodec::Hevc,
         pixel_format: PixelFormat::Nv12FullBt601,
-        ..Default::default()
     })
     .expect("create Vulkan zero-copy encoder");
 
@@ -131,6 +139,7 @@ fn vulkan_hdr10_p010_bt2020_hevc_and_av1_encode() {
     // 1. HEVC Main10 HDR10 (P010 BT.2020 PQ + Mastering Display / CLL SEI)
     let mut hevc_enc = VideoEncoder::new(EncoderConfig {
         backend: EncoderBackend::Vulkan,
+        pipeline: pipeline_gpu(),
         width: 1280,
         height: 720,
         fps_num: 60,
@@ -138,7 +147,6 @@ fn vulkan_hdr10_p010_bt2020_hevc_and_av1_encode() {
         bitrate_kbps: 25_000,
         codec: VideoCodec::Hevc,
         pixel_format: PixelFormat::P010Bt2020,
-        ..Default::default()
     })
     .expect("create Vulkan HEVC Main10 HDR10 encoder");
 
@@ -211,6 +219,7 @@ fn vulkan_hdr10_p010_bt2020_hevc_and_av1_encode() {
     if devs.iter().any(|d| d.has_video_encode_av1) {
         let mut av1_enc = VideoEncoder::new(EncoderConfig {
             backend: EncoderBackend::Vulkan,
+            pipeline: pipeline_gpu(),
             width: 1280,
             height: 720,
             fps_num: 60,
@@ -218,7 +227,6 @@ fn vulkan_hdr10_p010_bt2020_hevc_and_av1_encode() {
             bitrate_kbps: 25_000,
             codec: VideoCodec::Av1,
             pixel_format: PixelFormat::P010Bt2020,
-            ..Default::default()
         })
         .expect("create Vulkan AV1 10-bit HDR10 encoder");
         av1_enc.set_hdr_metadata(Some(HdrMetadata::default_bt2020_1000nit()));

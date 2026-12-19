@@ -18,11 +18,14 @@ pub mod vulkan;
 
 pub use adapters::{VendorAdapter, adapter_for, ffmpeg_encoder_name};
 pub use config::{AUTO, GpuConfig, default_gpu_config_path};
-pub use discovery::{default_drm_device, discover_devices};
-pub use resolve::{ResolvedGpu, device_score, find_device, resolve_gpu};
+pub use discovery::{default_drm_device, discover_devices, drm_node_major_minor};
+pub use resolve::{
+    ResolvedGpu, device_score, find_device, pipeline_pair_from_devices, resolve_gpu,
+    resolve_pipeline_pair,
+};
 pub use types::{
     ALL_CODECS, BackendCapability, CodecCapability, EncoderBackend, GpuDevice, GpuVendor,
-    codec_key,
+    PipelineGpu, codec_key,
 };
 pub use vaapi::{VaapiCodecMask, probe_vaapi_codecs};
 pub use vulkan::{VulkanDeviceInfo, probe_vulkan_devices};

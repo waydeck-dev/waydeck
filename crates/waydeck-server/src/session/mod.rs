@@ -323,7 +323,7 @@ fn desktop_moonlight_app() -> MoonlightAppEntry {
 fn get_or_create_desktop_capture(
     slot: &mut Option<Arc<DesktopCaptureHandle>>,
     cfg: &ServerRuntimeConfig,
-    vulkan_device_index: Option<i32>,
+    pipeline: &waydeck_gpu::PipelineGpu,
 ) -> Arc<DesktopCaptureHandle> {
     if let Some(existing) = slot {
         existing.retry_if_needed();
@@ -334,7 +334,7 @@ fn get_or_create_desktop_capture(
             .desktop_config_dir
             .clone()
             .unwrap_or_else(default_desktop_config_dir),
-        vulkan_device_index,
+        pipeline: pipeline.clone(),
     }));
     handle.spawn_start();
     *slot = Some(Arc::clone(&handle));
@@ -394,9 +394,13 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     let gpu_devices = discover_devices();
     let resolved_gpu = resolve_gpu(&gpu_devices, &cfg.gpu_config)
         .context("failed resolving GPU/encoder selection")?;
+    // Single-GPU architecture constraint: resolve one (device, DRM node, Vulkan index)
+    // tuple up front and feed it to every stage (compositor, XWayland, desktop capture,
+    // encoder). No downstream stage is allowed to re-select or auto-fallback to a GPU.
+    let pipeline_gpu = resolved_gpu
+        .pipeline_gpu()
+        .context("selected GPU cannot drive Waydeck's single-GPU pipeline")?;
     let encoder_backend = resolved_gpu.backend;
-    let selected_vulkan_device_index = resolved_gpu.vulkan_device_index();
-    let selected_drm_device = resolved_gpu.drm_device().unwrap_or_default().to_owned();
     let gpu_name = resolved_gpu.gpu_name().to_owned();
     let has_ir = resolved_gpu
         .backend_cap()
@@ -407,27 +411,20 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     let active_gpu_info = ActiveGpuInfo::from_resolved(&resolved_gpu);
     info!(
         gpu = %gpu_name,
-        gpu_id = %resolved_gpu.device.id,
+        gpu_id = %pipeline_gpu.device_id,
         backend = %encoder_backend.as_str(),
         encoder = %resolved_gpu.default_encoder_name(),
-        drm_device = %selected_drm_device,
-        vulkan_device_index = ?selected_vulkan_device_index,
+        drm_device = %pipeline_gpu.drm_node,
+        vulkan_device_index = pipeline_gpu.vulkan_device_index,
         state = if cfg.gpu_config.device == "auto" { "auto" } else { cfg.gpu_config.device.as_str() },
-        "resolved GPU and hardware encoder backend"
+        "resolved single GPU and hardware encoder pipeline (no cross-GPU copies)"
     );
 
     // Optional headless Smithay Wayland + XWayland compositor.
     let compositor = if cfg.mode == ServerMode::Compositor {
-        if selected_drm_device.is_empty() {
-            anyhow::bail!(
-                "selected GPU {} has no DRM render node required by compositor mode",
-                gpu_name
-            );
-        }
         let comp = HeadlessCompositorHandle::start(CompositorConfig {
             socket_name: cfg.wayland_socket.clone(),
-            drm_device: selected_drm_device.clone(),
-            vulkan_device_index: selected_vulkan_device_index,
+            pipeline: pipeline_gpu.clone(),
             width: cfg.width,
             height: cfg.height,
             fps_num: cfg.fps_num,
@@ -447,11 +444,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     // host's real Wayland session via portal + PipeWire. In compositor mode the handle is
     // created lazily when the Moonlight client launches the "Desktop" app.
     let mut desktop_capture: Option<Arc<DesktopCaptureHandle>> = if cfg.mode == ServerMode::Desktop {
-        let handle = get_or_create_desktop_capture(
-            &mut None,
-            &cfg,
-            selected_vulkan_device_index,
-        );
+        let handle = get_or_create_desktop_capture(&mut None, &cfg, &pipeline_gpu);
         Some(handle)
     } else {
         None
@@ -583,22 +576,47 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
         let mcp_config_path = default_mcp_config_path();
         let mcp_cfg = if mcp_config_path.exists() {
             let persisted = McpPersistedConfig::load(Some(&mcp_config_path));
+            // Persisted MCP debug settings may come from an older mcp.toml without a
+            // Vulkan index; normalize them into one GPU pair and reject cross-GPU mixes,
+            // falling back to the active single-GPU pipeline if invalid.
+            let debug_cfg = match waydeck_gpu::resolve_pipeline_pair(
+                &persisted.drm_device,
+                persisted.vulkan_device_index,
+            ) {
+                Ok(pair) => DebugEngineConfig::from_pipeline(
+                    pair,
+                    persisted.default_enable_xwayland,
+                    persisted.disable_syncobj,
+                ),
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        drm_device = %persisted.drm_device,
+                        vulkan_device_index = ?persisted.vulkan_device_index,
+                        "MCP debug GPU pair is invalid for the single-GPU pipeline; falling back to active pipeline GPU"
+                    );
+                    DebugEngineConfig::from_pipeline(
+                        pipeline_gpu.clone(),
+                        persisted.default_enable_xwayland,
+                        persisted.disable_syncobj,
+                    )
+                }
+            };
             WebMcpConfig {
                 enabled: cfg.mcp_enabled && persisted.enabled,
                 auth_token: cfg.mcp_token.clone().or(persisted.auth_token.clone()),
-                debug_cfg: persisted.to_debug_engine_config(),
+                debug_cfg,
                 config_path: Some(mcp_config_path),
             }
         } else {
             WebMcpConfig {
                 enabled: cfg.mcp_enabled,
                 auth_token: cfg.mcp_token.clone(),
-                debug_cfg: DebugEngineConfig {
-                    drm_device: selected_drm_device.clone(),
-                    vulkan_device_index: selected_vulkan_device_index,
-                    default_enable_xwayland: cfg.enable_xwayland,
-                    disable_syncobj: false,
-                },
+                debug_cfg: DebugEngineConfig::from_pipeline(
+                    pipeline_gpu.clone(),
+                    cfg.enable_xwayland,
+                    false,
+                ),
                 config_path: Some(mcp_config_path),
             }
         };
@@ -1105,8 +1123,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                 if (new_w, new_h) != active_stream_size {
                                     let enc_cfg = EncoderConfig {
                                         backend: encoder_backend,
-                                        vulkan_device_index: selected_vulkan_device_index,
-                                        drm_device: selected_drm_device.clone(),
+                                        pipeline: pipeline_gpu.clone(),
                                         width: new_w,
                                         height: new_h,
                                         fps_num: sess.fps_num,
@@ -1226,7 +1243,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         let _ = get_or_create_desktop_capture(
                             &mut desktop_capture,
                             &cfg,
-                            selected_vulkan_device_index,
+                            &pipeline_gpu,
                         );
                     }
                     desktop_input_active.store(use_desktop_source, Ordering::Relaxed);
@@ -1286,8 +1303,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
 
                     let enc_cfg = EncoderConfig {
                         backend: encoder_backend,
-                        vulkan_device_index: selected_vulkan_device_index,
-                        drm_device: selected_drm_device.clone(),
+                        pipeline: pipeline_gpu.clone(),
                         width: eff_w,
                         height: eff_h,
                         fps_num: sess.fps_num,
@@ -1640,7 +1656,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         let _ = get_or_create_desktop_capture(
                             &mut desktop_capture,
                             &cfg,
-                            selected_vulkan_device_index,
+                            &pipeline_gpu,
                         );
                         let _ = transport_dyn.send_app_status(AppStatus {
                             app_id,

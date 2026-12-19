@@ -80,18 +80,10 @@ pub fn default_desktop_config_dir() -> PathBuf {
 pub struct DesktopCaptureConfig {
     /// Directory where the portal `restore_token` is persisted (`portal.json`).
     pub config_dir: PathBuf,
-    /// Optional Vulkan physical device index used to query DMA-BUF format modifiers that the
-    /// encoder can import zero-copy.
-    pub vulkan_device_index: Option<i32>,
-}
-
-impl Default for DesktopCaptureConfig {
-    fn default() -> Self {
-        Self {
-            config_dir: default_desktop_config_dir(),
-            vulkan_device_index: None,
-        }
-    }
+    /// Single resolved GPU for the pipeline. The capture stream offers exactly the
+    /// DMA-BUF modifiers the Vulkan encoder on this GPU can import zero-copy, and
+    /// the desktop frames are encoded on the same GPU (no cross-GPU copies).
+    pub pipeline: waydeck_gpu::PipelineGpu,
 }
 
 struct ActiveCapture {
@@ -542,8 +534,10 @@ fn start_capture(config: &DesktopCaptureConfig) -> Result<ActiveCapture> {
     // Offer the exact DMA-BUF modifiers our Vulkan encoder can import zero-copy.
     // DRM_FORMAT_XRGB8888 = 'XR24' (little-endian B,G,R,X), which PipeWire calls BGRx.
     const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
-    let mut modifiers =
-        crate::encode::query_vulkan_drm_modifiers(config.vulkan_device_index, DRM_FORMAT_XRGB8888);
+    let mut modifiers = crate::encode::query_vulkan_drm_modifiers(
+        config.pipeline.vulkan_device_index,
+        DRM_FORMAT_XRGB8888,
+    );
     if modifiers.is_empty() {
         // DRM_FORMAT_MOD_LINEAR
         modifiers.push(0);

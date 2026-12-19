@@ -220,6 +220,7 @@ export interface ActiveGpuInfo {
   vulkan_device_index: number | null
   encoder_name: string
   adapter_notes: string
+  single_gpu_pipeline?: boolean
 }
 
 export interface CodecCapability {
@@ -252,6 +253,7 @@ export interface GpuDeviceInfo {
   is_discrete: boolean
   adapter_notes: string
   backends: BackendCapability[]
+  pipeline_ready?: boolean
 }
 
 export interface GpuConfigInfo {
@@ -272,6 +274,8 @@ export interface GpuStatusResponse {
   config_device_id: string | null
   pending_restart: boolean
   active: ActiveGpuInfo | null
+  single_gpu_pipeline?: boolean
+  pipeline_policy?: string
   devices: GpuDeviceInfo[]
   backends: GpuBackendSummary[]
   message?: string

@@ -56,6 +56,16 @@ fn read_uevent(dir: &Path) -> HashMap<String, String> {
     map
 }
 
+/// Read a DRM render node's `(major, minor)` device numbers from its metadata.
+pub fn drm_node_major_minor(node: &str) -> Option<(u32, u32)> {
+    let meta = std::fs::metadata(node).ok()?;
+    let rdev = meta.rdev();
+    // Linux dev_t encoding (same as gnu_dev_major/minor in glibc).
+    let major = (((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff)) as u32;
+    let minor = ((rdev & 0xff) | ((rdev >> 12) & !0xff)) as u32;
+    Some((major, minor))
+}
+
 fn scan_drm_nodes() -> Vec<DrmNodeInfo> {
     let Ok(entries) = std::fs::read_dir("/dev/dri") else {
         return Vec::new();
@@ -70,13 +80,9 @@ fn scan_drm_nodes() -> Vec<DrmNodeInfo> {
             continue;
         }
         let node_path = entry.path();
-        let Ok(meta) = std::fs::metadata(&node_path) else {
+        let Some((major, minor)) = drm_node_major_minor(&node_path.to_string_lossy()) else {
             continue;
         };
-        let rdev = meta.rdev();
-        // Linux dev_t encoding (same as gnu_dev_major/minor in glibc).
-        let major = (((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff)) as u32;
-        let minor = ((rdev & 0xff) | ((rdev >> 12) & !0xff)) as u32;
 
         let sys_dir = PathBuf::from(DRM_CLASS_DIR).join(node_name).join("device");
         let uevent = read_uevent(&sys_dir);

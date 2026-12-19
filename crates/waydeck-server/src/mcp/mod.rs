@@ -327,6 +327,15 @@ impl McpState {
         if let Some(disable) = patch.disable_syncobj {
             debug_cfg.disable_syncobj = disable;
         }
+        // Normalize and validate the debug pipeline against one physical GPU: fill a
+        // missing Vulkan index from discovery, reject DRM/Vulkan pairs from different
+        // GPUs before mutating runtime state.
+        let pair = waydeck_gpu::resolve_pipeline_pair(
+            &debug_cfg.drm_device,
+            debug_cfg.vulkan_device_index,
+        )?;
+        debug_cfg.drm_device = pair.drm_node;
+        debug_cfg.vulkan_device_index = Some(pair.vulkan_device_index);
         self.debug_manager.update_engine_config(debug_cfg);
 
         let updated = self.current_config();

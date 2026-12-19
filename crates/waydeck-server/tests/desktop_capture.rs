@@ -23,9 +23,16 @@ fn desktop_capture_acquires_and_encodes_a_frame() {
     let config_dir = std::env::var("WAYDECK_DESKTOP_TEST_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp/waydeck-desktop-test"));
+    let pipeline = waydeck_gpu::resolve_gpu(
+        &waydeck_gpu::discover_devices(),
+        &waydeck_gpu::GpuConfig::default(),
+    )
+    .expect("resolve GPU pipeline")
+    .pipeline_gpu()
+    .expect("single GPU pipeline");
     let handle = Arc::new(DesktopCaptureHandle::new(DesktopCaptureConfig {
         config_dir: config_dir.clone(),
-        ..Default::default()
+        pipeline: pipeline.clone(),
     }));
     handle.spawn_start();
 
@@ -43,6 +50,7 @@ fn desktop_capture_acquires_and_encodes_a_frame() {
 
     let mut enc = VideoEncoder::new(EncoderConfig {
         backend: EncoderBackend::Vulkan,
+        pipeline,
         width: 1280,
         height: 720,
         fps_num: 60,
@@ -50,7 +58,6 @@ fn desktop_capture_acquires_and_encodes_a_frame() {
         bitrate_kbps: 20_000,
         codec: VideoCodec::Hevc,
         pixel_format: PixelFormat::Nv12LimitedBt709,
-        ..Default::default()
     })
     .expect("create Vulkan encoder");
 

@@ -160,47 +160,26 @@ fn map_drm_fourcc(fourcc: u32) -> (vk::Format, u32) {
     }
 }
 
-fn select_best_device(requested: Option<i32>) -> Result<VulkanDeviceInfo> {
+/// Resolve the already-selected Vulkan physical-device index.
+///
+/// There is deliberately no scoring/auto-selection here: the whole pipeline has one
+/// GPU chosen by `waydeck_gpu::resolve_gpu`, and every stage must use its exact index.
+fn select_device(index: i32) -> Result<VulkanDeviceInfo> {
+    if index < 0 {
+        bail!("invalid pipeline Vulkan device index {index} (must be >= 0)");
+    }
     let devs = waydeck_gpu::probe_vulkan_devices()?;
-    if devs.is_empty() {
-        bail!("no Vulkan GPU detected");
-    }
-    if let Some(idx) = requested
-        && idx >= 0
-        && (idx as usize) < devs.len()
-    {
-        return Ok(devs[idx as usize].clone());
-    }
-
-    // Capability-driven fallback only. Explicit GPU/backend choice happens in
-    // `waydeck_gpu::resolve_gpu`; here we just pick the most capable Vulkan device.
-    let best = devs
-        .into_iter()
-        .max_by_key(|d| {
-            let mut score = 0i32;
-            if d.has_video_encode_h265 {
-                score += 100;
-            }
-            if d.has_video_encode_av1 {
-                score += 15;
-            }
-            if d.has_video_encode_h264 {
-                score += 5;
-            }
-            if d.has_dmabuf_import && d.has_drm_modifier && d.has_external_semaphore_fd {
-                score += 50;
-            }
-            if d.has_intra_refresh {
-                score += 20;
-            }
-            score
-        })
-        .unwrap();
-    Ok(best)
+    let Some(dev) = devs.get(index as usize) else {
+        bail!(
+            "pipeline Vulkan device index {index} out of range (detected {} Vulkan device(s))",
+            devs.len()
+        );
+    };
+    Ok(dev.clone())
 }
 
-pub fn query_drm_modifiers(requested_dev: Option<i32>, drm_fourcc: u32) -> Vec<u64> {
-    let Ok(chosen) = select_best_device(requested_dev) else {
+pub fn query_drm_modifiers(device_index: i32, drm_fourcc: u32) -> Vec<u64> {
+    let Ok(chosen) = select_device(device_index) else {
         return Vec::new();
     };
     let Ok(entry) = (unsafe { ash::Entry::load() }) else {
@@ -532,7 +511,15 @@ impl VulkanZeroCopyEncoder {
         bgra_to_yuv_spv: &[u8],
         linear_to_yuv_spv: &[u8],
     ) -> Result<Self> {
-        let chosen = select_best_device(cfg.vulkan_device_index)?;
+        let chosen = select_device(cfg.pipeline.vulkan_device_index)?;
+        if !chosen.matches_drm_node(&cfg.pipeline.drm_node) {
+            bail!(
+                "Vulkan 物理设备 {}（{}）与管线 DRM 节点 `{}` 不属于同一张 GPU：拒绝跨显卡零拷贝编码",
+                chosen.index,
+                chosen.name,
+                cfg.pipeline.drm_node
+            );
+        }
         let is_p010 = cfg.pixel_format.is_10bit();
         let color_mode = match cfg.pixel_format {
             PixelFormat::Nv12FullBt601 => 0,

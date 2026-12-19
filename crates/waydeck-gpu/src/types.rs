@@ -213,6 +213,19 @@ pub struct GpuDevice {
 }
 
 impl GpuDevice {
+    /// Whether this device exposes both a DRM render node and a Vulkan physical device.
+    ///
+    /// Waydeck's pipeline is single-GPU: the compositor's `linux-dmabuf` feedback/syncobj,
+    /// XWayland glamor, desktop capture format negotiation and the encoder all run on one
+    /// GPU. Devices missing either half cannot drive such a pipeline and must never be
+    /// mixed with another device (which would force cross-GPU DMA-BUF copies).
+    pub fn is_pipeline_ready(&self) -> bool {
+        self.drm_node
+            .as_deref()
+            .is_some_and(|n| !n.trim().is_empty())
+            && self.vulkan_device_index.is_some()
+    }
+
     pub fn backend(&self, backend: EncoderBackend) -> Option<&BackendCapability> {
         self.backends.iter().find(|b| b.backend == backend)
     }
@@ -230,4 +243,23 @@ impl GpuDevice {
             .map(|b| b.backend)
             .collect()
     }
+}
+
+/// The single GPU selected for the entire Waydeck streaming pipeline.
+///
+/// Architecture constraint: every stage — DRM compositor + `linux-dmabuf` feedback /
+/// syncobj, XWayland glamor (`DRI_PRIME`), desktop capture, Vulkan compute / DMA-BUF
+/// modifiers, and the hardware encoder (Vulkan Video or VAAPI) — must use this one pair
+/// of DRM render node + Vulkan physical-device index. No stage may independently select
+/// or auto-fallback to another GPU, because that would force cross-GPU DMA-BUF copies
+/// (or outright fail).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineGpu {
+    pub device_id: String,
+    pub name: String,
+    pub vendor: GpuVendor,
+    /// DRM render node on the selected GPU, e.g. `/dev/dri/renderD128`.
+    pub drm_node: String,
+    /// Vulkan physical-device index on the same GPU.
+    pub vulkan_device_index: i32,
 }

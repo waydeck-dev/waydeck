@@ -18,18 +18,19 @@ static BGRA_TO_P010_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bgra_
 static LINEAR_TO_NV12_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_to_nv12.spv"));
 static LINEAR_TO_P010_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linear_to_p010.spv"));
 
-pub use waydeck_gpu::{EncoderBackend, VulkanDeviceInfo, probe_vulkan_devices};
+pub use waydeck_gpu::{EncoderBackend, PipelineGpu, VulkanDeviceInfo, probe_vulkan_devices};
 
-pub fn query_vulkan_drm_modifiers(device_index: Option<i32>, drm_fourcc: u32) -> Vec<u64> {
+pub fn query_vulkan_drm_modifiers(device_index: i32, drm_fourcc: u32) -> Vec<u64> {
     vulkan::query_drm_modifiers(device_index, drm_fourcc)
 }
 
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
     pub backend: EncoderBackend,
-    pub vulkan_device_index: Option<i32>,
-    /// DRM render node resolved from the selected GPU (required by the VAAPI backend).
-    pub drm_device: String,
+    /// Single resolved GPU for the whole pipeline (compositor / capture / encoder).
+    /// Carrying one pair here makes mixing a Vulkan index from one GPU with another
+    /// GPU's DRM node unrepresentable.
+    pub pipeline: PipelineGpu,
     pub width: u32,
     pub height: u32,
     pub fps_num: u32,
@@ -37,23 +38,6 @@ pub struct EncoderConfig {
     pub bitrate_kbps: u32,
     pub codec: VideoCodec,
     pub pixel_format: PixelFormat,
-}
-
-impl Default for EncoderConfig {
-    fn default() -> Self {
-        Self {
-            backend: EncoderBackend::Vulkan,
-            vulkan_device_index: None,
-            drm_device: String::new(),
-            width: 2560,
-            height: 1664,
-            fps_num: 60,
-            fps_den: 1,
-            bitrate_kbps: 80_000,
-            codec: VideoCodec::Hevc,
-            pixel_format: PixelFormat::Nv12FullBt601,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,11 +117,13 @@ impl VideoEncoder {
                 })
             }
             EncoderBackend::Vaapi => {
-                if cfg.drm_device.trim().is_empty() {
-                    bail!("VAAPI encoder requires a resolved DRM render node (drm_device is empty)");
+                if cfg.pipeline.drm_node.trim().is_empty() {
+                    bail!(
+                        "VAAPI encoder requires the single pipeline GPU's DRM render node (drm_node is empty)"
+                    );
                 }
                 let mut err_buf = [0 as c_char; 512];
-                let c_dev = CString::new(cfg.drm_device.as_str())
+                let c_dev = CString::new(cfg.pipeline.drm_node.as_str())
                     .map_err(|_| anyhow!("invalid drm_device path"))?;
                 let c_cfg = ffi::PlVaapiEncoderConfig {
                     drm_device: c_dev.as_ptr(),
@@ -170,7 +156,7 @@ impl VideoEncoder {
                 let codec_name =
                     ffi::cptr_to_string(unsafe { ffi::pl_vaapi_enc_codec_name(ptr) });
                 Ok(Self {
-                    gpu_name: format!("VAAPI ({})", cfg.drm_device),
+                    gpu_name: format!("VAAPI ({})", cfg.pipeline.drm_node),
                     cfg,
                     inner: InnerEncoder::Vaapi(ptr),
                     codec_name,

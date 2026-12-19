@@ -235,6 +235,8 @@ pub struct ActiveGpuInfo {
     /// Default FFmpeg encoder label for this GPU/backend (e.g. `hevc_vulkan`).
     pub encoder_name: String,
     pub adapter_notes: String,
+    /// Waydeck always runs the whole pipeline on this one GPU (no cross-GPU copies).
+    pub single_gpu_pipeline: bool,
 }
 
 impl ActiveGpuInfo {
@@ -249,6 +251,7 @@ impl ActiveGpuInfo {
             vulkan_device_index: resolved.vulkan_device_index(),
             encoder_name: resolved.default_encoder_name(),
             adapter_notes: resolved.adapter_notes().to_owned(),
+            single_gpu_pipeline: resolved.device.is_pipeline_ready(),
         }
     }
 }
@@ -1452,6 +1455,19 @@ fn build_gpu_status_json(
             })
         })
         .collect();
+    let devices_json: Vec<serde_json::Value> = devices
+        .iter()
+        .map(|d| {
+            let mut v = serde_json::to_value(d).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "pipeline_ready".into(),
+                    serde_json::json!(d.is_pipeline_ready()),
+                );
+            }
+            v
+        })
+        .collect();
     serde_json::json!({
         "ok": true,
         "config_path": config_path,
@@ -1459,7 +1475,9 @@ fn build_gpu_status_json(
         "config_device_id": config_device_id,
         "pending_restart": pending_restart,
         "active": active,
-        "devices": devices,
+        "single_gpu_pipeline": true,
+        "pipeline_policy": "整个串流管线（合成器 / XWayland / DMA-BUF 零拷贝 / 桌面捕获 / 硬件编码）只使用所选的一张 GPU，禁止跨显卡拷贝；所选设备必须同时具备 DRM render node 与 Vulkan 物理设备。",
+        "devices": devices_json,
         "backends": backends,
     })
 }

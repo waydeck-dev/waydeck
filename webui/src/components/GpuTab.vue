@@ -158,6 +158,7 @@ const backendOptions = computed<BackendOption[]>(() => {
   const out: BackendOption[] = []
   for (const backend of order) {
     const caps = g.devices
+      .filter((d) => d.pipeline_ready !== false)
       .map((d) => {
         const cap = d.backends.find((b) => b.backend === backend)
         return cap ? { cap, device: d } : null
@@ -219,10 +220,13 @@ const optionStateClass = (opt: BackendOption) => {
 }
 
 const selectDevice = (id: string) => {
-  selectedDevice.value = id
-  if (id === 'auto') return
+  if (id === 'auto') {
+    selectedDevice.value = id
+    return
+  }
   const dev = props.gpu?.devices.find((d) => d.id === id)
-  if (!dev) return
+  if (!dev || dev.pipeline_ready === false) return
+  selectedDevice.value = id
   if (selectedBackend.value !== 'auto') {
     const cap = dev.backends.find((b) => b.backend === selectedBackend.value)
     if (!cap || !cap.usable || !cap.implemented) {
@@ -253,7 +257,7 @@ const onSave = () => {
       <h1 class="page-title">GPU 与编码器</h1>
       <p class="page-desc">
         抽象 AMD / NVIDIA / Intel 显卡与 Vulkan Video、VAAPI、NVENC、QSV 编码协议，
-        选择 Waydeck 串流编码使用的 GPU 与后端。
+        选择 Waydeck 串流编码使用的 GPU 与后端。整个管线只使用所选的一张显卡，禁止跨显卡拷贝。
       </p>
     </div>
     <div style="display: flex; gap: 8px; flex-wrap: wrap">
@@ -264,6 +268,19 @@ const onSave = () => {
   <div v-if="!gpu" class="panel empty-state">正在探测 GPU 与编码器能力…</div>
 
   <template v-else>
+    <div v-if="gpu.single_gpu_pipeline" class="gpu-policy-note">
+      <span class="gpu-state-tag ok">单 GPU 管线</span>
+      <div>
+        <strong>架构约束：整个管线只选择一张显卡</strong>
+        <div class="gpu-banner-sub">
+          {{
+            gpu.pipeline_policy ||
+            '合成器 / XWayland / DMA-BUF 零拷贝 / 桌面捕获 / 硬件编码共用同一张 GPU，禁止跨显卡拷贝；所选设备必须同时具备 DRM render node 与 Vulkan 物理设备。'
+          }}
+        </div>
+      </div>
+    </div>
+
     <div v-if="gpu.pending_restart" class="gpu-banner">
       <div>
         <strong>配置已保存，但尚未生效</strong>
@@ -363,8 +380,9 @@ const onSave = () => {
           :key="d.id"
           type="button"
           class="gpu-card"
-          :class="{ active: selectedDevice === d.id }"
-          :disabled="busy"
+          :class="{ active: selectedDevice === d.id, disabled: d.pipeline_ready === false }"
+          :disabled="busy || d.pipeline_ready === false"
+          :title="d.pipeline_ready === false ? '缺少 DRM render node 或 Vulkan 物理设备，无法用于单 GPU 管线' : undefined"
           @click="selectDevice(d.id)"
         >
           <div class="gpu-card-head">
@@ -378,6 +396,9 @@ const onSave = () => {
             <span class="gpu-badge mono">{{ d.drm_node || '无 DRM 节点' }}</span>
             <span v-if="d.vulkan_device_index !== null" class="gpu-badge mono">
               Vulkan #{{ d.vulkan_device_index }}
+            </span>
+            <span v-if="d.pipeline_ready === false" class="gpu-state-tag warn">
+              不可用于单 GPU 管线
             </span>
           </div>
           <div class="gpu-meta mono">

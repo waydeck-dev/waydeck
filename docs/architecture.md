@@ -74,6 +74,7 @@
 - 宿主机 `FFmpeg n9.1`（`libavutil 61.19`）已原生编译开启 `--enable-vulkan --enable-libdrm --enable-libopus`，支持 `AVVulkanFramesContext` 与 `hevc_vulkan`（含 `async_depth=1`、`tune=ull`、`usage=stream`、`content=rendered`、`rc_mode=cbr`）。
 - 我们用 Rust `ash` 通过 `VK_EXT_external_memory_dma_buf` + `VK_EXT_image_drm_modifier` 导入合成器 `DMA-BUF`，在 RX 9070 GRE 上执行轻量 Compute Shader 完成色彩空间与格式转换（`BGRA → NV12 420f` / `P010`），再通过 `AVVulkanFramesContext` 零拷贝交由 `hevc_vulkan` 编码，同时保留 `hevc_vaapi` 作为可切换后端。
 - 显卡与编码后端选择已抽离到 `waydeck-gpu` crate（DRM/Vulkan/VAAPI 能力探测、AMD / NVIDIA / Intel 厂商适配器、auto 或显式解析以及 `gpu.toml` 持久化），WebUI 提供「GPU 与编码器」配置页；默认仍以 AMD Vulkan Video 零拷贝为主路径，VAAPI 作为通用回退，NVIDIA 的 NVENC 与 Intel 的 QSV 已预留适配器与占位接口但尚未接入编码管线。
+- **单 GPU 管线约束（避免跨显卡拷贝）**：Waydeck 的一次串流 pipeline 只允许选择一张显卡。启动时 `waydeck-gpu` 解析出唯一的 `PipelineGpu`——同一张物理 GPU 的 DRM render node（如 `/dev/dri/renderD128`）与 Vulkan 物理设备索引——并强制同时具备这两半（缺任一者会被自动选择跳过、显式选择直接报错）。合成器 `linux-dmabuf` feedback / `linux-drm-syncobj`、XWayland `DRI_PRIME`、桌面捕获 PipeWire modifier 协商、`build_dmabuf_formats`、Vulkan Compute 零拷贝导入与 FFmpeg `*_vulkan` / VAAPI 编码器全部复用这一对值；`CompositorConfig`、`DesktopCaptureConfig`、`EncoderConfig` 直接携带 `PipelineGpu`，下层 Vulkan 设备选择不再做独立评分回退，且 Vulkan 设备会按 `VK_EXT_physical_device_drm` 的 major/minor 校验与 DRM 节点同卡。MCP 调试会话的 DRM 节点 + Vulkan 索引也会归一化校验，跨卡组合直接拒绝，避免游戏在一张卡渲染、编码器在另一张卡读取而退化为跨卡 DMA-BUF / CPU 拷贝。
 
 ### 3. 为什么把原版 Moonlight 作为第一优先级客户端？
 - **零分发与全平台开箱即用**：Moonlight 已覆盖 macOS、Windows、Linux、iOS / iPadOS、Android 与 Android TV / Apple TV，配对、解码、音频、键鼠/手柄、HDR 均由成熟客户端完成，Waydeck 无需维护独立客户端即可让所有设备直接开玩。

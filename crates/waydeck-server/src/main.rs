@@ -399,8 +399,14 @@ fn cmd_probe_gpu() -> Result<()> {
     println!("Detected {} GPU device(s) via DRM/Vulkan/VAAPI:", devs.len());
     for d in &devs {
         println!(
-            "  [{}] {} (vendor={} 0x{:04x}, device=0x{:04x}, discrete={})",
-            d.id, d.name, d.vendor.as_str(), d.vendor_id, d.device_id, d.is_discrete
+            "  [{}] {} (vendor={} 0x{:04x}, device=0x{:04x}, discrete={}, pipeline_ready={})",
+            d.id,
+            d.name,
+            d.vendor.as_str(),
+            d.vendor_id,
+            d.device_id,
+            d.is_discrete,
+            d.is_pipeline_ready()
         );
         println!(
             "      drm_node={} vulkan_index={} pci_bus={} pci_driver={} vulkan_driver={}",
@@ -432,17 +438,23 @@ fn cmd_probe_gpu() -> Result<()> {
         }
     }
     match resolve_gpu(&devs, &GpuConfig::default()) {
-        Ok(r) => println!(
-            "Auto selection -> {} ({}) | backend={} | encoder={} | drm={} | vk_index={:?}",
-            r.gpu_name(),
-            r.device.id,
-            r.backend.as_str(),
-            r.default_encoder_name(),
-            r.drm_device().unwrap_or("-"),
-            r.vulkan_device_index()
-        ),
+        Ok(r) => match r.pipeline_gpu() {
+            Ok(p) => println!(
+                "Auto selection -> {} ({}) | backend={} | encoder={} | drm={} | vk_index={}",
+                r.gpu_name(),
+                p.device_id,
+                r.backend.as_str(),
+                r.default_encoder_name(),
+                p.drm_node,
+                p.vulkan_device_index
+            ),
+            Err(e) => println!("Auto selection has no single-GPU pipeline: {e}"),
+        },
         Err(e) => println!("Auto selection failed: {e}"),
     }
+    println!(
+        "Single-GPU pipeline constraint: compositor / XWayland / DMA-BUF / encoder share one GPU (no cross-GPU copies); devices with pipeline_ready=false are rejected."
+    );
     println!(
         "/dev/dri render nodes: {}",
         std::fs::read_dir("/dev/dri")
@@ -490,6 +502,7 @@ fn cmd_benchmark(
     let gpu_cfg = build_gpu_config(GpuConfig::load(None), gpu, drm_device, vulkan_device, encoder);
     let devices = discover_devices();
     let resolved = resolve_gpu(&devices, &gpu_cfg)?;
+    let pipeline = resolved.pipeline_gpu()?;
     let codec_value: VideoCodec = codec.into();
     if !resolved.supports_codec(codec_value) {
         let supported: Vec<&str> = resolved
@@ -515,14 +528,12 @@ fn cmd_benchmark(
         resolved.ffmpeg_encoder(codec_value).unwrap_or("unknown")
     );
     println!(
-        "DRM / Vulkan : {} / vk_index={:?}",
-        resolved.drm_device().unwrap_or("-"),
-        resolved.vulkan_device_index()
+        "DRM / Vulkan : {} / vk_index={} (single GPU pipeline)",
+        pipeline.drm_node, pipeline.vulkan_device_index
     );
     let mut enc = VideoEncoder::new(EncoderConfig {
         backend: resolved.backend,
-        vulkan_device_index: resolved.vulkan_device_index(),
-        drm_device: resolved.drm_device().unwrap_or_default().to_owned(),
+        pipeline,
         width,
         height,
         fps_num: fps,
@@ -776,17 +787,13 @@ fn main() -> Result<()> {
                     from_vk.unwrap_or_else(waydeck_gpu::default_drm_device)
                 }
             };
+            let pair = waydeck_gpu::resolve_pipeline_pair(&drm_device, vulkan_device)?;
             run_stdio_mcp(StdioMcpOptions {
                 server_url: resolved_url,
                 standalone,
                 mcp_token: resolved_token,
                 apps_config,
-                debug_cfg: DebugEngineConfig {
-                    drm_device,
-                    vulkan_device_index: vulkan_device,
-                    default_enable_xwayland: !no_xwayland,
-                    disable_syncobj: false,
-                },
+                debug_cfg: DebugEngineConfig::from_pipeline(pair, !no_xwayland, false),
             })
         }
         Commands::Run {

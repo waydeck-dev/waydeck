@@ -78,8 +78,8 @@ fn encode_linear_udmabuf_1564x720() {
 
     let cfg = EncoderConfig {
         backend: EncoderBackend::Vulkan,
-        vulkan_device_index: None,
-        drm_device: "/dev/dri/renderD128".into(),
+        pipeline: waydeck_gpu::resolve_pipeline_pair("/dev/dri/renderD128", None)
+            .expect("single GPU pipeline for renderD128"),
         width,
         height,
         fps_num: 120,
