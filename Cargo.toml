@@ -37,3 +37,7 @@ waydeck-compat-moonlight = { path = "crates/waydeck-compat-moonlight" }
 # compositor thread and drops the active Moonlight stream.
 [patch.crates-io]
 wayland-backend = { path = "vendor/wayland-backend" }
+# Local fix for Smithay XWM `_NET_ACTIVE_WINDOW` being set to the root window instead of
+# the focused client window (see vendor/smithay/PATCHES.md). Wine marks fullscreen games
+# Iconic when the atom does not match their window, stalling games like Cyberpunk 2077.
+smithay = { path = "vendor/smithay" }

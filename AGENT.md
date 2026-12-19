@@ -47,7 +47,10 @@
 - **Arch `PKGBUILD` 必须 `!lto`**：`waydeck-aur/waydeck/PKGBUILD` 必须保留 `options=('!lto')`。`makepkg` 默认启用 GCC `-flto=auto`，会导致 `libwaydeck_native_bridges.a` 与 Rust `ld.lld` 链接失败（`undefined symbol: pl_avvk_*`）。
 - **程序与用户状态严格分离**：升级或打包钩子绝不能覆盖 `~/.config/waydeck/` 与 `~/.local/state/waydeck/`。重启服务优先用 `systemctl --user try-restart waydeck.service`，不要在 post-install 中强杀活跃串流会话。
 - **着色器与 C 桥接改动**：修改 `crates/waydeck-server/shaders/*.comp` 或 `csrc/*` 后必须重新执行 `cargo test` / `cargo build`，确认 `glslc` 与 `cc` 均能通过。
-- **`wayland-backend` 本地补丁**：`[patch.crates-io]` 将 `wayland-backend 0.3.17` 指向 `vendor/wayland-backend/`，修复服务端对象创建回调后 `map.with(...).unwrap()` 导致合成器线程 panic 的问题（见 `vendor/wayland-backend/PATCHES.md` 与 `docs/bugs/2026-12-18-steam-bigpicture-stream-exit-on-launch.md`）。升级该 crate 后需确认上游是否已包含同等修复，再决定是否移除补丁。
+- **本地 crate 补丁**：
+  - `vendor/wayland-backend/`：修复 `wayland-backend 0.3.17` 服务端对象创建回调后 `map.with(...).unwrap()` 导致合成器线程 panic 的问题（见 `vendor/wayland-backend/PATCHES.md` 与 `docs/bugs/2026-12-18-steam-bigpicture-stream-exit-on-launch.md`）。
+  - `vendor/smithay/`：修复 Smithay 0.7.0 XWM 在 FocusIn/FocusOut 时把 `_NET_ACTIVE_WINDOW` 写成根窗口而不是焦点客户端窗口的问题，否则 Wine 会把全屏游戏窗口标记为 Iconic 并停止出帧（2077 声音正常但串流 0 帧，见 `vendor/smithay/PATCHES.md` 与 `docs/bugs/2026-12-19-cyberpunk-2077-waydeck-stream-zero-frame.md`）。
+  - 升级对应 crate 后需确认上游是否已包含同等修复，再决定是否移除补丁。
 - **文档语言统一用中文**：`AGENT.md`、`docs/`（含 `docs/bugs/`）下的文档一律使用简体中文撰写；代码标识符、协议字段、原始日志与命令可保留英文。每篇 Bug 记录需包含现象、复现方式（如有）、排查过程、根因、修复方案与验证结果，并在 `docs/bugs/README.md` 中登记。对外英文入口 `README.md` 与 `README.zh.md` 保持双语对应；`docs/FEATURES.md` 与 `docs/FEATURES.zh.md` 均为中文内容，需同步更新。
 - **文档与实现一致**：`README.md`、`README.zh.md`、`docs/FEATURES.md` 与 `docs/FEATURES.zh.md` 只写已经实现并验证过的功能。
 
