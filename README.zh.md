@@ -18,12 +18,30 @@
 <table align="center">
   <tr>
     <td align="center" valign="bottom">
-      <img src="./docs/images/demo-iphone.jpg" height="290" alt="iPhone 全屏串流游戏画面">
+      <img src="./docs/images/demo-iphone.jpg" height="220" alt="iPhone 全屏串流游戏画面">
       <br><sub>iPhone — 原生比例全屏游戏串流实拍</sub>
     </td>
     <td align="center" valign="bottom">
-      <img src="./docs/images/demo-macbook.jpg" height="290" alt="MacBook Air 原生分辨率串流 Arch Linux KDE Plasma 桌面">
+      <img src="./docs/images/demo-macbook.jpg" height="220" alt="MacBook Air 原生分辨率串流 Arch Linux KDE Plasma 桌面">
       <br><sub>MacBook Air — 原生分辨率 Linux 桌面与游戏会话</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="./docs/images/demo-iphone-osd-desktop.png" height="220" alt="iPhone 串流桌面会话并显示浮动控制条">
+      <br><sub>iPhone — 串流中的桌面会话与浮动控制条</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="bottom">
+      <img src="./docs/images/demo-iphone-steam-gamepad.jpg" height="220" alt="iPhone 连接手柄，串流画面中显示 Steam 游戏库">
+      <br><sub>iPhone + 手柄 — 串流会话中的 Steam 游戏库</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="./docs/images/demo-iphone-cyberpunk-gamepad.jpg" height="220" alt="iPhone 连接手柄，通过 Moonlight 全屏运行赛博朋克 2077">
+      <br><sub>iPhone + 手柄 — 通过 Moonlight 全屏运行《赛博朋克 2077》</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="./docs/images/demo-osd-control-panel.jpg" height="220" alt="游戏中显示 Waydeck 串流控制侧栏，可实时调节串流参数">
+      <br><sub>OSD 控制 — 游戏中通过独立侧栏实时调节串流参数，并可开启屏幕顶部精简信息浮窗</sub>
     </td>
   </tr>
 </table>

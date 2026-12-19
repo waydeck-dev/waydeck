@@ -18,12 +18,30 @@
 <table align="center">
   <tr>
     <td align="center" valign="bottom">
-      <img src="./docs/images/demo-iphone.jpg" height="290" alt="Streaming Genshin Impact full screen on iPhone">
+      <img src="./docs/images/demo-iphone.jpg" height="220" alt="Streaming Genshin Impact full screen on iPhone">
       <br><sub>iPhone — full-screen game streaming at native aspect ratio</sub>
     </td>
     <td align="center" valign="bottom">
-      <img src="./docs/images/demo-macbook.jpg" height="290" alt="Streaming Arch Linux KDE Plasma desktop on MacBook Air">
+      <img src="./docs/images/demo-macbook.jpg" height="220" alt="Streaming Arch Linux KDE Plasma desktop on MacBook Air">
       <br><sub>MacBook Air — native-resolution Linux desktop &amp; gaming session</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="./docs/images/demo-iphone-osd-desktop.png" height="220" alt="iPhone streaming a desktop session with the floating control overlay visible">
+      <br><sub>iPhone — streamed desktop session with the floating control overlay</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="bottom">
+      <img src="./docs/images/demo-iphone-steam-gamepad.jpg" height="220" alt="iPhone with a gamepad showing a Steam game library in the streamed session">
+      <br><sub>iPhone + gamepad — Steam game library in the streamed session</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="./docs/images/demo-iphone-cyberpunk-gamepad.jpg" height="220" alt="iPhone with a gamepad running Cyberpunk 2077 full screen over Moonlight">
+      <br><sub>iPhone + gamepad — Cyberpunk 2077 full-screen over Moonlight</sub>
+    </td>
+    <td align="center" valign="bottom">
+      <img src="./docs/images/demo-osd-control-panel.jpg" height="220" alt="In-game Waydeck OSD control panel for live streaming settings">
+      <br><sub>OSD panel — live strategy, resolution and virtual keyboard controls, plus an optional compact top HUD</sub>
     </td>
   </tr>
 </table>
