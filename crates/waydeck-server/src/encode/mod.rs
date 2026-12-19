@@ -389,6 +389,32 @@ impl VideoEncoder {
         Ok(pkt_opt.map(|p| self.finalize_packet(frame_id, render_done_us, p)))
     }
 
+    /// Variant of [`Self::encode_dmabuf`] that runs `on_source_ready` once the GPU has
+    /// finished reading the source DMA-BUF, before the hardware encoder's packet returns.
+    /// Used to release the captured Wayland buffer early so the game can render ahead while
+    /// the encoder and transport finish the frame.
+    pub fn encode_dmabuf_with_source_ready<F: FnOnce()>(
+        &mut self,
+        frame_id: u32,
+        dmabuf: &DmabufDescriptor,
+        render_done_us: u64,
+        force_idr: bool,
+        on_source_ready: F,
+    ) -> Result<Option<EncodedVideoFrame>> {
+        let pkt_opt = match &mut self.inner {
+            InnerEncoder::Vulkan(vk) => vk.encode_dmabuf_with_source_ready(
+                dmabuf,
+                render_done_us as i64,
+                force_idr,
+                on_source_ready,
+            )?,
+            InnerEncoder::Vaapi(_) => {
+                bail!("DMA-BUF direct compute import requires the Vulkan encoder backend");
+            }
+        };
+        Ok(pkt_opt.map(|p| self.finalize_packet(frame_id, render_done_us, p)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode_shm(
         &mut self,

@@ -1886,13 +1886,30 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                 }
                                 push_osd_overlay(&osd, enc, &mut last_sent_overlay_rev);
                                 let enc_t0 = now_us();
-                                let res =
-                                    enc.encode_dmabuf(frame_id, &desc, committed_us, force_idr);
+                                let mut release_token = Some(release_token);
+                                let res = enc.encode_dmabuf_with_source_ready(
+                                    frame_id,
+                                    &desc,
+                                    committed_us,
+                                    force_idr,
+                                    || {
+                                        // Release Direct Scanout wl_buffer + explicit sync
+                                        // release_point AND deliver frame/presentation callbacks
+                                        // as soon as the GPU conversion has consumed the source,
+                                        // before VCN encode + network send, so the game can render
+                                        // its next frame concurrently.
+                                        if let Some(token) = release_token.take() {
+                                            comp.release_dmabuf_and_signal(token, pres_ms);
+                                        }
+                                    },
+                                );
                                 stat_enc_call_us = stat_enc_call_us
                                     .saturating_add(now_us().saturating_sub(enc_t0));
-                                // Release Direct Scanout wl_buffer + explicit sync release_point AND
-                                // deliver frame/presentation callbacks in the same Wayland flush!
-                                comp.release_dmabuf_and_signal(release_token, pres_ms);
+                                // Fallback: ensure the buffer is released even if the encoder
+                                // failed before reaching the source-ready callback.
+                                if let Some(token) = release_token {
+                                    comp.release_dmabuf_and_signal(token, pres_ms);
+                                }
                                 match res {
                                     Ok(opt) => opt,
                                     Err(e) => {

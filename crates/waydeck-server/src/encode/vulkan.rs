@@ -1530,11 +1530,37 @@ impl VulkanZeroCopyEncoder {
         pts_us: i64,
         force_idr: bool,
     ) -> Result<Option<ffi::PlEncodedPacket>> {
+        self.encode_dmabuf_impl(dmabuf, pts_us, force_idr, || {})
+    }
+
+    /// Like [`Self::encode_dmabuf`], but invokes `on_source_ready` as soon as the GPU has
+    /// finished reading the source DMA-BUF (i.e. the producer's acquire fence was waited and
+    /// the BGRA->YUV conversion completed), before the video encoder finishes its packet.
+    /// Callers use this to release the producer's `wl_buffer` and send frame callbacks early,
+    /// so the next game frame can render while the encoder + network send run.
+    pub fn encode_dmabuf_with_source_ready<F: FnOnce()>(
+        &mut self,
+        dmabuf: &DmabufDescriptor,
+        pts_us: i64,
+        force_idr: bool,
+        on_source_ready: F,
+    ) -> Result<Option<ffi::PlEncodedPacket>> {
+        self.encode_dmabuf_impl(dmabuf, pts_us, force_idr, on_source_ready)
+    }
+
+    fn encode_dmabuf_impl<F: FnOnce()>(
+        &mut self,
+        dmabuf: &DmabufDescriptor,
+        pts_us: i64,
+        force_idr: bool,
+        on_source_ready: F,
+    ) -> Result<Option<ffi::PlEncodedPacket>> {
         if dmabuf.num_planes == 0 || dmabuf.num_planes > 4 {
             bail!("invalid DMA-BUF plane count {}", dmabuf.num_planes);
         }
         self.prepare_overlay()?;
         let t0 = Instant::now();
+        let mut on_source_ready = Some(on_source_ready);
         let (src_fmt, swizzle_mode) = map_drm_fourcc(dmabuf.drm_fourcc);
         // DRM_FORMAT_MOD_LINEAR == 0 and DRM_FORMAT_MOD_INVALID means "no explicit modifier".
         // Linear buffers (often emitted by XWayland/Wine after an output resize) go through
@@ -1894,6 +1920,17 @@ impl VulkanZeroCopyEncoder {
             sub_res?;
             self.finish_overlay_upload();
             let compute_us = t0.elapsed().as_micros() as u64;
+            // Finish the conversion (which also waited on the producer's acquire sync point)
+            // before handing the source buffer back to its producer. The encoder reads the
+            // converted P010/NV12 image, not the source dmabuf, so releasing now is safe and
+            // lets the game render its next frame while VCN encode + network send proceed.
+            let _ = unsafe {
+                self.device
+                    .wait_for_fences(&[self.compute_fence], true, 2_000_000_000)
+            };
+            if let Some(cb) = on_source_ready.take() {
+                cb();
+            }
 
             let mut pkt = ffi::PlEncodedPacket::default();
             let rc = unsafe {
@@ -1907,10 +1944,6 @@ impl VulkanZeroCopyEncoder {
                     err_buf.as_mut_ptr(),
                     err_buf.len(),
                 )
-            };
-            let _ = unsafe {
-                self.device
-                    .wait_for_fences(&[self.compute_fence], true, 2_000_000_000)
             };
             if rc < 0 {
                 bail!(
