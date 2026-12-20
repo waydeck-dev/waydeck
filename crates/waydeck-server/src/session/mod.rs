@@ -2531,8 +2531,14 @@ fn plan_moonlight_budget(
         }
     }
 
-    let capacity_kbps = data_packets as f64 * data_per_pkt as f64 * 8.0 * fps / 1000.0;
-    let video_kbps = ((capacity_kbps * 0.90).round() as u32).clamp(500, total_kbps.max(500));
+    // Derive encoder video bitrate from continuous net payload capacity (accounting for
+    // RTP/NV header overhead and effective FEC ratio) with a 5% pacing/RC headroom, rather
+    // than compounding a whole-packet `floor()` truncation with another 10% cut (which at
+    // 120 fps / 10 Mbps slashes the video target down to ~5.9 Mbps).
+    let payload_efficiency = data_per_pkt as f64 / wire_per_pkt as f64;
+    let fec_divisor = 1.0 + (fec_pct as f64 / 100.0);
+    let continuous_video_kbps = (available_bps / 1000.0) * payload_efficiency / fec_divisor * 0.95;
+    let video_kbps = (continuous_video_kbps.round() as u32).clamp(500, total_kbps.max(500));
     MoonlightBudget {
         video_kbps,
         fec_pct,
@@ -2739,6 +2745,27 @@ mod tests {
         assert!(budget.parity_packets > 0);
         assert!(planned_wire_kbps(budget, 100_000, 128, 60.0) <= 100_000.0);
         assert!(budget.video_kbps > 60_000);
+    }
+
+    #[test]
+    fn moonlight_budget_10mbps_and_20mbps_at_120fps_avoid_excessive_underutilization() {
+        let at_10m = plan_moonlight_budget(10_000, 256, 120.0, 1392, 20);
+        assert_eq!(at_10m.fec_pct, 20);
+        assert!(
+            at_10m.video_kbps >= 6_800 && at_10m.video_kbps <= 7_800,
+            "10 Mbps @ 120fps with 20% FEC should yield ~7 Mbps video, got {}",
+            at_10m.video_kbps
+        );
+        assert!(planned_wire_kbps(at_10m, 10_000, 256, 120.0) <= 10_000.0);
+
+        let at_20m = plan_moonlight_budget(20_000, 256, 120.0, 1392, 20);
+        assert_eq!(at_20m.fec_pct, 20);
+        assert!(
+            at_20m.video_kbps >= 14_000 && at_20m.video_kbps <= 16_000,
+            "20 Mbps @ 120fps with 20% FEC should yield ~14.7 Mbps video, got {}",
+            at_20m.video_kbps
+        );
+        assert!(planned_wire_kbps(at_20m, 20_000, 256, 120.0) <= 20_000.0);
     }
 
     #[test]

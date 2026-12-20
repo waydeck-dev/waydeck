@@ -1,9 +1,9 @@
 pub mod color_management;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -638,10 +638,121 @@ struct StoredDmabuf {
     dmabuf: Dmabuf,
     buffer: WlBuffer,
     acquire_point: Option<DrmSyncPoint>,
+    /// Cached sync_file exported from `acquire_point` so we can poll GPU readiness without
+    /// repeating ioctls, then hand the fd directly to the Vulkan encoder.
+    acquire_sync_fd: Option<OwnedFd>,
     release_point: Option<DrmSyncPoint>,
     color_space: SurfaceColorSpace,
     hdr_metadata: Option<HdrMetadata>,
     committed_us: u64,
+}
+
+fn sync_fd_is_signaled(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
+impl StoredDmabuf {
+    fn ensure_sync_fd(&mut self) -> Option<RawFd> {
+        if self.acquire_sync_fd.is_none()
+            && let Some(ref ap) = self.acquire_point
+            && let Ok(fd) = ap.export_sync_file()
+        {
+            self.acquire_sync_fd = Some(fd);
+        }
+        self.acquire_sync_fd.as_ref().map(|f| f.as_raw_fd())
+    }
+
+    /// Returns true when the producer's GPU work for this DMA-BUF has already completed
+    /// (or no explicit sync acquire point was attached), so reading it will not stall.
+    fn is_ready(&mut self) -> bool {
+        if self.acquire_point.is_none() {
+            return true;
+        }
+        match self.ensure_sync_fd() {
+            Some(fd) => sync_fd_is_signaled(fd),
+            None => false,
+        }
+    }
+
+    fn take_sync_fd(&mut self) -> Option<OwnedFd> {
+        let _ = self.ensure_sync_fd();
+        self.acquire_sync_fd.take()
+    }
+}
+
+/// Maximum number of unconsumed DMA-BUF commits held by the compositor.
+/// Keeping up to 2 pending frames preserves an in-flight frame that is already halfway
+/// through GPU rendering when a 2-frame-in-flight game commits the next frame, avoiding
+/// a 1:2 half-rate stall loop while staying friendly to 3-buffer swapchains.
+const MAX_PENDING_DMABUFS: usize = 2;
+
+/// Pushes a newly committed DMA-BUF into the bounded FIFO queue, compacting superseded
+/// already-ready frames and invoking `on_drop` for any evicted buffers so their Wayland
+/// leases are released immediately.
+fn push_pending_dmabuf<T>(
+    queue: &mut VecDeque<T>,
+    frame: T,
+    max_len: usize,
+    mut is_ready: impl FnMut(&mut T) -> bool,
+    mut on_drop: impl FnMut(T),
+) {
+    // Compact multiple already-signaled frames down to the newest ready one before pushing,
+    // so fast producers (e.g. 300+ fps menus) never hoard stale ready buffers.
+    let mut last_ready_idx = None;
+    for (idx, item) in queue.iter_mut().enumerate() {
+        if is_ready(item) {
+            last_ready_idx = Some(idx);
+        }
+    }
+    if let Some(keep_idx) = last_ready_idx {
+        for _ in 0..keep_idx {
+            if let Some(stale) = queue.pop_front() {
+                on_drop(stale);
+            }
+        }
+    }
+
+    queue.push_back(frame);
+    while queue.len() > max_len.max(1) {
+        if let Some(evicted) = queue.pop_front() {
+            on_drop(evicted);
+        }
+    }
+}
+
+/// Pops the best DMA-BUF to encode next:
+/// - If one or more queued frames have already finished GPU rendering (`is_ready`), drop
+///   all older frames and return the newest ready frame (0 ms fence wait, zero stale lag).
+/// - Otherwise, return the oldest pending frame (FIFO) so the encoder waits only for the
+///   frame closest to completion instead of stalling for 2x GPU frame time on the tail.
+fn pop_next_dmabuf<T>(
+    queue: &mut VecDeque<T>,
+    mut is_ready: impl FnMut(&mut T) -> bool,
+    mut on_drop: impl FnMut(T),
+) -> Option<T> {
+    if queue.is_empty() {
+        return None;
+    }
+    let mut last_ready_idx = None;
+    for (idx, item) in queue.iter_mut().enumerate() {
+        if is_ready(item) {
+            last_ready_idx = Some(idx);
+        }
+    }
+    if let Some(ready_idx) = last_ready_idx {
+        for _ in 0..ready_idx {
+            if let Some(stale) = queue.pop_front() {
+                on_drop(stale);
+            }
+        }
+    }
+    queue.pop_front()
 }
 
 struct StoredShm {
@@ -1168,8 +1279,14 @@ struct CompositorStateInner {
     /// aspect-fit letterboxing when mapping pointer coordinates into standalone game windows.
     active_frame_size: Option<(u32, u32)>,
 
-    /// Most recently committed frame from the active surface.
-    latest_frame: Option<LatestSurfaceFrame>,
+    /// Bounded FIFO queue of unconsumed DMA-BUF commits from the active surface.
+    /// Ordering oldest→newest lets `capture_latest_frame` prefer the newest already-ready
+    /// frame (0 ms wait) and otherwise pick the oldest in-flight frame (closest to GPU
+    /// completion), eliminating the 1:2 half-rate stall under 2-frame-in-flight GPU loads.
+    pending_dmabufs: VecDeque<StoredDmabuf>,
+    /// Most recently committed unconsumed SHM frame from the active surface (mutually
+    /// exclusive with `pending_dmabufs`).
+    latest_shm: Option<StoredShm>,
     /// Cached last SHM frame (bound to its owning `WlSurface`) so cursor motion over a static
     /// Wayland SHM window (e.g. Lutris) re-emits immediately with the updated GPU cursor,
     /// without ever bleeding into a different window (KDE Desktop / Steam DMA-BUF)!
@@ -1234,13 +1351,14 @@ impl CompositorStateInner {
     }
 
     fn drop_pending_frames(&mut self) {
-        if let Some(LatestSurfaceFrame::Dmabuf(old)) = self.latest_frame.take() {
+        while let Some(old) = self.pending_dmabufs.pop_front() {
             InflightDmabufLease {
                 buffer: old.buffer,
                 release_point: old.release_point,
             }
             .release();
         }
+        self.latest_shm = None;
         self.last_shm = None;
         self.cursor_dirty = false;
     }
@@ -1774,7 +1892,23 @@ impl CompositorStateInner {
     fn capture_latest_frame(&mut self) -> Option<CapturedFrame> {
         // Re-evaluate pointer constraint state every frame so unlocking a pointer restores cursor visibility immediately.
         self.sync_cursor_shared();
-        let frame = match self.latest_frame.take() {
+        let frame = if let Some(dmabuf) = pop_next_dmabuf(
+            &mut self.pending_dmabufs,
+            |d| d.is_ready(),
+            |stale| {
+                InflightDmabufLease {
+                    buffer: stale.buffer,
+                    release_point: stale.release_point,
+                }
+                .release();
+            },
+        ) {
+            Some(LatestSurfaceFrame::Dmabuf(dmabuf))
+        } else {
+            self.latest_shm.take().map(LatestSurfaceFrame::Shm)
+        };
+
+        let frame = match frame {
             Some(f) => f,
             None => {
                 if self.cursor_dirty
@@ -1805,7 +1939,7 @@ impl CompositorStateInner {
         };
         self.cursor_dirty = false;
         match frame {
-            LatestSurfaceFrame::Dmabuf(stored) => {
+            LatestSurfaceFrame::Dmabuf(mut stored) => {
                 // Active surface is delivering GPU DMA-BUF frames; discard any previous SHM cache
                 // so a stale SHM window (e.g. Lutris) can never flash on cursor movement.
                 self.last_shm = None;
@@ -1835,10 +1969,7 @@ impl CompositorStateInner {
                     strides[i] = stored.dmabuf.strides().nth(i).unwrap_or(0);
                 }
 
-                let sync_fd = stored
-                    .acquire_point
-                    .as_ref()
-                    .and_then(|ap| ap.export_sync_file().ok());
+                let sync_fd = stored.take_sync_fd();
 
                 let token = self.next_lease_token;
                 self.next_lease_token = self.next_lease_token.wrapping_add(1).max(1);
@@ -2480,6 +2611,7 @@ impl CompositorHandler for CompositorStateInner {
                             dmabuf: dmabuf_cloned,
                             buffer: buf,
                             acquire_point,
+                            acquire_sync_fd: None,
                             release_point,
                             color_space: color_state.color_space,
                             hdr_metadata: color_state.hdr_metadata,
@@ -2607,13 +2739,33 @@ impl CompositorHandler for CompositorStateInner {
                     self.last_color_space = Some(format!("{:?}", s.color_space));
                 }
             }
-            // If a previous unconsumed Direct Scanout DMA-BUF is overwritten before tick, release it cleanly!
-            if let Some(LatestSurfaceFrame::Dmabuf(old)) = self.latest_frame.replace(new_frame) {
-                InflightDmabufLease {
-                    buffer: old.buffer,
-                    release_point: old.release_point,
+            match new_frame {
+                LatestSurfaceFrame::Dmabuf(dmabuf) => {
+                    self.latest_shm = None;
+                    push_pending_dmabuf(
+                        &mut self.pending_dmabufs,
+                        dmabuf,
+                        MAX_PENDING_DMABUFS,
+                        |d| d.is_ready(),
+                        |evicted| {
+                            InflightDmabufLease {
+                                buffer: evicted.buffer,
+                                release_point: evicted.release_point,
+                            }
+                            .release();
+                        },
+                    );
                 }
-                .release();
+                LatestSurfaceFrame::Shm(shm) => {
+                    while let Some(old) = self.pending_dmabufs.pop_front() {
+                        InflightDmabufLease {
+                            buffer: old.buffer,
+                            release_point: old.release_point,
+                        }
+                        .release();
+                    }
+                    self.latest_shm = Some(shm);
+                }
             }
             let _ = self.frame_notify_tx.try_send(());
         }
@@ -3301,7 +3453,8 @@ fn run_compositor_loop(
         surface_activity: HashMap::new(),
         active_surface_committed: false,
         active_frame_size: None,
-        latest_frame: None,
+        pending_dmabufs: VecDeque::new(),
+        latest_shm: None,
         last_shm: None,
         next_lease_token: 1,
         inflight_leases: HashMap::new(),
@@ -3508,13 +3661,7 @@ fn run_compositor_loop(
     for (_, lease) in state.inflight_leases.drain() {
         lease.release();
     }
-    if let Some(LatestSurfaceFrame::Dmabuf(d)) = state.latest_frame.take() {
-        InflightDmabufLease {
-            buffer: d.buffer,
-            release_point: d.release_point,
-        }
-        .release();
-    }
+    state.drop_pending_frames();
 
     drop(event_loop);
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
@@ -3717,5 +3864,74 @@ mod tests {
         let p = Point::from((420.5, 910.25));
         assert_eq!(map_output_to_surface(p, (2560, 1664), (2560, 1664)), p);
         assert_eq!(map_surface_to_output(p, (2560, 1664), (2560, 1664)), p);
+    }
+
+    #[test]
+    fn sync_fd_poll_distinguishes_pending_and_signaled_fds() {
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (fds[0], fds[1]);
+        assert!(!sync_fd_is_signaled(rfd));
+        let byte: u8 = 1;
+        assert_eq!(
+            unsafe { libc::write(wfd, (&byte as *const u8).cast(), 1) },
+            1
+        );
+        assert!(sync_fd_is_signaled(rfd));
+        unsafe {
+            libc::close(rfd);
+            libc::close(wfd);
+        }
+    }
+
+    #[test]
+    fn pending_dmabuf_queue_pops_oldest_in_flight_frame_fifo() {
+        // 2-frame-in-flight heavy scene: neither F1 nor F2 has signaled yet.
+        // FIFO must pop F1 (closest to completion) and keep F2, avoiding 1:2 half-rate drops.
+        let mut q: VecDeque<(u32, bool)> = VecDeque::new();
+        let mut dropped = Vec::new();
+        push_pending_dmabuf(&mut q, (1, false), 2, |f| f.1, |f| dropped.push(f.0));
+        push_pending_dmabuf(&mut q, (2, false), 2, |f| f.1, |f| dropped.push(f.0));
+        assert!(dropped.is_empty());
+        assert_eq!(
+            pop_next_dmabuf(&mut q, |f| f.1, |f| dropped.push(f.0)),
+            Some((1, false))
+        );
+        assert_eq!(
+            pop_next_dmabuf(&mut q, |f| f.1, |f| dropped.push(f.0)),
+            Some((2, false))
+        );
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn pending_dmabuf_queue_prefers_newest_ready_frame_and_drops_stale() {
+        // Fast menu scene: F1 and F2 are already signaled, F3 is still rendering.
+        // Push compacts F1; pop returns F2 (0 ms wait) and leaves F3 queued.
+        let mut q: VecDeque<(u32, bool)> = VecDeque::new();
+        let mut dropped = Vec::new();
+        push_pending_dmabuf(&mut q, (1, true), 2, |f| f.1, |f| dropped.push(f.0));
+        push_pending_dmabuf(&mut q, (2, true), 2, |f| f.1, |f| dropped.push(f.0));
+        push_pending_dmabuf(&mut q, (3, false), 2, |f| f.1, |f| dropped.push(f.0));
+        assert_eq!(dropped, vec![1]);
+        assert_eq!(
+            pop_next_dmabuf(&mut q, |f| f.1, |f| dropped.push(f.0)),
+            Some((2, true))
+        );
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0], (3, false));
+    }
+
+    #[test]
+    fn pending_dmabuf_queue_bounds_unready_depth() {
+        let mut q: VecDeque<(u32, bool)> = VecDeque::new();
+        let mut dropped = Vec::new();
+        push_pending_dmabuf(&mut q, (1, false), 2, |f| f.1, |f| dropped.push(f.0));
+        push_pending_dmabuf(&mut q, (2, false), 2, |f| f.1, |f| dropped.push(f.0));
+        push_pending_dmabuf(&mut q, (3, false), 2, |f| f.1, |f| dropped.push(f.0));
+        assert_eq!(dropped, vec![1]);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].0, 2);
+        assert_eq!(q[1].0, 3);
     }
 }
