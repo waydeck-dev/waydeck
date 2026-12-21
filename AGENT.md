@@ -68,4 +68,4 @@
 1. 更新 `Cargo.toml` 中的 `[workspace.package].version` 与 `webui/package.json` 的 `"version"`（并刷新 `Cargo.lock`）。
 2. **每个 `v<版本>` 发布都必须编写独立的发布说明文档**，放在 `.github/release-notes/v<版本>.md`（例如 `.github/release-notes/v0.2.0.md`）——`.github/workflows/release.yml` 会自动把该文件作为 GitHub Release 正文。沿用 `v0.1.0.md` 与 `v0.2.0.md` 的中英双语格式（英文在前，中文在后）。
 3. 更新 `waydeck-aur/waydeck/PKGBUILD` 中的 `pkgver`，重新生成 `.SRCINFO`（`makepkg --printsrcinfo > .SRCINFO`），提交并推送 `waydeck-aur`。
-4. 提交并推送 `waydeck` 的 `main` 分支，然后创建并推送 `v<版本>` 标签以触发 `.github/workflows/release.yml`（生成 `.tar.gz`、`.deb`、`.rpm`、`.pkg.tar.zst`）。
+4. 提交并推送 `waydeck` 的 `main` 分支，然后创建并推送 `v<版本>` 标签。注意：`.github/workflows/release.yml` 仅对功能版本标签（`v[0-9]*.[0-9]*.0`）自动触发构建（生成 `.tar.gz`、`.deb`、`.rpm`、`.pkg.tar.zst`），补丁版本（`v0.x.y`，`y > 0`）不自动触发构建，如需构建可手动 `workflow_dispatch`。

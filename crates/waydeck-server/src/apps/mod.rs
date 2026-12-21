@@ -651,13 +651,35 @@ pub struct GamepadAudioIsolationGuard {
 
 impl Drop for GamepadAudioIsolationGuard {
     fn drop(&mut self) {
-        restore_gamepad_audio_cards(&self.saved_cards);
-        let _ = std::fs::remove_file(isolated_audio_cards_state_path());
+        let failed = restore_gamepad_audio_cards(&self.saved_cards);
+        persist_pending_audio_cards(&failed);
     }
 }
 
 fn isolated_audio_cards_state_path() -> PathBuf {
     default_state_dir().join("isolated-audio-cards.json")
+}
+
+fn read_pending_audio_cards() -> Vec<SavedAudioCardProfile> {
+    let path = isolated_audio_cards_state_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<SavedAudioCardProfile>>(&raw).unwrap_or_default()
+}
+
+fn persist_pending_audio_cards(cards: &[SavedAudioCardProfile]) {
+    let path = isolated_audio_cards_state_path();
+    if cards.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(serialized) = serde_json::to_string(cards) {
+        let _ = std::fs::write(&path, serialized);
+    }
 }
 
 fn set_pactl_card_profile(card_name: &str, profile: &str) -> bool {
@@ -671,7 +693,10 @@ fn set_pactl_card_profile(card_name: &str, profile: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn restore_gamepad_audio_cards(cards: &[SavedAudioCardProfile]) {
+/// Restore saved card profiles and return any entries that failed to restore
+/// (e.g. controller temporarily unplugged) so callers can keep retrying them.
+fn restore_gamepad_audio_cards(cards: &[SavedAudioCardProfile]) -> Vec<SavedAudioCardProfile> {
+    let mut failed = Vec::new();
     for card in cards {
         if set_pactl_card_profile(&card.card_name, &card.previous_profile) {
             info!(
@@ -683,25 +708,23 @@ fn restore_gamepad_audio_cards(cards: &[SavedAudioCardProfile]) {
             warn!(
                 card = %card.card_name,
                 profile = %card.previous_profile,
-                "failed restoring host gamepad PipeWire/PulseAudio card profile"
+                "failed restoring host gamepad PipeWire/PulseAudio card profile; will retry later"
             );
+            failed.push(card.clone());
         }
     }
+    failed
 }
 
 /// Restore any host gamepad PipeWire/PulseAudio card profiles left disabled by a prior crash.
+/// Entries that still cannot be restored (e.g. device not currently plugged in) are retained.
 pub fn restore_leftover_gamepad_audio_cards() {
-    let path = isolated_audio_cards_state_path();
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let cards = read_pending_audio_cards();
+    if cards.is_empty() || !is_executable_available("pactl") {
         return;
-    };
-    if let Ok(cards) = serde_json::from_str::<Vec<SavedAudioCardProfile>>(&raw)
-        && !cards.is_empty()
-        && is_executable_available("pactl")
-    {
-        restore_gamepad_audio_cards(&cards);
     }
-    let _ = std::fs::remove_file(&path);
+    let failed = restore_gamepad_audio_cards(&cards);
+    persist_pending_audio_cards(&failed);
 }
 
 fn parse_hex_u16(s: &str) -> Option<u16> {
@@ -801,9 +824,18 @@ pub fn isolate_host_gamepad_audio_cards(
         return None;
     }
 
-    let state_dir = default_state_dir();
-    let _ = std::fs::create_dir_all(&state_dir);
+    // Preserve any prior pending entries so an interrupted session never loses the original profile.
+    let mut pending = read_pending_audio_cards();
+    for card in &candidates {
+        if !pending.iter().any(|p| p.card_name == card.card_name) {
+            pending.push(card.clone());
+        }
+    }
+    // Persist BEFORE flipping profiles to `off` so a crash mid-switch can still restore them.
+    persist_pending_audio_cards(&pending);
+
     let mut disabled = Vec::new();
+    let mut kept_pending = read_pending_audio_cards();
     for card in candidates {
         if set_pactl_card_profile(&card.card_name, "off") {
             info!(
@@ -817,14 +849,14 @@ pub fn isolate_host_gamepad_audio_cards(
                 card = %card.card_name,
                 "failed disabling host gamepad PipeWire/PulseAudio card"
             );
+            kept_pending.retain(|p| p.card_name != card.card_name);
         }
     }
     if disabled.is_empty() {
+        persist_pending_audio_cards(&kept_pending);
         return None;
     }
-    if let Ok(serialized) = serde_json::to_string(&disabled) {
-        let _ = std::fs::write(isolated_audio_cards_state_path(), serialized);
-    }
+    persist_pending_audio_cards(&kept_pending);
     Some(GamepadAudioIsolationGuard {
         saved_cards: disabled,
     })
@@ -1282,10 +1314,7 @@ pub fn spawn_isolated_app(spec: &AppSpawnSpec<'_>) -> Result<SpawnedApp> {
         cmd.env_remove("DISPLAY");
     }
     if let Some(sink) = spec.pipewire_sink {
-        cmd.env("PULSE_SINK", sink);
-        cmd.env("PIPEWIRE_NODE", sink);
-        cmd.env("SDL_AUDIODRIVER", "pulseaudio");
-        cmd.env("PULSE_PROP_node.dont_reconnect", "true");
+        apply_isolated_audio_env(&mut cmd, sink);
     }
     cmd.env("XDG_SESSION_TYPE", "wayland");
     cmd.env("XDG_CURRENT_DESKTOP", "Waydeck");
@@ -1335,23 +1364,88 @@ pub fn spawn_isolated_app(spec: &AppSpawnSpec<'_>) -> Result<SpawnedApp> {
     })
 }
 
-/// Terminate a child process and its entire process group cleanly (`SIGTERM` -> poll -> `SIGKILL`).
+/// Route a streamed app's audio to `sink` without polluting the host's
+/// WirePlumber / `module-stream-restore` state for the same game executable.
+pub(crate) fn apply_isolated_audio_env(cmd: &mut Command, sink: &str) {
+    let escaped_sink = sink.replace('\\', "\\\\").replace('"', "\\\"");
+    cmd.env("PULSE_SINK", sink);
+    cmd.env("PIPEWIRE_NODE", sink);
+    cmd.env("SDL_AUDIODRIVER", "pulseaudio");
+    cmd.env("PULSE_PROP_node.dont_reconnect", "true");
+    // Prevent WirePlumber / pipewire-pulse stream-restore from persisting
+    // `target = waydeck-sink` under the game's host `application.name` key.
+    cmd.env("PULSE_PROP_state.restore-props", "false");
+    cmd.env("PULSE_PROP_module-stream-restore.id", "waydeck-session");
+    cmd.env(
+        "PIPEWIRE_PROPS",
+        format!(
+            r#"{{ "target.object": "{escaped_sink}", "node.dont-reconnect": true, "state.restore-props": false }}"#
+        ),
+    );
+}
+
+fn process_group_alive(pgid: libc::pid_t) -> bool {
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Terminate an entire process group (`SIGTERM` -> wait -> `SIGKILL`), ensuring
+/// no grandchild processes (e.g. `dbus-run-session`, launchers, Wine/Proton) survive
+/// even after the group leader has already exited or hung.
 pub fn terminate_process_group(child: &mut Child) {
-    let pgid = -(child.id() as libc::pid_t);
+    let pid = child.id() as libc::pid_t;
+    let pgid = -pid;
     unsafe {
         libc::kill(pgid, libc::SIGTERM);
     }
-    for _ in 0..10 {
-        if let Ok(Some(_)) = child.try_wait() {
+
+    let mut leader_reaped = false;
+    // Wait up to 1.5s for graceful exit of BOTH the leader and every member of its group.
+    for _ in 0..30 {
+        if !leader_reaped && matches!(child.try_wait(), Ok(Some(_))) {
+            leader_reaped = true;
+        }
+        if leader_reaped && !process_group_alive(pid) {
             return;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(50));
     }
-    if let Ok(None) = child.try_wait() {
+
+    // Force-kill the entire process group if the leader OR any descendant is still alive.
+    if !leader_reaped || process_group_alive(pid) {
+        warn!(pid, "process group still alive after SIGTERM timeout; sending SIGKILL");
         unsafe {
             libc::kill(pgid, libc::SIGKILL);
         }
+    }
+    if !leader_reaped {
         let _ = child.wait();
+    }
+}
+
+/// Sweep any orphaned descendants still alive in a process group whose leader already exited.
+fn cleanup_orphan_process_group(pid: libc::pid_t) {
+    if !process_group_alive(pid) {
+        return;
+    }
+    warn!(pid, "cleaning up surviving orphan processes in exited app process group");
+    unsafe {
+        libc::kill(-pid, libc::SIGTERM);
+    }
+    for _ in 0..15 {
+        if !process_group_alive(pid) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if process_group_alive(pid) {
+        warn!(pid, "orphan processes survived SIGTERM; sending SIGKILL");
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
     }
 }
 
@@ -1502,6 +1596,8 @@ impl AppManager {
         match running.child.try_wait() {
             Ok(Some(status)) => {
                 let finished = self.running.take().unwrap();
+                let pid = finished.child.id() as libc::pid_t;
+                cleanup_orphan_process_group(pid);
                 let detail = match status.code() {
                     Some(c) => format!("exit code {c}"),
                     None => "terminated by signal".into(),

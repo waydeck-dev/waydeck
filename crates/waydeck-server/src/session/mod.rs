@@ -284,8 +284,7 @@ fn spawn_child_app(
         cmd.env_remove("DISPLAY");
     }
     if let Some(sink) = pipewire_sink {
-        cmd.env("PULSE_SINK", sink);
-        cmd.env("PIPEWIRE_NODE", sink);
+        crate::apps::apply_isolated_audio_env(&mut cmd, sink);
     }
     info!(
         cmd = cmd_str,
@@ -2528,15 +2527,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     }
     transport_dyn.shutdown();
     if let Some(mut child) = child_app {
-        let pgid = -(child.id() as libc::pid_t);
-        unsafe {
-            libc::kill(pgid, libc::SIGTERM);
-        }
-        thread::sleep(Duration::from_millis(80));
-        unsafe {
-            libc::kill(pgid, libc::SIGKILL);
-        }
-        let _ = child.wait();
+        crate::apps::terminate_process_group(&mut child);
     }
     if let Some(ref comp) = compositor {
         comp.shutdown();
