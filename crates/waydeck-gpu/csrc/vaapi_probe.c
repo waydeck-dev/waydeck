@@ -104,10 +104,13 @@ int pl_vaapi_probe_codecs(const char *device_path) {
         VAProfileHEVCMain,
         VAProfileHEVCMain10,
     };
+    // VAProfileAV1Profile2 (VAProfile value 39) is absent from older libva headers
+    // such as Ubuntu 24.04's; use the stable numeric enum value so the probe builds
+    // everywhere and still detects drivers exposing AV1 Profile 2.
     static const VAProfile av1_targets[] = {
         VAProfileAV1Profile0,
         VAProfileAV1Profile1,
-        VAProfileAV1Profile2,
+        (VAProfile)39,
     };
 
     int mask = 0;
