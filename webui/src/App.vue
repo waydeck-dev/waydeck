@@ -478,6 +478,7 @@ onUnmounted(() => {
             v-else
             ref="mcpTabRef"
             :mcp="mcpStatus"
+            :gpu="gpuInfo"
             :busy="busy"
             @save="onSaveMcp"
             @refresh="refreshMcp"

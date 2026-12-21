@@ -16,7 +16,7 @@ Native Arch / CachyOS host streaming server for **Waydeck**, built with:
 cargo run --release -p waydeck-server --bin waydeck-server -- probe-gpu
 ```
 
-### 2. Zero-Copy RX 9070 GRE Encode Benchmark
+### 2. Zero-Copy GPU Encode Benchmark
 
 ```bash
 cargo run --release -p waydeck-server --bin waydeck-server -- benchmark \

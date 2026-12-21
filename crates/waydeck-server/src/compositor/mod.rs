@@ -3530,7 +3530,7 @@ fn run_compositor_loop(
     let xwayland_keyboard_grab_state = XWaylandKeyboardGrabState::new::<CompositorStateInner>(&dh);
     let xwayland_shell_state = XWaylandShellState::new::<CompositorStateInner>(&dh);
 
-    // Initialize linux-dmabuf-v1 + linux-drm-syncobj-v1 bound to RX 9070 GRE render node!
+    // Initialize linux-dmabuf-v1 + linux-drm-syncobj-v1 bound to the selected GPU render node.
     let mut dmabuf_state = DmabufState::new();
     let formats = build_dmabuf_formats(cfg.pipeline.vulkan_device_index);
     let (dmabuf_global, drm_syncobj_state) = match DrmNode::from_path(&cfg.pipeline.drm_node) {

@@ -46,12 +46,12 @@ fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn osd_toolbar_opens_acts_and_collapses_via_compositor_input() {
-    let drm = "/dev/dri/renderD128";
-    if !std::path::Path::new(drm).exists() {
+    let drm = waydeck_gpu::default_drm_device();
+    if !std::path::Path::new(&drm).exists() {
         eprintln!("skip: {drm} not present");
         return;
     }
-    let Ok(pipeline) = waydeck_gpu::resolve_pipeline_pair(drm, None) else {
+    let Ok(pipeline) = waydeck_gpu::resolve_pipeline_pair(&drm, None) else {
         eprintln!("skip: no single-GPU pipeline for {drm}");
         return;
     };
@@ -164,12 +164,12 @@ fn drag(comp: &HeadlessCompositorHandle, from: (f32, f32), to: (f32, f32), steps
 
 #[test]
 fn osd_toolbar_drags_and_retracts_via_compositor_input() {
-    let drm = "/dev/dri/renderD128";
-    if !std::path::Path::new(drm).exists() {
+    let drm = waydeck_gpu::default_drm_device();
+    if !std::path::Path::new(&drm).exists() {
         eprintln!("skip: {drm} not present");
         return;
     }
-    let Ok(pipeline) = waydeck_gpu::resolve_pipeline_pair(drm, None) else {
+    let Ok(pipeline) = waydeck_gpu::resolve_pipeline_pair(&drm, None) else {
         eprintln!("skip: no single-GPU pipeline for {drm}");
         return;
     };

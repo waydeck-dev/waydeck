@@ -76,10 +76,11 @@ fn encode_linear_udmabuf_1564x720() {
     }
     let dmabuf_fd = unsafe { OwnedFd::from_raw_fd(dmabuf_fd) };
 
+    let drm = waydeck_gpu::default_drm_device();
     let cfg = EncoderConfig {
         backend: EncoderBackend::Vulkan,
-        pipeline: waydeck_gpu::resolve_pipeline_pair("/dev/dri/renderD128", None)
-            .expect("single GPU pipeline for renderD128"),
+        pipeline: waydeck_gpu::resolve_pipeline_pair(&drm, None)
+            .expect("single GPU pipeline for selected render node"),
         width,
         height,
         fps_num: 120,

@@ -422,9 +422,13 @@ command = "sh"
     assert_eq!(missing_sc["verdict"], "spawn_failed");
     assert_eq!(missing_sc["passed"], false);
 
+    let has_render_node = waydeck_gpu::discover_devices()
+        .iter()
+        .any(|d| d.drm_node.is_some());
+
     // 3. Configure real Wayland GPU app (`vkcube --wsi wayland`) via MCP `upsert_app`,
     //    then test it in a completely isolated Wayland session with screenshot capture!
-    if is_executable_available("vkcube") && Path::new("/dev/dri/renderD129").exists() {
+    if is_executable_available("vkcube") && has_render_node {
         let (_, _, up_resp) = mcp_post(
             port,
             None,
@@ -503,7 +507,7 @@ command = "sh"
     }
 
     // 4. Test interactive debug session + real Wayland keyboard input (`Escape` exits vkcube!)
-    if is_executable_available("vkcube") && Path::new("/dev/dri/renderD129").exists() {
+    if is_executable_available("vkcube") && has_render_node {
         let (_, _, start_resp) = mcp_post(
             port,
             None,
@@ -606,7 +610,7 @@ command = "sh"
     };
     if is_executable_available("glxgears")
         && Path::new("/usr/bin/Xwayland").exists()
-        && Path::new("/dev/dri/renderD129").exists()
+        && has_render_node
         && x11_unix_ready
     {
         let (_, _, x11_resp) = mcp_post(

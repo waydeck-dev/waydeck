@@ -186,9 +186,12 @@ PlVaapiEncoder *pl_vaapi_enc_create(
         enc->hdr_meta = va_default_hdr_meta();
     }
 
-    const char *dev_path = (cfg->drm_device && cfg->drm_device[0])
-        ? cfg->drm_device
-        : "/dev/dri/renderD129";
+    if (!cfg->drm_device || !cfg->drm_device[0]) {
+        va_set_err(err_buf, err_buf_len, "drm_device is required for VAAPI encoder");
+        pl_vaapi_enc_destroy(enc);
+        return NULL;
+    }
+    const char *dev_path = cfg->drm_device;
 
     int ret = av_hwdevice_ctx_create(&enc->hw_dev_ctx, AV_HWDEVICE_TYPE_VAAPI, dev_path, NULL, 0);
     if (ret < 0) {

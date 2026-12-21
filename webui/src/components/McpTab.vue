@@ -1,9 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { McpConfigPatch, McpStatusResponse, McpTestResponse } from '../api'
+import type {
+  GpuDeviceInfo,
+  GpuStatusResponse,
+  McpConfigPatch,
+  McpStatusResponse,
+  McpTestResponse,
+} from '../api'
 
 const props = defineProps<{
   mcp: McpStatusResponse | null
+  gpu: GpuStatusResponse | null
   busy: boolean
 }>()
 
@@ -23,6 +30,33 @@ const drmDevice = ref('')
 const vulkanDeviceIndex = ref('')
 const defaultEnableXwayland = ref(true)
 const dirty = ref(false)
+
+const enumeratedGpuDevices = computed<GpuDeviceInfo[]>(() =>
+  (props.gpu?.devices ?? []).filter((d) => d.drm_node && d.pipeline_ready !== false),
+)
+
+const gpuOptionLabel = (d: GpuDeviceInfo) => {
+  const kind = d.is_discrete ? '独立显卡' : '集成显卡'
+  const vk = d.vulkan_device_index === null ? '' : ` · Vulkan #${d.vulkan_device_index}`
+  return `${d.name} (${kind}) · ${d.drm_node}${vk}`
+}
+
+const selectedDebugGpuKey = computed({
+  get() {
+    const match = enumeratedGpuDevices.value.find((d) => d.drm_node === drmDevice.value.trim())
+    if (match?.drm_node) return match.drm_node
+    return drmDevice.value.trim() ? '__custom__' : ''
+  },
+  set(val: string) {
+    if (!val || val === '__custom__') return
+    const match = enumeratedGpuDevices.value.find((d) => d.drm_node === val)
+    if (!match || !match.drm_node) return
+    drmDevice.value = match.drm_node
+    vulkanDeviceIndex.value =
+      match.vulkan_device_index === null ? '' : String(match.vulkan_device_index)
+    markDirty()
+  },
+})
 
 type ClientKind = 'http-json' | 'stdio-json' | 'cli' | 'curl'
 const clientTab = ref<ClientKind>('http-json')
@@ -84,9 +118,14 @@ const onSave = () => {
     }
     parsedVk = n
   }
+  const resolvedDrm = drmDevice.value.trim() || props.mcp?.debug_engine.drm_device || ''
+  if (!resolvedDrm) {
+    emit('notify', '请先从枚举列表中选择一块可用显卡', 'err')
+    return
+  }
   const patch: McpConfigPatch = {
     enabled: enabled.value,
-    drm_device: drmDevice.value.trim() || props.mcp?.debug_engine.drm_device || '/dev/dri/renderD128',
+    drm_device: resolvedDrm,
     vulkan_device_index: parsedVk,
     default_enable_xwayland: defaultEnableXwayland.value,
   }
@@ -326,28 +365,30 @@ defineExpose({
 
       <div class="field-row">
         <div class="field">
-          <label>隔离调试 DRM Render Node</label>
-          <input
-            v-model="drmDevice"
-            class="input-text mono"
-            type="text"
-            placeholder="/dev/dri/renderD129"
-            @input="markDirty"
-          />
-          <span class="field-hint">`test_app_launch` / `start_debug_session` 使用的 headless DRM 节点。</span>
-        </div>
-
-        <div class="field">
-          <label>Vulkan 设备索引（可选）</label>
-          <input
-            v-model="vulkanDeviceIndex"
-            class="input-text mono"
-            type="text"
-            inputmode="numeric"
-            placeholder="留空自动选择"
-            @input="markDirty"
-          />
-          <span class="field-hint">指定多 GPU 下的 Vulkan 物理设备序号（0, 1, ...），留空自动探测。</span>
+          <label>隔离调试 GPU（从枚举结果选择）</label>
+          <select
+            v-if="enumeratedGpuDevices.length > 0"
+            v-model="selectedDebugGpuKey"
+            class="input-text"
+          >
+            <option v-if="selectedDebugGpuKey === '__custom__'" value="__custom__" disabled>
+              当前配置（未匹配当前枚举）：{{ drmDevice }}
+            </option>
+            <option v-if="!selectedDebugGpuKey" value="" disabled>请选择显卡</option>
+            <option v-for="d in enumeratedGpuDevices" :key="d.id" :value="d.drm_node!">
+              {{ gpuOptionLabel(d) }}
+            </option>
+          </select>
+          <div v-else class="field-hint" style="color: var(--warn)">
+            暂未枚举到可用 GPU，请点击上方“刷新”或到 GPU 与编码器页面重新探测。
+          </div>
+          <span class="field-hint mono">
+            {{
+              drmDevice
+                ? `DRM: ${drmDevice}${vulkanDeviceIndex !== '' ? ` · Vulkan #${vulkanDeviceIndex}` : ''}`
+                : '选择显卡后自动同步 DRM 节点与 Vulkan 物理设备索引。'
+            }}
+          </span>
         </div>
       </div>
 
@@ -403,7 +444,7 @@ defineExpose({
         v-model="customHost"
         class="input-text mono"
         type="text"
-        placeholder="例如 192.168.8.100 或 archlinux.local"
+        placeholder="例如 192.168.1.100 或 hostname.local"
       />
     </div>
 
