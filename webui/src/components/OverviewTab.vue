@@ -54,149 +54,166 @@ const hostAddress = () => {
   <div class="page-header">
     <div>
       <h1 class="page-title">总览与实时控制</h1>
-      <p class="page-desc">实时监控宿主机 Vulkan 零拷贝硬编管线状态、帧率稳定性与网络端口。</p>
+      <p class="page-desc">
+        实时监控零拷贝硬编管线状态与帧率稳定性。
+        <span class="mono" style="color: var(--text-muted)">{{ status.gpu_name }} / {{ status.encoder_name }}</span>
+      </p>
     </div>
-    <div style="display: flex; gap: 8px; flex-wrap: wrap">
-      <button class="btn" @click="emit('copyHost')">复制 Moonlight 地址: <span class="mono">{{ hostAddress() }}</span></button>
-      <button class="btn" :disabled="busy || !status.active_session" @click="emit('forceIdr')">强制关键帧 (IDR)</button>
-      <button class="btn btn-danger" :disabled="busy || !status.active_session" @click="emit('stopSession')">停止串流会话</button>
+    <div class="page-actions">
+      <button class="btn btn-ghost" :disabled="busy || !status.active_session" @click="emit('forceIdr')">
+        强制 IDR
+      </button>
+      <button class="btn btn-danger-ghost" :disabled="busy || !status.active_session" @click="emit('stopSession')">
+        停止会话
+      </button>
+      <button class="btn btn-primary" @click="emit('copyHost')">
+        复制 Moonlight 地址 · <span class="mono">{{ hostAddress() }}</span>
+      </button>
     </div>
   </div>
 
   <section class="panel">
-    <div class="panel-head">
-      <h2 class="panel-title">实时信号指标</h2>
-      <span class="mono" style="font-size: 12px; color: var(--text-secondary)">
-        {{ status.gpu_name }} / {{ status.encoder_name }}
-      </span>
-    </div>
-    <div class="metric-grid">
-      <div class="metric-box">
-        <div class="metric-label">输出帧率</div>
-        <div class="metric-value mono">{{ status.fps.toFixed(1) }}<span class="metric-unit">FPS</span></div>
+    <div class="kpi-strip">
+      <div class="kpi-item">
+        <div class="kpi-label">输出帧率</div>
+        <div class="kpi-value mono">{{ status.fps.toFixed(1) }}<span class="kpi-unit">FPS</span></div>
       </div>
-      <div class="metric-box">
-        <div class="metric-label">Vulkan 硬编耗时</div>
-        <div class="metric-value mono">{{ status.encode_us }}<span class="metric-unit">µs</span></div>
+      <div class="kpi-item">
+        <div class="kpi-label">硬编耗时</div>
+        <div class="kpi-value mono">{{ status.encode_us }}<span class="kpi-unit">µs</span></div>
       </div>
-      <div class="metric-box">
-        <div class="metric-label">色彩转换耗时</div>
-        <div class="metric-value mono">{{ status.compute_us }}<span class="metric-unit">µs</span></div>
+      <div class="kpi-item">
+        <div class="kpi-label">色彩转换</div>
+        <div class="kpi-value mono">{{ status.compute_us }}<span class="kpi-unit">µs</span></div>
       </div>
-      <div class="metric-box">
-        <div class="metric-label">实测码率</div>
-        <div class="metric-value mono">{{ (status.bitrate_kbps / 1000).toFixed(1) }}<span class="metric-unit">Mbps</span></div>
+      <div class="kpi-item">
+        <div class="kpi-label">实测码率</div>
+        <div class="kpi-value mono">{{ (status.bitrate_kbps / 1000).toFixed(1) }}<span class="kpi-unit">Mbps</span></div>
       </div>
-      <div class="metric-box">
-        <div class="metric-label">已发帧 / 关键帧</div>
-        <div class="metric-value mono">{{ status.frames_sent }}<span class="metric-unit">/ {{ status.idr_count }} IDR</span></div>
+      <div class="kpi-item">
+        <div class="kpi-label">已发帧 / 关键帧</div>
+        <div class="kpi-value mono">{{ status.frames_sent }}<span class="kpi-unit">/ {{ status.idr_count }}</span></div>
       </div>
     </div>
 
-    <div style="margin-top: 16px">
+    <div style="padding-top: 4px">
       <SignalSparkline :points="status.history" />
     </div>
   </section>
 
   <section class="panel">
     <div class="panel-head">
-      <h2 class="panel-title">活动会话与宿主机端口</h2>
-      <button v-if="status.active_app_id" class="btn btn-sm btn-danger" :disabled="busy" @click="emit('stopApp')">
+      <h2 class="panel-title">活动会话与快捷控制</h2>
+      <button v-if="status.active_app_id" class="btn btn-sm btn-danger-ghost" :disabled="busy" @click="emit('stopApp')">
         停止应用 ({{ status.active_app_id }})
       </button>
     </div>
-    <table class="data-table">
-      <tbody>
-        <tr>
-          <th style="width: 180px">当前会话</th>
-          <td v-if="status.active_session" class="mono">
-            {{ status.active_session.client_name }} ({{ status.active_session.peer }}) —
-            <template
-              v-if="
-                status.active_session.negotiated_width &&
-                (status.active_session.negotiated_width !== status.active_session.width ||
-                  status.active_session.negotiated_height !== status.active_session.height)
-              "
+
+    <div class="kv-rows">
+      <div class="kv-row">
+        <span class="kv-row-label">当前会话</span>
+        <span v-if="status.active_session" class="kv-row-value mono">
+          <span class="inline-status ok" style="margin-right: 8px">
+            <i class="status-dot ok"></i>在线
+          </span>
+          {{ status.active_session.client_name }} ({{ status.active_session.peer }}) —
+          <template
+            v-if="
+              status.active_session.negotiated_width &&
+              (status.active_session.negotiated_width !== status.active_session.width ||
+                status.active_session.negotiated_height !== status.active_session.height)
+            "
+          >
+            {{ status.active_session.negotiated_width }}×{{ status.active_session.negotiated_height }} →
+          </template>
+          {{ status.active_session.width }}×{{ status.active_session.height }}@{{ status.active_session.fps_num }}Hz
+          [{{ status.active_session.codec }}]
+        </span>
+        <span v-else class="kv-row-value" style="color: var(--text-muted)">
+          空闲，等待 Moonlight 客户端接入
+        </span>
+      </div>
+
+      <div class="kv-row" style="align-items: center">
+        <span class="kv-row-label">串流调控策略</span>
+        <div class="kv-row-value" style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
+          <div class="segmented" role="group" aria-label="串流调控策略">
+            <button
+              v-for="s in quickStrategies"
+              :key="s.value"
+              type="button"
+              class="seg-btn"
+              :class="{ active: status.config.rate_control_strategy === s.value }"
+              :disabled="busy"
+              @click="emit('changeStrategy', s.value)"
             >
-              {{ status.active_session.negotiated_width }}×{{ status.active_session.negotiated_height }} →
-            </template>
-            {{ status.active_session.width }}×{{ status.active_session.height }}@{{ status.active_session.fps_num }}Hz
-            [{{ status.active_session.codec }}]
-          </td>
-          <td v-else style="color: var(--text-muted)">空闲，等待 Moonlight 客户端接入</td>
-        </tr>
-        <tr>
-          <th>串流调控策略</th>
-          <td>
-            <div class="strategy-pill-row">
-              <button
-                v-for="s in quickStrategies"
-                :key="s.value"
-                type="button"
-                class="strategy-pill"
-                :class="{ active: status.config.rate_control_strategy === s.value }"
-                :disabled="busy"
-                @click="emit('changeStrategy', s.value)"
-              >
-                {{ s.label }}
-              </button>
-            </div>
-            <span class="mono" style="margin-left: 10px; font-size: 12px; color: var(--text-muted)">
-              FEC {{ status.active_fec_pct }}%
-            </span>
-          </td>
-        </tr>
-        <tr>
-          <th>等比分辨率档位</th>
-          <td>
-            <div class="strategy-pill-row">
-              <button
-                v-for="r in quickResolutions"
-                :key="r.value"
-                type="button"
-                class="strategy-pill"
-                :class="{ active: status.config.resolution_preset === r.value }"
-                :disabled="busy"
-                @click="emit('changeResolution', r.value)"
-              >
-                {{ r.label }}
-              </button>
-            </div>
-            <span class="mono" style="margin-left: 10px; font-size: 12px; color: var(--text-muted)">
-              {{ previewResLabel() }}
-            </span>
-          </td>
-        </tr>
-        <tr>
-          <th>运行模式 / 传输层</th>
-          <td class="mono">{{ status.mode }} / {{ status.transport }}</td>
-        </tr>
-        <tr v-if="status.active_gpu">
-          <th>GPU / 编码后端</th>
-          <td class="mono">
-            {{ status.active_gpu.device_name }} · {{ status.active_gpu.backend_label }}
-            ({{ status.active_gpu.encoder_name }})
-            <template v-if="status.active_gpu.drm_device">
-              · {{ status.active_gpu.drm_device }}
-            </template>
-          </td>
-        </tr>
-        <tr>
-          <th>Wayland 合成器</th>
-          <td class="mono">{{ status.wayland_display || '未启用 (test-pattern 模式)' }}</td>
-        </tr>
-        <tr v-if="status.unique_id">
-          <th>主机 UUID</th>
-          <td class="mono">{{ status.unique_id }}</td>
-        </tr>
-        <tr v-if="status.ports">
-          <th>Moonlight 端口族</th>
-          <td class="mono">
+              {{ s.label }}
+            </button>
+          </div>
+          <span class="mono" style="font-size: 12px; color: var(--text-muted)">
+            FEC {{ status.active_fec_pct }}%
+          </span>
+        </div>
+      </div>
+
+      <div class="kv-row" style="align-items: center">
+        <span class="kv-row-label">等比分辨率档位</span>
+        <div class="kv-row-value" style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
+          <div class="segmented" role="group" aria-label="等比分辨率档位">
+            <button
+              v-for="r in quickResolutions"
+              :key="r.value"
+              type="button"
+              class="seg-btn"
+              :class="{ active: status.config.resolution_preset === r.value }"
+              :disabled="busy"
+              @click="emit('changeResolution', r.value)"
+            >
+              {{ r.label }}
+            </button>
+          </div>
+          <span class="mono" style="font-size: 12px; color: var(--text-muted)">
+            {{ previewResLabel() }}
+          </span>
+        </div>
+      </div>
+
+      <div v-if="status.active_gpu" class="kv-row">
+        <span class="kv-row-label">GPU / 编码后端</span>
+        <span class="kv-row-value mono">
+          {{ status.active_gpu.device_name }} · {{ status.active_gpu.backend_label }}
+          ({{ status.active_gpu.encoder_name }})
+        </span>
+      </div>
+    </div>
+
+    <details class="disclosure">
+      <summary>宿主机端口与运行细节</summary>
+      <div class="disclosure-body kv-rows">
+        <div class="kv-row">
+          <span class="kv-row-label">运行模式 / 传输层</span>
+          <span class="kv-row-value mono">{{ status.mode }} / {{ status.transport }}</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv-row-label">Wayland 合成器</span>
+          <span class="kv-row-value mono">{{ status.wayland_display || '未启用 (test-pattern 模式)' }}</span>
+        </div>
+        <div v-if="status.active_gpu?.drm_device" class="kv-row">
+          <span class="kv-row-label">DRM 渲染节点</span>
+          <span class="kv-row-value mono">{{ status.active_gpu.drm_device }}</span>
+        </div>
+        <div v-if="status.unique_id" class="kv-row">
+          <span class="kv-row-label">主机 UUID</span>
+          <span class="kv-row-value mono">{{ status.unique_id }}</span>
+        </div>
+        <div v-if="status.ports" class="kv-row">
+          <span class="kv-row-label">Moonlight 端口族</span>
+          <span class="kv-row-value mono">
             HTTP {{ status.ports.http }} · HTTPS {{ status.ports.https }} · RTSP {{ status.ports.rtsp }} ·
             Video {{ status.ports.video }} · Control {{ status.ports.control }} · Audio {{ status.ports.audio }}
-          </td>
-        </tr>
-      </tbody>
-    </table>
+          </span>
+        </div>
+      </div>
+    </details>
   </section>
 </template>

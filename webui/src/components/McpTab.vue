@@ -36,7 +36,7 @@ const enumeratedGpuDevices = computed<GpuDeviceInfo[]>(() =>
 )
 
 const gpuOptionLabel = (d: GpuDeviceInfo) => {
-  const kind = d.is_discrete ? '独立显卡' : '集成显卡'
+  const kind = d.is_discrete ? '独显' : '集显'
   const vk = d.vulkan_device_index === null ? '' : ` · Vulkan #${d.vulkan_device_index}`
   return `${d.name} (${kind}) · ${d.drm_node}${vk}`
 }
@@ -199,10 +199,10 @@ const cliSnippet = computed(() => {
       : ''
   const envPrefix = activeToken.value ? `WAYDECK_MCP_TOKEN="${activeToken.value}" ` : ''
   return [
-    '# Claude Code (Streamable HTTP 接入)',
+    '# Claude Code (Streamable HTTP)',
     `claude mcp add --transport http waydeck ${mcpEndpointUrl.value}${authFlag}`,
     '',
-    '# Codex CLI (Stdio 代理接入)',
+    '# Codex CLI (Stdio 代理)',
     `${envPrefix}codex mcp add waydeck -- ${commandBin.value} mcp${urlFlag}`,
   ].join('\n')
 })
@@ -232,6 +232,19 @@ const currentSnippet = computed(() => {
       return cliSnippet.value
     case 'curl':
       return curlSnippet.value
+  }
+})
+
+const snippetHint = computed(() => {
+  switch (clientTab.value) {
+    case 'http-json':
+      return 'mcp_config.json / .cursor/mcp.json'
+    case 'stdio-json':
+      return 'claude_desktop_config.json'
+    case 'cli':
+      return '终端注册命令'
+    case 'curl':
+      return '握手与工具列表联调'
   }
 })
 
@@ -275,104 +288,121 @@ defineExpose({
 <template>
   <div class="page-header">
     <div>
-      <h1 class="page-title">MCP 服务与接入配置</h1>
+      <h1 class="page-title">MCP 配置</h1>
       <p class="page-desc">
-        配置内置 Streamable HTTP MCP 端点、Bearer Token 鉴权与隔离 Wayland 调试引擎，并生成各类 AI 客户端接入配置。
+        内置 Streamable HTTP MCP 端点、令牌鉴权与隔离调试引擎。
       </p>
     </div>
-    <div style="display: flex; gap: 8px">
+    <div class="page-actions">
+      <button class="btn btn-ghost" :disabled="busy" @click="emit('refresh')">刷新</button>
       <button class="btn" :disabled="busy || !mcp?.enabled" @click="emit('test')">测试连通性</button>
-      <button class="btn" :disabled="busy" @click="emit('refresh')">刷新</button>
     </div>
   </div>
 
-  <div v-if="lastTestResult" class="pin-banner" style="border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.08)">
+  <div v-if="lastTestResult" class="notice-bar ok">
     <div>
-      <div style="font-weight: 600; color: var(--ok)">{{ lastTestResult.message }}</div>
-      <div class="mono" style="font-size: 12px; color: var(--text-secondary); margin-top: 2px">
-        协议版本 {{ lastTestResult.protocol_version }} · 延迟 {{ lastTestResult.latency_ms }} ms ·
+      <strong style="color: var(--ok)">{{ lastTestResult.message }}</strong>
+      <div class="notice-sub mono">
+        协议 {{ lastTestResult.protocol_version }} · 延迟 {{ lastTestResult.latency_ms }} ms ·
         {{ lastTestResult.server_info?.name || 'waydeck-server' }} {{ lastTestResult.server_info?.version || '' }}
       </div>
     </div>
-    <button class="btn btn-sm" @click="lastTestResult = null">关闭</button>
+    <button class="btn btn-sm btn-ghost" @click="lastTestResult = null">关闭</button>
   </div>
 
-  <div v-if="mcp" class="metric-grid">
-    <div class="metric-box">
-      <div class="metric-label">MCP 端点状态</div>
-      <div class="metric-value" :style="{ color: mcp.enabled ? 'var(--ok)' : 'var(--danger)' }">
-        {{ mcp.enabled ? '已启用' : '已禁用' }}
+  <div v-if="mcp" class="kpi-strip standalone">
+    <div class="kpi-item">
+      <div class="kpi-label">端点状态</div>
+      <div class="kpi-value compact">
+        <span class="inline-status" :class="mcp.enabled ? 'ok' : 'off'" style="font-size: 16px; font-weight: 600">
+          <i class="status-dot" :class="mcp.enabled ? 'ok' : 'off'"></i>
+          {{ mcp.enabled ? '已启用' : '已禁用' }}
+        </span>
       </div>
-      <div class="metric-unit mono">/mcp</div>
     </div>
-    <div class="metric-box">
-      <div class="metric-label">鉴权模式</div>
-      <div class="metric-value" :style="{ color: mcp.auth_enabled ? 'var(--accent)' : 'var(--warn)' }">
-        {{ mcp.auth_enabled ? 'Bearer Token' : '无鉴权开放' }}
+    <div class="kpi-item">
+      <div class="kpi-label">鉴权模式</div>
+      <div class="kpi-value compact">{{ mcp.auth_enabled ? 'Bearer Token' : '无鉴权开放' }}</div>
+    </div>
+    <div class="kpi-item">
+      <div class="kpi-label">活动会话</div>
+      <div class="kpi-value compact mono">
+        {{ mcp.active_mcp_sessions }} / {{ mcp.debug_sessions.length }}
+        <span class="kpi-unit">HTTP / 调试</span>
       </div>
-      <div class="metric-unit">{{ mcp.auth_enabled ? '已开启令牌校验' : '仅建议本机回环使用' }}</div>
     </div>
-    <div class="metric-box">
-      <div class="metric-label">活动会话</div>
-      <div class="metric-value mono">{{ mcp.active_mcp_sessions }} / {{ mcp.debug_sessions.length }}</div>
-      <div class="metric-unit">MCP HTTP / 隔离调试</div>
-    </div>
-    <div class="metric-box">
-      <div class="metric-label">协议与工具</div>
-      <div class="metric-value mono">{{ mcp.tool_count }}</div>
-      <div class="metric-unit mono">MCP {{ mcp.protocol_version }}</div>
+    <div class="kpi-item">
+      <div class="kpi-label">暴露工具</div>
+      <div class="kpi-value compact mono">
+        {{ mcp.tool_count }}
+        <span class="kpi-unit">{{ mcp.protocol_version }}</span>
+      </div>
     </div>
   </div>
 
-  <!-- Section 1: Server Configuration -->
-  <section class="panel">
-    <div class="panel-head">
-      <h2 class="panel-title">服务端配置</h2>
-      <span v-if="mcp" class="field-hint mono">{{ mcp.config_path }}</span>
-    </div>
-
-    <div class="form-grid">
-      <div class="field">
-        <label>Streamable HTTP 端点 (/mcp)</label>
-        <label class="checkbox-row">
-          <input v-model="enabled" type="checkbox" @change="markDirty" />
-          <span>启用内置 MCP HTTP 服务（关闭后 `/mcp` 返回 404，不影响 WebUI 与 Stdio 独立模式）</span>
-        </label>
+  <!-- Split View: Left Server Config / Right Client Snippets -->
+  <div class="mcp-split">
+    <!-- Left: Server Config -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">服务端配置</h2>
+        <span v-if="dirty" class="inline-status warn">
+          <i class="status-dot warn"></i>未保存
+        </span>
       </div>
 
-      <div class="field">
-        <label>Bearer Token 鉴权（可选，留空则不校验）</label>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap">
+      <div style="display: flex; flex-direction: column; gap: 20px">
+        <div class="field">
+          <label class="checkbox-row">
+            <input v-model="enabled" type="checkbox" @change="markDirty" />
+            <span>启用内置 MCP HTTP 服务 (<code class="mono">/mcp</code>)</span>
+            <span
+              class="hint-tip"
+              tabindex="0"
+              data-tip="关闭后 /mcp 返回 404，不影响 WebUI 与 Stdio 独立模式。"
+            >?</span>
+          </label>
+        </div>
+
+        <div class="field">
+          <div class="field-row">
+            <label>
+              Bearer Token 鉴权
+              <span
+                class="hint-tip"
+                tabindex="0"
+                data-tip="留空则不校验令牌；局域网暴露时建议设置 Token。保存后写入 mcp.toml 并立即生效。"
+              >?</span>
+            </label>
+            <div style="display: flex; gap: 4px">
+              <button class="btn btn-sm btn-ghost" type="button" @click="showToken = !showToken">
+                {{ showToken ? '隐藏' : '显示' }}
+              </button>
+              <button class="btn btn-sm btn-ghost" type="button" @click="generateToken">生成</button>
+              <button class="btn btn-sm btn-danger-ghost" type="button" :disabled="!authToken" @click="clearToken">
+                清空
+              </button>
+            </div>
+          </div>
           <input
             v-model="authToken"
             class="input-text mono"
-            style="flex: 1; min-width: 220px"
             :type="showToken ? 'text' : 'password'"
-            placeholder="留空表示无鉴权；或输入 / 随机生成 Bearer Token"
+            placeholder="留空表示无鉴权"
             autocomplete="off"
             @input="markDirty"
           />
-          <button class="btn btn-sm" type="button" @click="showToken = !showToken">
-            {{ showToken ? '隐藏' : '显示' }}
-          </button>
-          <button class="btn btn-sm" type="button" @click="generateToken">随机生成</button>
-          <button class="btn btn-sm btn-danger" type="button" :disabled="!authToken" @click="clearToken">
-            清空
-          </button>
         </div>
-        <span class="field-hint">保存后立即生效，并持久化至 mcp.toml；若局域网暴露强烈建议设置 Token。</span>
-      </div>
 
-      <div class="field-row">
         <div class="field">
-          <label>隔离调试 GPU（从枚举结果选择）</label>
+          <label>隔离调试 GPU</label>
           <select
             v-if="enumeratedGpuDevices.length > 0"
             v-model="selectedDebugGpuKey"
             class="input-text"
           >
             <option v-if="selectedDebugGpuKey === '__custom__'" value="__custom__" disabled>
-              当前配置（未匹配当前枚举）：{{ drmDevice }}
+              当前配置（未匹配枚举）：{{ drmDevice }}
             </option>
             <option v-if="!selectedDebugGpuKey" value="" disabled>请选择显卡</option>
             <option v-for="d in enumeratedGpuDevices" :key="d.id" :value="d.drm_node!">
@@ -380,158 +410,117 @@ defineExpose({
             </option>
           </select>
           <div v-else class="field-hint" style="color: var(--warn)">
-            暂未枚举到可用 GPU，请点击上方“刷新”或到 GPU 与编码器页面重新探测。
+            暂未枚举到可用 GPU，请先刷新或到 GPU 与编码器页面探测。
           </div>
-          <span class="field-hint mono">
-            {{
-              drmDevice
-                ? `DRM: ${drmDevice}${vulkanDeviceIndex !== '' ? ` · Vulkan #${vulkanDeviceIndex}` : ''}`
-                : '选择显卡后自动同步 DRM 节点与 Vulkan 物理设备索引。'
-            }}
-          </span>
+        </div>
+
+        <div class="field">
+          <label class="checkbox-row">
+            <input v-model="defaultEnableXwayland" type="checkbox" @change="markDirty" />
+            <span>默认启用 XWayland（支持 Steam / Wine / X11）</span>
+          </label>
+        </div>
+
+        <div style="display: flex; gap: 8px; align-items: center; padding-top: 8px; border-top: 1px solid var(--border-subtle)">
+          <button class="btn btn-primary" :disabled="busy" @click="onSave">保存并热应用</button>
+          <button class="btn btn-ghost" :disabled="busy || !dirty" @click="onReset">重置</button>
         </div>
       </div>
 
-      <div class="field">
-        <label class="checkbox-row">
-          <input v-model="defaultEnableXwayland" type="checkbox" @change="markDirty" />
-          <span>隔离调试会话默认启用 XWayland（支持 Steam / Wine / X11 游戏与启动器）</span>
-        </label>
+      <details v-if="mcp" class="disclosure">
+        <summary>配置文件路径与节点细节</summary>
+        <div class="disclosure-body kv-rows">
+          <div class="kv-row" style="grid-template-columns: 96px 1fr">
+            <span class="kv-row-label">配置文件</span>
+            <span class="kv-row-value mono">{{ mcp.config_path }}</span>
+          </div>
+          <div class="kv-row" style="grid-template-columns: 96px 1fr">
+            <span class="kv-row-label">调试节点</span>
+            <span class="kv-row-value mono">
+              {{ drmDevice || '—' }}<template v-if="vulkanDeviceIndex !== ''"> · Vulkan #{{ vulkanDeviceIndex }}</template>
+            </span>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- Right: Client Integration Config -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">客户端接入配置</h2>
+        <div class="segmented" role="group" aria-label="主机地址模式">
+          <button type="button" class="seg-btn" :class="{ active: hostMode === 'local' }" @click="hostMode = 'local'">
+            本机
+          </button>
+          <button type="button" class="seg-btn" :class="{ active: hostMode === 'current' }" @click="hostMode = 'current'">
+            {{ browserHost }}
+          </button>
+          <button type="button" class="seg-btn" :class="{ active: hostMode === 'custom' }" @click="hostMode = 'custom'">
+            自定义
+          </button>
+        </div>
       </div>
 
-      <div style="display: flex; gap: 10px; align-items: center; margin-top: 4px">
-        <button class="btn btn-primary" :disabled="busy" @click="onSave">
-          保存并热应用
+      <div v-if="hostMode === 'custom'" class="field" style="margin-bottom: 12px">
+        <input
+          v-model="customHost"
+          class="input-text mono"
+          type="text"
+          placeholder="例如 192.168.1.100 或 hostname.local"
+        />
+      </div>
+
+      <div class="mcp-endpoint-line">
+        <code class="mono" style="font-size: 12.5px; color: var(--text-primary)">{{ mcpEndpointUrl }}</code>
+        <div style="display: flex; align-items: center; gap: 8px">
+          <label class="checkbox-row" style="font-size: 12px; color: var(--text-muted)">
+            <input v-model="useFullExePath" type="checkbox" />
+            <span>绝对路径</span>
+          </label>
+          <button class="btn btn-sm btn-ghost" @click="copyText(mcpEndpointUrl, ' MCP URL')">复制 URL</button>
+        </div>
+      </div>
+
+      <div class="segmented" role="tablist" aria-label="客户端配置格式" style="width: 100%">
+        <button type="button" class="seg-btn" :class="{ active: clientTab === 'http-json' }" @click="clientTab = 'http-json'">
+          HTTP JSON
         </button>
-        <button class="btn" :disabled="busy || !dirty" @click="onReset">重置未保存修改</button>
-        <span v-if="dirty" class="field-hint" style="color: var(--warn)">有未保存的修改</span>
+        <button type="button" class="seg-btn" :class="{ active: clientTab === 'stdio-json' }" @click="clientTab = 'stdio-json'">
+          Stdio 代理
+        </button>
+        <button type="button" class="seg-btn" :class="{ active: clientTab === 'cli' }" @click="clientTab = 'cli'">
+          CLI 命令
+        </button>
+        <button type="button" class="seg-btn" :class="{ active: clientTab === 'curl' }" @click="clientTab = 'curl'">
+          cURL
+        </button>
       </div>
-    </div>
-  </section>
 
-  <!-- Section 2: Client Integration Config -->
+      <div class="code-panel">
+        <div class="code-panel-head">
+          <span class="field-hint mono">{{ snippetHint }}</span>
+          <button class="btn btn-sm" @click="copyText(currentSnippet, '接入配置')">复制配置</button>
+        </div>
+        <pre class="code-block mono"><code>{{ currentSnippet }}</code></pre>
+      </div>
+
+      <div v-if="dirty" class="field-hint" style="color: var(--warn); margin-top: 8px">
+        当前表单有未保存修改；上方代码基于已生效配置生成。
+      </div>
+    </section>
+  </div>
+
+  <!-- Active Debug Sessions -->
   <section class="panel">
     <div class="panel-head">
-      <h2 class="panel-title">客户端接入配置</h2>
-      <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
-        <button
-          class="btn btn-sm"
-          :class="{ 'btn-primary': hostMode === 'local' }"
-          @click="hostMode = 'local'"
-        >
-          本机 127.0.0.1
-        </button>
-        <button
-          class="btn btn-sm"
-          :class="{ 'btn-primary': hostMode === 'current' }"
-          @click="hostMode = 'current'"
-        >
-          当前访问地址 ({{ browserHost }})
-        </button>
-        <button
-          class="btn btn-sm"
-          :class="{ 'btn-primary': hostMode === 'custom' }"
-          @click="hostMode = 'custom'"
-        >
-          自定义主机
-        </button>
-      </div>
-    </div>
-
-    <div v-if="hostMode === 'custom'" class="field" style="margin-bottom: 14px">
-      <label>自定义主机名或局域网 IP</label>
-      <input
-        v-model="customHost"
-        class="input-text mono"
-        type="text"
-        placeholder="例如 192.168.1.100 或 hostname.local"
-      />
-    </div>
-
-    <div class="mcp-endpoint-bar">
-      <div class="mcp-endpoint-item">
-        <span class="metric-label">Streamable HTTP Endpoint</span>
-        <code class="mono">{{ mcpEndpointUrl }}</code>
-      </div>
-      <div style="display: flex; gap: 8px; align-items: center">
-        <label class="checkbox-row" style="font-size: 12px; color: var(--text-secondary)">
-          <input v-model="useFullExePath" type="checkbox" />
-          <span>Stdio 使用绝对路径</span>
-        </label>
-        <button class="btn btn-sm" @click="copyText(mcpEndpointUrl, ' MCP URL')">复制 URL</button>
-      </div>
-    </div>
-
-    <div class="mcp-client-tabs">
-      <button
-        class="btn btn-sm"
-        :class="{ 'btn-primary': clientTab === 'http-json' }"
-        @click="clientTab = 'http-json'"
-      >
-        Streamable HTTP (Antigravity / Cursor / VS Code)
-      </button>
-      <button
-        class="btn btn-sm"
-        :class="{ 'btn-primary': clientTab === 'stdio-json' }"
-        @click="clientTab = 'stdio-json'"
-      >
-        Stdio 代理 (Claude Desktop)
-      </button>
-      <button
-        class="btn btn-sm"
-        :class="{ 'btn-primary': clientTab === 'cli' }"
-        @click="clientTab = 'cli'"
-      >
-        Claude Code / Codex CLI
-      </button>
-      <button
-        class="btn btn-sm"
-        :class="{ 'btn-primary': clientTab === 'curl' }"
-        @click="clientTab = 'curl'"
-      >
-        cURL 联调
-      </button>
-    </div>
-
-    <div class="code-panel">
-      <div class="code-panel-head">
-        <span class="field-hint">
-          <template v-if="clientTab === 'http-json'">
-            粘贴到客户端的 <code class="mono">mcpServers</code> 配置中（如 <code class="mono">mcp_config.json</code> / <code class="mono">.cursor/mcp.json</code>）
-          </template>
-          <template v-else-if="clientTab === 'stdio-json'">
-            粘贴到 <code class="mono">claude_desktop_config.json</code>，通过 <code class="mono">waydeck-server mcp</code> 自动代理到当前运行实例
-          </template>
-          <template v-else-if="clientTab === 'cli'">
-            在终端直接执行以下命令注册 Waydeck MCP
-          </template>
-          <template v-else>
-            使用 cURL 验证 <code class="mono">/mcp</code> Streamable HTTP 握手与工具列表
-          </template>
-        </span>
-        <button class="btn btn-sm btn-primary" @click="copyText(currentSnippet, '接入配置')">
-          复制配置
-        </button>
-      </div>
-      <pre class="code-block mono"><code>{{ currentSnippet }}</code></pre>
-    </div>
-
-    <div v-if="dirty" class="field-hint" style="color: var(--warn); margin-top: 8px">
-      提示：当前表单有未保存的 Token 修改，上方接入配置基于服务端已生效配置生成；请先点击“保存并热应用”。
-    </div>
-  </section>
-
-  <!-- Section 3: Active Debug Sessions -->
-  <section class="panel">
-    <div class="panel-head">
-      <h2 class="panel-title">活动隔离调试会话 ({{ mcp?.debug_sessions.length ?? 0 }})</h2>
+      <h2 class="panel-title">隔离调试会话 ({{ mcp?.debug_sessions.length ?? 0 }})</h2>
       <button
         v-if="mcp && mcp.debug_sessions.length > 0"
-        class="btn btn-sm btn-danger"
+        class="btn btn-sm btn-danger-ghost"
         :disabled="busy"
         @click="emit('stopAllDebugSessions')"
       >
-        停止全部会话
+        停止全部
       </button>
     </div>
 
@@ -542,7 +531,7 @@ defineExpose({
           <th>目标应用</th>
           <th>Wayland / X11</th>
           <th>状态 / TTL</th>
-          <th style="width: 90px">操作</th>
+          <th style="width: 80px">操作</th>
         </tr>
       </thead>
       <tbody>
@@ -550,21 +539,22 @@ defineExpose({
           <td class="mono">{{ s.session_id }}</td>
           <td>
             <div>{{ s.target_title }}</div>
-            <div class="mono" style="font-size: 11px; color: var(--text-secondary)">{{ s.target_id }}</div>
+            <div class="mono" style="font-size: 11px; color: var(--text-muted)">{{ s.target_id }}</div>
           </td>
           <td class="mono" style="font-size: 12px">
             <div>{{ s.wayland_display }}</div>
-            <div v-if="s.x11_display" style="color: var(--text-secondary)">{{ s.x11_display }}</div>
+            <div v-if="s.x11_display" style="color: var(--text-muted)">{{ s.x11_display }}</div>
           </td>
           <td class="mono" style="font-size: 12px">
-            <span :style="{ color: s.process_alive ? 'var(--ok)' : 'var(--text-secondary)' }">
+            <span class="inline-status" :class="s.process_alive ? 'ok' : 'off'">
+              <i class="status-dot" :class="s.process_alive ? 'ok' : 'off'"></i>
               {{ s.process_alive ? '运行中' : '已退出' }}
             </span>
-            · {{ s.age_secs }}s / {{ s.ttl_secs }}s
+            <span style="color: var(--text-muted); margin-left: 8px">{{ s.age_secs }}s / {{ s.ttl_secs }}s</span>
           </td>
           <td>
             <button
-              class="btn btn-sm btn-danger"
+              class="btn btn-sm btn-danger-ghost"
               :disabled="busy"
               @click="emit('stopDebugSession', s.session_id)"
             >
@@ -575,41 +565,40 @@ defineExpose({
       </tbody>
     </table>
     <div v-else class="empty-state">
-      当前没有运行中的隔离 Wayland 调试会话（通过 MCP <code class="mono">start_debug_session</code> 启动后会显示在此处）。
-    </div>
-  </section>
-
-  <!-- Section 4: Exposed MCP Tools -->
-  <section class="panel">
-    <div class="panel-head">
-      <h2 class="panel-title">已暴露 MCP 工具 ({{ filteredTools.length }})</h2>
-      <div style="display: flex; gap: 6px; flex-wrap: wrap">
-        <button
-          v-for="cat in [
-            { id: 'all', label: '全部' },
-            { id: 'stream', label: '串流控制' },
-            { id: 'apps', label: '应用管理' },
-            { id: 'plugins', label: '插件管理' },
-            { id: 'debug', label: '隔离调试' },
-          ]"
-          :key="cat.id"
-          class="btn btn-sm"
-          :class="{ 'btn-primary': toolFilter === cat.id }"
-          @click="toolFilter = cat.id as typeof toolFilter"
-        >
-          {{ cat.label }}
-        </button>
-      </div>
+      暂无运行中的隔离 Wayland 调试会话。
     </div>
 
-    <div class="mcp-tool-list">
-      <div v-for="t in filteredTools" :key="t.name" class="mcp-tool-item">
-        <div class="mcp-tool-head">
-          <code class="mono mcp-tool-name">{{ t.name }}</code>
-          <span class="dep-chip ok">{{ categoryLabel(t.category) }}</span>
+    <details class="disclosure">
+      <summary>已暴露 MCP 工具 ({{ filteredTools.length }})</summary>
+      <div class="disclosure-body">
+        <div style="margin-bottom: 12px">
+          <div class="segmented">
+            <button
+              v-for="cat in [
+                { id: 'all', label: '全部' },
+                { id: 'stream', label: '串流' },
+                { id: 'apps', label: '应用' },
+                { id: 'plugins', label: '插件' },
+                { id: 'debug', label: '调试' },
+              ]"
+              :key="cat.id"
+              type="button"
+              class="seg-btn"
+              :class="{ active: toolFilter === cat.id }"
+              @click="toolFilter = cat.id as typeof toolFilter"
+            >
+              {{ cat.label }}
+            </button>
+          </div>
         </div>
-        <div class="mcp-tool-desc">{{ t.description }}</div>
+        <div class="tool-rows">
+          <div v-for="t in filteredTools" :key="t.name" class="tool-row">
+            <code class="mono tool-name">{{ t.name }}</code>
+            <span class="tool-cat">{{ categoryLabel(t.category) }}</span>
+            <span class="tool-desc">{{ t.description }}</span>
+          </div>
+        </div>
       </div>
-    </div>
+    </details>
   </section>
 </template>

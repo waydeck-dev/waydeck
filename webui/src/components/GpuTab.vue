@@ -91,7 +91,7 @@ const hexId = (id: number) => `0x${id.toString(16).padStart(4, '0')}`
 const backendStateText = (b: BackendCapability) => {
   if (!b.implemented) return '预留接口'
   if (b.usable) return '可用'
-  if (b.available) return '无可用编码'
+  if (b.available) return '无编码 profile'
   return '不可用'
 }
 const backendStateClass = (b: BackendCapability) => {
@@ -101,7 +101,12 @@ const backendStateClass = (b: BackendCapability) => {
 
 const codecSummary = (b: BackendCapability) => {
   const supported = b.codecs.filter((c) => c.encode).map((c) => codecLabel(c.codec))
-  return supported.length ? supported.join(' · ') : '无编码 profile'
+  return supported.length ? supported.join(' / ') : '—'
+}
+
+const coreBackends = (d: GpuDeviceInfo) => {
+  const preferred = d.backends.filter((b) => b.backend === 'vulkan' || b.backend === 'vaapi' || b.usable)
+  return preferred.length > 0 ? preferred : d.backends
 }
 
 function aggregateOption(
@@ -144,13 +149,7 @@ const backendOptions = computed<BackendOption[]>(() => {
   const dev = selectedDeviceInfo.value
   if (dev) {
     return dev.backends.map((cap) =>
-      aggregateOption(
-        cap.backend,
-        cap.label,
-        cap.implemented,
-        [{ cap, device: dev }],
-        true,
-      ),
+      aggregateOption(cap.backend, cap.label, cap.implemented, [{ cap, device: dev }], true),
     )
   }
   const order = g.backends.length ? g.backends.map((b) => b.backend) : CODEC_ORDER
@@ -199,13 +198,9 @@ const autoBackendHint = computed(() => {
   const usable = backendOptions.value.filter((o) => o.usable && o.implemented)
   if (usable.length === 0) return '当前选择范围内没有可用的编码后端。'
   if (selectedDeviceInfo.value) {
-    return `将按该显卡的厂商适配器优先级，从可用后端（${usable
-      .map((o) => o.label)
-      .join(' / ')}）中自动选择。`
+    return `将按厂商优先级从 ${usable.map((o) => o.label).join(' / ')} 中自动选择。`
   }
-  return `自动选择离散显卡优先、编码能力最完整的 GPU 与后端（当前可用：${usable
-    .map((o) => o.label)
-    .join(' / ')}）。`
+  return `优先离散显卡与完整编码能力（当前可用：${usable.map((o) => o.label).join(' / ')}）。`
 })
 
 const optionStateText = (opt: BackendOption) => {
@@ -217,6 +212,11 @@ const optionStateText = (opt: BackendOption) => {
 const optionStateClass = (opt: BackendOption) => {
   if (!opt.implemented) return 'off'
   return opt.usable ? 'ok' : 'warn'
+}
+
+const activeCodecsText = (opt: BackendOption) => {
+  const list = opt.codecs.filter((c) => c.encode).map((c) => codecLabel(c.codec))
+  return list.length ? list.join(' · ') : '无编码能力'
 }
 
 const selectDevice = (id: string) => {
@@ -256,170 +256,179 @@ const onSave = () => {
     <div>
       <h1 class="page-title">GPU 与编码器</h1>
       <p class="page-desc">
-        抽象 AMD / NVIDIA / Intel 显卡与 Vulkan Video、VAAPI、NVENC、QSV 编码协议，
-        选择 Waydeck 串流编码使用的 GPU 与后端。整个管线只使用所选的一张显卡，禁止跨显卡拷贝。
+        单 GPU 零拷贝管线：合成器、DMA-BUF 与硬件编码共用同一张显卡。
+        <span
+          class="hint-tip"
+          tabindex="0"
+          :data-tip="gpu?.pipeline_policy || '禁止跨显卡拷贝；所选设备必须同时具备 DRM render node 与 Vulkan 物理设备。命令行 --gpu / --encoder 优先级高于 gpu.toml。'"
+        >?</span>
       </p>
     </div>
-    <div style="display: flex; gap: 8px; flex-wrap: wrap">
-      <button class="btn" :disabled="busy" @click="emit('refresh')">重新探测</button>
+    <div class="page-actions">
+      <button class="btn btn-ghost" :disabled="busy" @click="emit('refresh')">重新探测</button>
     </div>
   </div>
 
   <div v-if="!gpu" class="panel empty-state">正在探测 GPU 与编码器能力…</div>
 
   <template v-else>
-    <div v-if="gpu.single_gpu_pipeline" class="gpu-policy-note">
-      <span class="gpu-state-tag ok">单 GPU 管线</span>
+    <div v-if="gpu.pending_restart" class="notice-bar">
       <div>
-        <strong>架构约束：整个管线只选择一张显卡</strong>
-        <div class="gpu-banner-sub">
-          {{
-            gpu.pipeline_policy ||
-            '合成器 / XWayland / DMA-BUF 零拷贝 / 桌面捕获 / 硬件编码共用同一张 GPU，禁止跨显卡拷贝；所选设备必须同时具备 DRM render node 与 Vulkan 物理设备。'
-          }}
-        </div>
+        <strong>配置已保存，重启后生效</strong>
+        <div class="notice-sub">已保存的选择与当前运行后端不一致，请重启 waydeck-core 服务。</div>
       </div>
-    </div>
-
-    <div v-if="gpu.pending_restart" class="gpu-banner">
-      <div>
-        <strong>配置已保存，但尚未生效</strong>
-        <div class="gpu-banner-sub">
-          已保存的选择与当前运行的 GPU / 编码后端不一致，请重启 waydeck-core 服务后生效。
-        </div>
-      </div>
-      <span class="gpu-state-tag warn">待重启</span>
+      <span class="inline-status warn"><i class="status-dot warn"></i>待重启</span>
     </div>
 
     <section class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">当前生效的 GPU 与编码后端</h2>
-        <span v-if="gpu.active" class="gpu-state-tag ok">运行中</span>
-        <span v-else class="gpu-state-tag warn">未解析</span>
-      </div>
-      <div v-if="gpu.active" class="gpu-active-grid">
-        <div class="gpu-kv">
-          <span class="gpu-kv-label">设备名称</span>
-          <span class="gpu-kv-value">{{ gpu.active.device_name }}</span>
-        </div>
-        <div class="gpu-kv">
-          <span class="gpu-kv-label">厂商</span>
-          <span class="gpu-kv-value">
-            <span class="gpu-badge" :class="`vendor-${gpu.active.vendor}`">
-              {{ vendorLabel(gpu.active.vendor) }}
-            </span>
-          </span>
-        </div>
-        <div class="gpu-kv">
-          <span class="gpu-kv-label">编码后端</span>
-          <span class="gpu-kv-value">{{ gpu.active.backend_label }} ({{ gpu.active.backend }})</span>
-        </div>
-        <div class="gpu-kv">
-          <span class="gpu-kv-label">默认 FFmpeg 编码器</span>
-          <span class="gpu-kv-value mono">{{ gpu.active.encoder_name }}</span>
-        </div>
-        <div class="gpu-kv">
-          <span class="gpu-kv-label">DRM 节点</span>
-          <span class="gpu-kv-value mono">{{ gpu.active.drm_device || '—' }}</span>
-        </div>
-        <div class="gpu-kv">
-          <span class="gpu-kv-label">Vulkan 物理设备索引</span>
-          <span class="gpu-kv-value mono">
-            {{ gpu.active.vulkan_device_index === null ? '—' : `#${gpu.active.vulkan_device_index}` }}
-          </span>
-        </div>
-        <div class="gpu-kv">
-          <span class="gpu-kv-label">设备 ID</span>
-          <span class="gpu-kv-value mono">{{ gpu.active.device_id }}</span>
-        </div>
-        <div class="gpu-kv">
-          <span class="gpu-kv-label">适配器说明</span>
-          <span class="gpu-kv-value">{{ gpu.active.adapter_notes }}</span>
-        </div>
-      </div>
-      <div v-else class="field-hint" style="padding: 4px 0">
-        当前服务尚未解析到 GPU/编码后端（例如 standalone MCP 或仅调试模式）。
-      </div>
-      <div class="gpu-config-path">
-        配置文件：<span class="mono">{{ gpu.config_path }}</span>
-        <span class="field-hint">
-          · 保存后需重启 waydeck-core 生效；命令行 --gpu / --encoder / --drm-device / --vulkan-device
-          的优先级高于 gpu.toml。
+        <h2 class="panel-title">当前生效配置</h2>
+        <span v-if="gpu.active" class="inline-status ok">
+          <i class="status-dot ok"></i>运行中
+        </span>
+        <span v-else class="inline-status warn">
+          <i class="status-dot warn"></i>未解析
         </span>
       </div>
+
+      <div v-if="gpu.active" class="kpi-strip" style="margin-bottom: 0; border-bottom: none; padding-bottom: 0">
+        <div class="kpi-item">
+          <div class="kpi-label">设备名称</div>
+          <div class="kpi-value compact">{{ gpu.active.device_name }}</div>
+        </div>
+        <div class="kpi-item">
+          <div class="kpi-label">厂商</div>
+          <div class="kpi-value compact">{{ vendorLabel(gpu.active.vendor) }}</div>
+        </div>
+        <div class="kpi-item">
+          <div class="kpi-label">编码后端</div>
+          <div class="kpi-value compact">{{ gpu.active.backend_label }}</div>
+        </div>
+        <div class="kpi-item">
+          <div class="kpi-label">默认编码器</div>
+          <div class="kpi-value compact mono">{{ gpu.active.encoder_name }}</div>
+        </div>
+      </div>
+      <div v-else class="field-hint">
+        当前服务尚未解析到 GPU/编码后端（例如 standalone MCP 或仅调试模式）。
+      </div>
+
+      <details class="disclosure">
+        <summary>高级细节与配置文件路径</summary>
+        <div class="disclosure-body kv-rows">
+          <template v-if="gpu.active">
+            <div class="kv-row">
+              <span class="kv-row-label">DRM 节点</span>
+              <span class="kv-row-value mono">{{ gpu.active.drm_device || '—' }}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-label">Vulkan 设备索引</span>
+              <span class="kv-row-value mono">
+                {{ gpu.active.vulkan_device_index === null ? '—' : `#${gpu.active.vulkan_device_index}` }}
+              </span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-label">设备 ID</span>
+              <span class="kv-row-value mono">{{ gpu.active.device_id }}</span>
+            </div>
+            <div class="kv-row">
+              <span class="kv-row-label">适配器说明</span>
+              <span class="kv-row-value">{{ gpu.active.adapter_notes }}</span>
+            </div>
+          </template>
+          <div class="kv-row">
+            <span class="kv-row-label">配置文件</span>
+            <span class="kv-row-value mono">{{ gpu.config_path }}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-row-label">优先级说明</span>
+            <span class="kv-row-value">命令行 --gpu / --encoder / --drm-device / --vulkan-device 优先于 gpu.toml；保存后需重启 waydeck-core。</span>
+          </div>
+        </div>
+      </details>
     </section>
 
     <section class="panel">
       <div class="panel-head">
         <h2 class="panel-title">选择显卡</h2>
-        <span class="field-hint">共探测到 {{ gpu.devices.length }} 个 GPU 设备</span>
+        <span class="panel-sub">共 {{ gpu.devices.length }} 个已探测设备</span>
       </div>
-      <div class="gpu-grid">
-        <button
-          type="button"
-          class="gpu-card"
-          :class="{ active: selectedDevice === 'auto' }"
-          :disabled="busy"
-          @click="selectDevice('auto')"
-        >
-          <div class="gpu-card-head">
-            <span class="gpu-card-radio" :class="{ on: selectedDevice === 'auto' }"></span>
-            <span class="gpu-card-name">自动选择（推荐）</span>
-            <span class="gpu-badge">AUTO</span>
-          </div>
-          <p class="gpu-card-desc">
-            按离散显卡优先与编码能力综合评分，自动挑选 GPU，并结合厂商适配器优先级选择编码后端。
-          </p>
-          <div v-if="gpu.active" class="gpu-card-foot mono">
-            当前生效：{{ gpu.active.device_name }} · {{ gpu.active.backend_label }}
-          </div>
-        </button>
 
-        <button
+      <div class="choice-grid wide">
+        <div class="gpu-card-wrap" :class="{ active: selectedDevice === 'auto' }">
+          <button
+            type="button"
+            class="gpu-card-btn"
+            :disabled="busy"
+            @click="selectDevice('auto')"
+          >
+            <div class="choice-card-head">
+              <span class="choice-radio" :class="{ on: selectedDevice === 'auto' }"></span>
+              <span class="choice-title">自动选择（推荐）</span>
+              <span class="nav-meta">AUTO</span>
+            </div>
+            <p class="choice-desc">优先独立显卡与完整硬件编码能力。</p>
+            <div v-if="gpu.active" class="choice-meta mono">
+              当前：{{ gpu.active.device_name }} · {{ gpu.active.backend_label }}
+            </div>
+          </button>
+        </div>
+
+        <div
           v-for="d in gpu.devices"
           :key="d.id"
-          type="button"
-          class="gpu-card"
+          class="gpu-card-wrap"
           :class="{ active: selectedDevice === d.id, disabled: d.pipeline_ready === false }"
-          :disabled="busy || d.pipeline_ready === false"
-          :title="d.pipeline_ready === false ? '缺少 DRM render node 或 Vulkan 物理设备，无法用于单 GPU 管线' : undefined"
-          @click="selectDevice(d.id)"
         >
-          <div class="gpu-card-head">
-            <span class="gpu-card-radio" :class="{ on: selectedDevice === d.id }"></span>
-            <span class="gpu-card-name">{{ d.name }}</span>
-          </div>
-          <div class="gpu-badge-row">
-            <span class="gpu-badge" :class="`vendor-${d.vendor}`">{{ vendorLabel(d.vendor) }}</span>
-            <span class="gpu-badge">{{ d.is_discrete ? '独立显卡' : '集成显卡' }}</span>
-            <span class="gpu-badge mono">{{ hexId(d.vendor_id) }}:{{ hexId(d.device_id) }}</span>
-            <span class="gpu-badge mono">{{ d.drm_node || '无 DRM 节点' }}</span>
-            <span v-if="d.vulkan_device_index !== null" class="gpu-badge mono">
-              Vulkan #{{ d.vulkan_device_index }}
-            </span>
-            <span v-if="d.pipeline_ready === false" class="gpu-state-tag warn">
-              不可用于单 GPU 管线
-            </span>
-          </div>
-          <div class="gpu-meta mono">
-            <div>ID: {{ d.id }}</div>
-            <div v-if="d.pci_bus">
-              PCI: {{ d.pci_bus }}<template v-if="d.pci_driver"> · {{ d.pci_driver }}</template>
-            </div>
-            <div v-if="d.vulkan_driver">Vulkan 驱动: {{ d.vulkan_driver }}</div>
-          </div>
-          <div class="gpu-backend-summary">
-            <div v-for="b in d.backends" :key="b.backend" class="gpu-summary-line">
-              <span class="gpu-summary-label">{{ b.label }}</span>
-              <span class="gpu-summary-state" :class="backendStateClass(b)">
-                {{ backendStateText(b) }}
+          <button
+            type="button"
+            class="gpu-card-btn"
+            :disabled="busy || d.pipeline_ready === false"
+            @click="selectDevice(d.id)"
+          >
+            <div class="choice-card-head">
+              <span class="choice-radio" :class="{ on: selectedDevice === d.id }"></span>
+              <span class="choice-title">{{ d.name }}</span>
+              <span v-if="d.pipeline_ready === false" class="inline-status warn">
+                <i class="status-dot warn"></i>不可用
               </span>
-              <span class="gpu-summary-codecs mono">{{ codecSummary(b) }}</span>
             </div>
-          </div>
-          <p class="gpu-card-desc">{{ d.adapter_notes }}</p>
-        </button>
+
+            <div class="choice-meta">
+              <span>{{ vendorLabel(d.vendor) }}</span>
+              <span>{{ d.is_discrete ? '独立显卡' : '集成显卡' }}</span>
+              <span v-if="d.vulkan_device_index !== null" class="mono">Vulkan #{{ d.vulkan_device_index }}</span>
+            </div>
+
+            <div class="gpu-enc-rows">
+              <div v-for="b in coreBackends(d)" :key="b.backend" class="gpu-enc-row">
+                <span class="inline-status" :class="backendStateClass(b)">
+                  <i class="status-dot" :class="backendStateClass(b)"></i>
+                  {{ b.label }}
+                </span>
+                <span class="mono" style="font-size: 11.5px; color: var(--text-muted)">
+                  {{ b.usable ? codecSummary(b) : backendStateText(b) }}
+                </span>
+              </div>
+            </div>
+          </button>
+
+          <details class="gpu-card-disclosure">
+            <summary>设备详情</summary>
+            <div class="gpu-detail-list mono">
+              <div>PCI ID: {{ hexId(d.vendor_id) }}:{{ hexId(d.device_id) }}</div>
+              <div v-if="d.pci_bus">PCI Bus: {{ d.pci_bus }}<template v-if="d.pci_driver"> · {{ d.pci_driver }}</template></div>
+              <div>DRM: {{ d.drm_node || '无 DRM 节点' }}</div>
+              <div v-if="d.vulkan_driver">Vulkan 驱动: {{ d.vulkan_driver }}</div>
+              <div>ID: {{ d.id }}</div>
+              <div v-if="d.adapter_notes" style="font-family: var(--font-sans); color: var(--text-secondary); margin-top: 2px">
+                {{ d.adapter_notes }}
+              </div>
+            </div>
+          </details>
+        </div>
       </div>
+
       <div v-if="gpu.devices.length === 0" class="empty-state">
         未探测到可用 GPU：请检查 /dev/dri 渲染节点、Vulkan 驱动与 libva。
       </div>
@@ -428,57 +437,48 @@ const onSave = () => {
     <section class="panel">
       <div class="panel-head">
         <h2 class="panel-title">选择编码后端</h2>
-        <span class="field-hint">
-          {{ selectedDeviceInfo ? `针对 ${selectedDeviceInfo.name}` : '自动模式下汇总所有已探测设备' }}
+        <span class="panel-sub">
+          {{ selectedDeviceInfo ? `针对 ${selectedDeviceInfo.name}` : '汇总所有已探测设备' }}
         </span>
       </div>
-      <div class="gpu-backend-grid">
+
+      <div class="choice-grid wide">
         <button
           type="button"
-          class="gpu-backend-card"
+          class="choice-card"
           :class="{ active: selectedBackend === 'auto' }"
           :disabled="busy"
           @click="selectBackend('auto')"
         >
-          <div class="gpu-card-head">
-            <span class="gpu-card-radio" :class="{ on: selectedBackend === 'auto' }"></span>
-            <span class="gpu-card-name">自动（按厂商适配器优先级）</span>
-            <span class="gpu-state-tag ok">推荐</span>
+          <div class="choice-card-head">
+            <span class="choice-radio" :class="{ on: selectedBackend === 'auto' }"></span>
+            <span class="choice-title">自动（按厂商优先级）</span>
+            <span class="inline-status ok"><i class="status-dot ok"></i>推荐</span>
           </div>
-          <p class="gpu-card-desc">{{ autoBackendHint }}</p>
-          <p class="gpu-card-desc" style="color: var(--text-muted)">
-            AMD: Vulkan Video → VAAPI · NVIDIA: NVENC → Vulkan → VAAPI · Intel: VAAPI → Vulkan → QSV
-            （实际以探测结果为准）
-          </p>
+          <p class="choice-desc">{{ autoBackendHint }}</p>
         </button>
 
         <button
           v-for="opt in backendOptions"
           :key="opt.backend"
           type="button"
-          class="gpu-backend-card"
-          :class="{ active: selectedBackend === opt.backend, disabled: !opt.usable }"
+          class="choice-card"
+          :class="{ active: selectedBackend === opt.backend }"
           :disabled="busy || !opt.usable || !opt.implemented"
           :title="opt.notes"
           @click="selectBackend(opt.backend)"
         >
-          <div class="gpu-card-head">
-            <span class="gpu-card-radio" :class="{ on: selectedBackend === opt.backend }"></span>
-            <span class="gpu-card-name">{{ opt.label }}</span>
-            <span class="gpu-state-tag" :class="optionStateClass(opt)">
+          <div class="choice-card-head">
+            <span class="choice-radio" :class="{ on: selectedBackend === opt.backend }"></span>
+            <span class="choice-title">{{ opt.label }}</span>
+            <span class="inline-status" :class="optionStateClass(opt)">
+              <i class="status-dot" :class="optionStateClass(opt)"></i>
               {{ optionStateText(opt) }}
             </span>
           </div>
-          <div class="codec-row">
-            <span v-for="c in opt.codecs" :key="c.codec" class="codec-chip" :class="{ ok: c.encode }">
-              <span class="codec-mark">{{ c.encode ? '✓' : '—' }}</span>{{ codecLabel(c.codec) }}
-            </span>
-          </div>
-          <p class="gpu-card-desc">{{ opt.notes }}</p>
-          <div v-if="opt.features.length" class="gpu-feature-row">
-            <span v-for="f in opt.features" :key="f" class="gpu-feature">
-              {{ featureLabel(f) }}
-            </span>
+          <div class="choice-meta mono">{{ activeCodecsText(opt) }}</div>
+          <div v-if="opt.features.length" class="choice-meta">
+            {{ opt.features.map(featureLabel).join(' · ') }}
           </div>
         </button>
       </div>
@@ -487,17 +487,12 @@ const onSave = () => {
     <section class="panel">
       <div class="gpu-save-bar">
         <div>
-          <div class="gpu-save-title">保存到 gpu.toml</div>
-          <div class="field-hint">
-            保存后写入 <span class="mono">{{ gpu.config_path }}</span>，重启 waydeck-core
-            服务后生效；重启前当前串流仍使用上方“当前生效”的 GPU 与后端。
-          </div>
+          <div style="font-size: 14px; font-weight: 600">应用显卡与后端配置</div>
+          <div class="field-hint">写入 gpu.toml 后需重启 waydeck-core 服务生效。</div>
         </div>
-        <div style="display: flex; gap: 8px; flex-wrap: wrap">
-          <button class="btn" :disabled="busy || !dirty" @click="onReset">还原</button>
-          <button class="btn btn-primary" :disabled="busy || !dirty" @click="onSave">
-            保存 GPU 配置
-          </button>
+        <div class="page-actions">
+          <button class="btn btn-ghost" :disabled="busy || !dirty" @click="onReset">还原</button>
+          <button class="btn btn-primary" :disabled="busy || !dirty" @click="onSave">保存 GPU 配置</button>
         </div>
       </div>
     </section>

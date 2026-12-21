@@ -42,9 +42,26 @@ const registryLoading = ref(false)
 const registryError = ref<string | null>(null)
 const mcpStatus = ref<McpStatusResponse | null>(null)
 const mcpTabRef = ref<InstanceType<typeof McpTab> | null>(null)
+const theme = ref<'dark' | 'light'>('dark')
 const busy = ref(false)
 const offlineErr = ref<string | null>(null)
 const toast = ref<{ msg: string; kind: 'ok' | 'err' } | null>(null)
+
+const applyTheme = (next: 'dark' | 'light') => {
+  theme.value = next
+  document.documentElement.setAttribute('data-theme', next)
+  const meta = document.querySelector('meta[name="theme-color"]')
+  if (meta) meta.setAttribute('content', next === 'light' ? '#eef3f8' : '#0b1119')
+  try {
+    localStorage.setItem('waydeck-theme', next)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const toggleTheme = () => {
+  applyTheme(theme.value === 'dark' ? 'light' : 'dark')
+}
 
 let toastTimer: number | undefined
 let pollTimer: number | undefined
@@ -279,6 +296,10 @@ const onCopyHost = async () => {
 }
 
 onMounted(async () => {
+  const current = document.documentElement.getAttribute('data-theme')
+  if (current === 'light' || current === 'dark') {
+    theme.value = current
+  }
   await Promise.all([
     refreshStatus(),
     refreshGpu(),
@@ -304,13 +325,13 @@ onUnmounted(() => {
 
 <template>
   <div class="app-shell">
-    <aside class="sidebar">
+    <aside class="sidebar glass-chrome">
       <div class="brand">
         <div class="brand-title">
           <span class="brand-dot"></span>
           <span>Waydeck</span>
         </div>
-        <div class="brand-sub">Moonlight 零拷贝串流控制台</div>
+        <div class="brand-sub">零拷贝串流控制台</div>
       </div>
 
       <nav class="nav-list">
@@ -319,17 +340,15 @@ onUnmounted(() => {
         </button>
         <button class="nav-btn" :class="{ active: activeTab === 'gpu' }" @click="activeTab = 'gpu'; refreshGpu()">
           <span>GPU 与编码器</span>
-          <span
-            v-if="status?.active_gpu"
-            class="nav-badge"
-            style="background: var(--accent-soft); color: var(--accent)"
-          >
+          <span v-if="status?.active_gpu" class="nav-meta mono">
             {{ status.active_gpu.vendor.toUpperCase() }}
           </span>
         </button>
         <button class="nav-btn" :class="{ active: activeTab === 'pairing' }" @click="activeTab = 'pairing'; refreshClients()">
           <span>配对管理</span>
-          <span v-if="status?.pending_pin" class="nav-badge">PIN</span>
+          <span v-if="status?.pending_pin" class="nav-alert">
+            <i class="status-dot warn"></i>PIN
+          </span>
         </button>
         <button class="nav-btn" :class="{ active: activeTab === 'tuning' }" @click="activeTab = 'tuning'">
           <span>策略与调参</span>
@@ -339,7 +358,7 @@ onUnmounted(() => {
         </button>
         <button class="nav-btn" :class="{ active: activeTab === 'plugins' }" @click="activeTab = 'plugins'; refreshPlugins(); refreshRegistry()">
           <span>插件管理</span>
-          <span v-if="plugins.length > 0" class="nav-badge" style="background: var(--bg-elevated); color: var(--text-secondary)">
+          <span v-if="plugins.length > 0" class="nav-meta mono">
             {{ plugins.length }}
           </span>
         </button>
@@ -347,38 +366,38 @@ onUnmounted(() => {
           <span>MCP 配置</span>
           <span
             v-if="mcpStatus"
-            class="nav-badge"
-            :style="{
-              background: mcpStatus.enabled ? 'rgba(52, 211, 153, 0.18)' : 'var(--bg-elevated)',
-              color: mcpStatus.enabled ? 'var(--ok)' : 'var(--text-secondary)',
-            }"
-          >
-            {{ mcpStatus.enabled ? 'ON' : 'OFF' }}
-          </span>
+            class="status-dot"
+            :class="mcpStatus.enabled ? 'ok' : 'off'"
+            :title="mcpStatus.enabled ? 'MCP 已启用' : 'MCP 已禁用'"
+          ></span>
         </button>
       </nav>
 
       <div class="sidebar-footer">
         <div class="mono">{{ status?.hostname || 'Waydeck Host' }}</div>
-        <div>已配对设备: {{ status?.paired_count ?? 0 }}</div>
+        <div>已配对 {{ status?.paired_count ?? 0 }} 台设备</div>
       </div>
     </aside>
 
     <div class="main-area">
-      <header class="signal-bar">
+      <header class="signal-bar glass-chrome">
         <div class="signal-left">
-          <span v-if="status?.active_session" class="status-pill live">
-            <i class="pulse-dot"></i>推流中
+          <span v-if="status?.active_session" class="status-indicator live">
+            <i class="status-dot"></i>推流中
           </span>
-          <span v-else-if="status?.pending_pin" class="status-pill pending">
-            <i class="pulse-dot"></i>等待输入 PIN
+          <span v-else-if="status?.pending_pin" class="status-indicator pending">
+            <i class="status-dot"></i>等待输入 PIN
           </span>
-          <span v-else class="status-pill">
-            <i class="pulse-dot"></i>空闲待机
+          <span v-else class="status-indicator off">
+            <i class="status-dot"></i>空闲待机
           </span>
 
           <span v-if="status" class="signal-meta mono">
-            {{ status.fps.toFixed(1) }} FPS · 编码 {{ status.encode_us }} µs · {{ (status.bitrate_kbps / 1000).toFixed(1) }} Mbps
+            <span>{{ status.fps.toFixed(1) }} FPS</span>
+            <span class="signal-sep"></span>
+            <span>编码 {{ status.encode_us }} µs</span>
+            <span class="signal-sep"></span>
+            <span>{{ (status.bitrate_kbps / 1000).toFixed(1) }} Mbps</span>
           </span>
           <span v-else-if="offlineErr" class="signal-meta" style="color: var(--danger)">
             {{ offlineErr }}
@@ -388,18 +407,34 @@ onUnmounted(() => {
         <div class="signal-actions">
           <button
             v-if="status?.pending_pin && activeTab !== 'pairing'"
-            class="btn btn-sm btn-primary"
+            class="btn btn-sm"
             @click="activeTab = 'pairing'"
           >
             前往输入 PIN
           </button>
           <button
             v-if="status?.active_session"
-            class="btn btn-sm"
+            class="btn btn-sm btn-ghost"
             :disabled="busy"
             @click="onForceIdr"
           >
             强制 IDR
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            :aria-label="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'"
+            :title="theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'"
+            style="padding: 5px 8px"
+            @click="toggleTheme"
+          >
+            <svg v-if="theme === 'dark'" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+            <svg v-else width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
           </button>
         </div>
       </header>
@@ -494,7 +529,7 @@ onUnmounted(() => {
       </main>
     </div>
 
-    <div v-if="toast" class="toast" :class="toast.kind">
+    <div v-if="toast" class="toast glass-chrome" :class="toast.kind">
       {{ toast.msg }}
     </div>
   </div>

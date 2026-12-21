@@ -58,7 +58,7 @@ const encodePath = computed(() => {
 .spark-wrap {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
 }
 .spark-legend {
   display: flex;
@@ -79,8 +79,8 @@ const encodePath = computed(() => {
 .swatch {
   display: inline-block;
   width: 10px;
-  height: 3px;
-  border-radius: 2px;
+  height: 2px;
+  border-radius: 1px;
 }
 .swatch.fps {
   background: var(--ok);
@@ -90,24 +90,23 @@ const encodePath = computed(() => {
 }
 .spark-svg {
   width: 100%;
-  height: 120px;
-  background: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
+  height: 136px;
+  background: transparent;
+  border: none;
 }
 .grid-line {
-  stroke: #1e2838;
+  stroke: var(--chart-grid);
   stroke-width: 1;
 }
 .line-fps {
   fill: none;
   stroke: var(--ok);
-  stroke-width: 2;
+  stroke-width: 1.75;
 }
 .line-enc {
   fill: none;
   stroke: var(--accent);
-  stroke-width: 1.75;
-  stroke-dasharray: 4 2;
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
 }
 </style>
