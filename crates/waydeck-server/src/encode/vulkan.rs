@@ -179,6 +179,33 @@ fn select_device(index: i32) -> Result<VulkanDeviceInfo> {
 }
 
 pub fn query_drm_modifiers(device_index: i32, drm_fourcc: u32) -> Vec<u64> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static PROBE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    static MOD_CACHE: OnceLock<Mutex<HashMap<(i32, u32), Vec<u64>>>> = OnceLock::new();
+
+    let cache = MOD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&(device_index, drm_fourcc))
+    {
+        return cached.clone();
+    }
+
+    // Serialize transient Vulkan instance creation/destruction across threads
+    // (e.g. desktop-capture startup racing with VideoEncoder::new on the session thread).
+    let _probe_guard = PROBE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // Re-check cache after acquiring the probe lock.
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&(device_index, drm_fourcc))
+    {
+        return cached.clone();
+    }
+
     let Ok(chosen) = select_device(device_index) else {
         return Vec::new();
     };
@@ -222,6 +249,11 @@ pub fn query_drm_modifiers(device_index: i32, drm_fourcc: u32) -> Vec<u64> {
     }
 
     unsafe { inst.destroy_instance(None) };
+    if !result.is_empty()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.insert((device_index, drm_fourcc), result.clone());
+    }
     result
 }
 

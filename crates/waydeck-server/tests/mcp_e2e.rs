@@ -57,6 +57,7 @@ fn default_test_snapshot() -> WebSnapshot {
             default_height: 1664,
             default_fps: 60,
             force_fixed_pacing: false,
+            macos_keymap: false,
         },
         history: VecDeque::new(),
     }

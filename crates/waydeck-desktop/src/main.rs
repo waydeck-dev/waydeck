@@ -378,6 +378,14 @@ fn cmd_run(args: Cli) -> Result<()> {
         exec_command: None,
         lock_server_resolution: false,
         force_fixed_pacing: args.fixed_pacing,
+        macos_keymap: matches!(
+            std::env::var("WAYDECK_MACOS_KEYMAP")
+                .ok()
+                .as_deref()
+                .map(|v| v.to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        ),
         session_timeout_secs: args.session_timeout_secs,
         max_frames: args.max_frames,
         osd_enabled: false,

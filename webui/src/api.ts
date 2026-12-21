@@ -71,6 +71,7 @@ export interface TuningConfig {
   default_height: number
   default_fps: number
   force_fixed_pacing: boolean
+  macos_keymap: boolean
 }
 
 export interface AppEntryInfo {
@@ -426,5 +427,17 @@ export const api = {
     requestJson<{ ok: boolean; stopped: number; message: string }>(
       '/api/mcp/debug-sessions/stop-all',
       { method: 'POST' },
+    ),
+  getClipboard: (target: 'auto' | 'host' | 'kde' = 'auto') =>
+    requestJson<{ ok: boolean; target: string; wayland_display: string; text: string }>(
+      `/api/clipboard?target=${encodeURIComponent(target)}`,
+    ),
+  setClipboard: (text: string, target: 'auto' | 'host' | 'kde' = 'auto') =>
+    requestJson<{ ok: boolean; target: string; wayland_display: string; bytes: number; message: string }>(
+      '/api/clipboard',
+      {
+        method: 'POST',
+        body: JSON.stringify({ text, target }),
+      },
     ),
 }

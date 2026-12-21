@@ -4,7 +4,8 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ use crate::capture::{
     DesktopCaptureConfig, DesktopCaptureHandle, default_desktop_config_dir,
 };
 use crate::compositor::{CapturedFrame, CompositorConfig, HeadlessCompositorHandle};
-use crate::encode::{EncoderBackend, EncoderConfig, VideoEncoder};
+use crate::encode::{EncodedVideoFrame, EncoderBackend, EncoderConfig, VideoEncoder};
 use waydeck_gpu::{GpuConfig, discover_devices, resolve_gpu};
 use crate::input::{InputManager, InputManagerConfig};
 use crate::mcp::debug_session::DebugEngineConfig;
@@ -193,6 +194,7 @@ pub struct ServerRuntimeConfig {
     pub exec_command: Option<String>,
     pub lock_server_resolution: bool,
     pub force_fixed_pacing: bool,
+    pub macos_keymap: bool,
     pub session_timeout_secs: u64,
     pub max_frames: Option<u64>,
     /// Enable the server-composited stream OSD (floating toolbar + virtual keyboard).
@@ -570,6 +572,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 default_height: cfg.height,
                 default_fps: cfg.fps_num / cfg.fps_den.max(1),
                 force_fixed_pacing: cfg.force_fixed_pacing,
+                macos_keymap: cfg.macos_keymap,
             },
             history: std::collections::VecDeque::new(),
         };
@@ -644,6 +647,8 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     // headless compositor's wl_seat.
     let desktop_input_active = Arc::new(AtomicBool::new(false));
     let input_desktop_flag = Arc::clone(&desktop_input_active);
+    let macos_keymap_active = Arc::new(AtomicBool::new(cfg.macos_keymap));
+    let input_macos_flag = Arc::clone(&macos_keymap_active);
     let input_rx = transport_dyn.input_receiver();
     let input_running = Arc::clone(&running);
     let input_comp = compositor.clone();
@@ -661,6 +666,11 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         let desktop = input_desktop_flag.load(Ordering::Relaxed);
                         was_desktop = desktop;
                         for ev in batch {
+                            let ev = if input_macos_flag.load(Ordering::Relaxed) {
+                                crate::input::remap_macos_key_event(ev)
+                            } else {
+                                ev
+                            };
                             if desktop {
                                 match ev {
                                     InputEvent::Gamepad(_) => {
@@ -858,9 +868,16 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     let mut stat_send_us = 0u64;
     let mut stat_wait_timeouts = 0u32;
     let mut stat_frames = 0u32;
+    let mut stat_q_depth_sum = 0u64;
+    let mut stat_q_depth_n = 0u64;
+    let mut stat_log_latency_sum_us = 0u64;
+    let mut stat_log_latency_n = 0u64;
+    let mut stat_log_cap_lat_sum_us = 0u64;
+    let mut stat_log_cap_lat_n = 0u64;
     let mut window_frames = 0u32;
     let mut last_render_us = 0u32;
     let mut last_encode_us = 0u32;
+    let video_tx = AsyncVideoSender::spawn(transport_dyn.clone());
 
     // OSD live-telemetry accumulators (reset every 250 ms telemetry window).
     let mut last_sent_overlay_rev: u64 = 0;
@@ -973,6 +990,10 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         }
                         if let Some(ff) = patch.force_fixed_pacing {
                             cfg.force_fixed_pacing = ff;
+                        }
+                        if let Some(mk) = patch.macos_keymap {
+                            cfg.macos_keymap = mk;
+                            macos_keymap_active.store(mk, Ordering::Relaxed);
                         }
                         let mut default_mode_changed = false;
                         if let Some(w) = patch.default_width {
@@ -1476,10 +1497,12 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     }
                     active_stream_size = (eff_w, eff_h);
                     active_session = Some(sess);
+                    video_tx.bump_generation();
                 }
                 TransportEvent::SessionEnded { session_id, reason } => {
                     if active_session.as_ref().map(|s| s.session_id) == Some(session_id) {
                         info!(session_id, ?reason, "tearing down session pipeline");
+                        video_tx.bump_generation();
                         active_session = None;
                         encoder = None;
                         last_sent_overlay_rev = 0;
@@ -1890,6 +1913,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
         let force_idr = need_idr || frame_id == 0;
 
         let mut frame_committed_us: Option<u64> = None;
+        let mut frame_ready_us: Option<u64> = None;
 
         // 3. Acquire & encode frame (zero-copy GPU test pattern OR Smithay Direct Scanout DMA-BUF).
         let encoded_opt = match effective_mode {
@@ -1940,8 +1964,16 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         }
                         let committed_us = captured.committed_us();
                         frame_committed_us = Some(committed_us);
+                        frame_ready_us = Some(captured.ready_us());
                         match captured {
-                            CapturedFrame::Dmabuf { release_token, .. } => {
+                            CapturedFrame::Dmabuf {
+                                release_token,
+                                pending_unready_depth,
+                                ..
+                            } => {
+                                stat_q_depth_sum =
+                                    stat_q_depth_sum.saturating_add(pending_unready_depth as u64);
+                                stat_q_depth_n = stat_q_depth_n.saturating_add(1);
                                 let desc = captured.as_dmabuf_descriptor().unwrap();
                                 let sig = (
                                     desc.width,
@@ -1967,26 +1999,29 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                                 push_osd_overlay(&osd, enc, &mut last_sent_overlay_rev);
                                 let enc_t0 = now_us();
                                 let mut release_token = Some(release_token);
+                                // Low-latency backpressure: when the producer already has another
+                                // queued frame waiting in the compositor (`pending_unready_depth > 0`),
+                                // hold the wl_buffer / frame-callback release until VCN encode finishes
+                                // (~1.6 ms) instead of releasing early, gently curbing GPU render-queue
+                                // bloat while keeping zero-delay early release when the queue is empty.
+                                let defer_release_for_backpressure = pending_unready_depth > 0;
                                 let res = enc.encode_dmabuf_with_source_ready(
                                     frame_id,
                                     &desc,
                                     committed_us,
                                     force_idr,
                                     || {
-                                        // Release Direct Scanout wl_buffer + explicit sync
-                                        // release_point AND deliver frame/presentation callbacks
-                                        // as soon as the GPU conversion has consumed the source,
-                                        // before VCN encode + network send, so the game can render
-                                        // its next frame concurrently.
-                                        if let Some(token) = release_token.take() {
+                                        if !defer_release_for_backpressure
+                                            && let Some(token) = release_token.take()
+                                        {
                                             comp.release_dmabuf_and_signal(token, pres_ms);
                                         }
                                     },
                                 );
                                 stat_enc_call_us = stat_enc_call_us
                                     .saturating_add(now_us().saturating_sub(enc_t0));
-                                // Fallback: ensure the buffer is released even if the encoder
-                                // failed before reaching the source-ready callback.
+                                // Release either on deferred backpressure or as a fallback if the
+                                // encoder failed before reaching the source-ready callback.
                                 if let Some(token) = release_token {
                                     comp.release_dmabuf_and_signal(token, pres_ms);
                                 }
@@ -2078,6 +2113,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                         total_desktop_frames = total_desktop_frames.saturating_add(1);
                         let committed_us = captured.committed_us();
                         frame_committed_us = Some(committed_us);
+                        frame_ready_us = Some(captured.ready_us());
                         match captured {
                             CapturedFrame::Dmabuf { .. } => {
                                 let desc = captured.as_dmabuf_descriptor().unwrap();
@@ -2184,50 +2220,64 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
             last_encode_us = encoded.encode_us as u32;
 
             let fec_m = link_ctrl.current_fec_m();
-            let send_t0 = now_us();
-            let send_res = transport_dyn.send_video_frame(&encoded, fec_m);
-            stat_send_us = stat_send_us.saturating_add(now_us().saturating_sub(send_t0));
-            stat_frames = stat_frames.saturating_add(1);
-            match send_res {
-                Ok(stats) => {
-                    stat_window_bytes = stat_window_bytes.saturating_add(stats.bytes_sent as u64);
-                    if stats.packets_sent > 0 {
-                        if osd.is_some() {
-                            stat_window_frames = stat_window_frames.saturating_add(1);
-                            if let Some(committed_us) = frame_committed_us {
-                                stat_window_latency_sum_us = stat_window_latency_sum_us
-                                    .saturating_add(now_us().saturating_sub(committed_us));
-                                stat_window_latency_n = stat_window_latency_n.saturating_add(1);
-                            }
-                        }
-                        if encoded.is_keyframe {
-                            need_idr = false;
-                            idr_count += 1;
-                            last_idr_sent_us = now_us();
-                        }
-                        frame_id = frame_id.wrapping_add(1);
-                        total_frames_sent += 1;
-                        window_frames += 1;
-                    } else if encoded.is_keyframe {
-                        // Peer UDP endpoint not yet learned (e.g. awaiting Moonlight VideoPing):
-                        // keep requesting IDR so the very first delivered frame is a clean keyframe!
-                        need_idr = true;
-                    }
-                }
-                Err(e) => {
-                    debug!(error = %e, frame_id, "send_video_frame failed");
-                }
+            if encoded.is_keyframe {
+                // Clear immediately so the next frame does not emit a duplicate IDR while the
+                // async sender thread is transmitting this keyframe; if the UDP peer was not
+                // yet learned (`packets_sent == 0`), the outcome handler re-arms `need_idr`.
+                need_idr = false;
             }
+            frame_id = frame_id.wrapping_add(1);
+            video_tx.submit(encoded, fec_m, frame_committed_us, frame_ready_us);
+        }
 
-            if let Some(limit) = cfg.max_frames
-                && total_frames_sent >= limit
-            {
-                info!(
-                    total_frames_sent,
-                    "reached --max-frames limit; stopping cleanly"
-                );
-                break;
+        // Drain completed async video transmissions and fold their stats into telemetry.
+        for outcome in video_tx.drain_outcomes() {
+            stat_send_us = stat_send_us.saturating_add(outcome.send_us);
+            stat_frames = stat_frames.saturating_add(1);
+            if outcome.ok {
+                stat_window_bytes = stat_window_bytes.saturating_add(outcome.bytes_sent as u64);
+                if outcome.packets_sent > 0 {
+                    if let Some(ready_us) = outcome.ready_us {
+                        let cap_lat_us = outcome.completed_us.saturating_sub(ready_us);
+                        stat_log_cap_lat_sum_us =
+                            stat_log_cap_lat_sum_us.saturating_add(cap_lat_us);
+                        stat_log_cap_lat_n = stat_log_cap_lat_n.saturating_add(1);
+                    }
+                    if let Some(committed_us) = outcome.committed_us {
+                        let lat_us = outcome.completed_us.saturating_sub(committed_us);
+                        stat_log_latency_sum_us = stat_log_latency_sum_us.saturating_add(lat_us);
+                        stat_log_latency_n = stat_log_latency_n.saturating_add(1);
+                        if osd.is_some() {
+                            stat_window_latency_sum_us =
+                                stat_window_latency_sum_us.saturating_add(lat_us);
+                            stat_window_latency_n = stat_window_latency_n.saturating_add(1);
+                        }
+                    }
+                    if osd.is_some() {
+                        stat_window_frames = stat_window_frames.saturating_add(1);
+                    }
+                    if outcome.is_keyframe {
+                        idr_count += 1;
+                        last_idr_sent_us = outcome.completed_us;
+                    }
+                    total_frames_sent += 1;
+                    window_frames += 1;
+                } else if outcome.is_keyframe {
+                    // Peer UDP endpoint not yet learned (e.g. awaiting Moonlight VideoPing):
+                    // keep requesting IDR so the very first delivered frame is a clean keyframe!
+                    need_idr = true;
+                }
             }
+        }
+
+        if let Some(limit) = cfg.max_frames
+            && total_frames_sent >= limit
+        {
+            info!(
+                total_frames_sent,
+                "reached --max-frames limit; stopping cleanly"
+            );
+            break;
         }
 
         // 4. Periodic 1Hz clean-link recovery tick (gradually relaxes FEC & recovers bitrate)
@@ -2409,6 +2459,21 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 };
                 let source_fps = total_commits.saturating_sub(last_log_total_commits) as f64
                     / log_elapsed_s.max(0.001);
+                let avg_host_lat_ms = if stat_log_latency_n > 0 {
+                    (stat_log_latency_sum_us as f64 / stat_log_latency_n as f64) / 1000.0
+                } else {
+                    0.0
+                };
+                let avg_cap_lat_ms = if stat_log_cap_lat_n > 0 {
+                    (stat_log_cap_lat_sum_us as f64 / stat_log_cap_lat_n as f64) / 1000.0
+                } else {
+                    0.0
+                };
+                let avg_q_depth = if stat_q_depth_n > 0 {
+                    stat_q_depth_sum as f64 / stat_q_depth_n as f64
+                } else {
+                    0.0
+                };
                 info!(
                     frames = total_frames_sent,
                     fps = format!("{:.1}", log_fps),
@@ -2417,6 +2482,9 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                     cap_us = avg_cap_us,
                     enc_call_us = avg_enc_call_us,
                     send_us = avg_send_us,
+                    host_lat_ms = format!("{:.1}", avg_host_lat_ms),
+                    cap_lat_ms = format!("{:.1}", avg_cap_lat_ms),
+                    q_depth = format!("{:.2}", avg_q_depth),
                     wait_timeouts = stat_wait_timeouts,
                     compute_us = last_render_us,
                     encode_us = last_encode_us,
@@ -2437,6 +2505,12 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
                 stat_send_us = 0;
                 stat_wait_timeouts = 0;
                 stat_frames = 0;
+                stat_q_depth_sum = 0;
+                stat_q_depth_n = 0;
+                stat_log_latency_sum_us = 0;
+                stat_log_latency_n = 0;
+                stat_log_cap_lat_sum_us = 0;
+                stat_log_cap_lat_n = 0;
             }
 
             window_frames = 0;
@@ -2445,6 +2519,7 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     }
 
     // Clean teardown: stop managed apps, child process group, audio, encoder, input pump, then join compositor cleanly.
+    video_tx.shutdown();
     let _ = app_manager.stop();
     drop(audio_pipeline);
     drop(encoder);
@@ -2473,6 +2548,137 @@ pub fn run_server(mut cfg: ServerRuntimeConfig, running: Arc<AtomicBool>) -> Res
     }
     drop(desktop_capture);
     Ok(())
+}
+
+struct VideoSendJob {
+    generation: u64,
+    frame: EncodedVideoFrame,
+    fec_m: u16,
+    committed_us: Option<u64>,
+    ready_us: Option<u64>,
+}
+
+struct VideoSendOutcome {
+    generation: u64,
+    ok: bool,
+    bytes_sent: usize,
+    packets_sent: usize,
+    send_us: u64,
+    is_keyframe: bool,
+    committed_us: Option<u64>,
+    ready_us: Option<u64>,
+    completed_us: u64,
+}
+
+/// Dedicated background thread for UDP video packetization and inter-packet pacing,
+/// overlapping ~2 ms Moonlight network pacing with the next frame's GPU capture/encode.
+struct AsyncVideoSender {
+    generation: Arc<AtomicU64>,
+    job_tx: Option<mpsc::SyncSender<VideoSendJob>>,
+    outcome_rx: mpsc::Receiver<VideoSendOutcome>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl AsyncVideoSender {
+    fn spawn(transport: Arc<dyn SessionTransport>) -> Self {
+        let generation = Arc::new(AtomicU64::new(1));
+        let worker_gen = Arc::clone(&generation);
+        // Depth 2 lets the encode loop stay one frame ahead of UDP pacing while applying
+        // natural backpressure if the network socket genuinely stalls.
+        let (job_tx, job_rx) = mpsc::sync_channel::<VideoSendJob>(2);
+        let (outcome_tx, outcome_rx) = mpsc::channel::<VideoSendOutcome>();
+        let worker = thread::Builder::new()
+            .name("waydeck-video-tx".into())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    if job.generation != worker_gen.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let send_t0 = now_us();
+                    let res = transport.send_video_frame(&job.frame, job.fec_m);
+                    let completed_us = now_us();
+                    let send_us = completed_us.saturating_sub(send_t0);
+                    let outcome = match res {
+                        Ok(stats) => VideoSendOutcome {
+                            generation: job.generation,
+                            ok: true,
+                            bytes_sent: stats.bytes_sent,
+                            packets_sent: stats.packets_sent,
+                            send_us,
+                            is_keyframe: job.frame.is_keyframe,
+                            committed_us: job.committed_us,
+                            ready_us: job.ready_us,
+                            completed_us,
+                        },
+                        Err(e) => {
+                            debug!(error = %e, frame_id = job.frame.frame_id, "send_video_frame failed");
+                            VideoSendOutcome {
+                                generation: job.generation,
+                                ok: false,
+                                bytes_sent: 0,
+                                packets_sent: 0,
+                                send_us,
+                                is_keyframe: job.frame.is_keyframe,
+                                committed_us: job.committed_us,
+                                ready_us: job.ready_us,
+                                completed_us,
+                            }
+                        }
+                    };
+                    let _ = outcome_tx.send(outcome);
+                }
+            })
+            .expect("spawn waydeck-video-tx thread");
+        Self {
+            generation,
+            job_tx: Some(job_tx),
+            outcome_rx,
+            worker: Some(worker),
+        }
+    }
+
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        while self.outcome_rx.try_recv().is_ok() {}
+    }
+
+    fn submit(
+        &self,
+        frame: EncodedVideoFrame,
+        fec_m: u16,
+        committed_us: Option<u64>,
+        ready_us: Option<u64>,
+    ) {
+        if let Some(ref tx) = self.job_tx {
+            let job = VideoSendJob {
+                generation: self.generation.load(Ordering::Relaxed),
+                frame,
+                fec_m,
+                committed_us,
+                ready_us,
+            };
+            let _ = tx.send(job);
+        }
+    }
+
+    fn drain_outcomes(&self) -> Vec<VideoSendOutcome> {
+        let cur = self.generation.load(Ordering::Relaxed);
+        let mut out = Vec::new();
+        while let Ok(item) = self.outcome_rx.try_recv() {
+            if item.generation == cur {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    fn shutdown(mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.job_tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

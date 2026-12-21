@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import {
+  api,
   computeScaledResolution,
   type ActiveSessionInfo,
   type RateControlStrategy,
@@ -228,6 +229,53 @@ const applyPreset = (preset: ScenePreset) => {
 const activeStrategyMeta = computed(
   () => strategyCards.find((s) => s.value === draft.rate_control_strategy) ?? strategyCards[2],
 )
+
+const toggleMacosKeymap = () => {
+  const next = !draft.macos_keymap
+  draft.macos_keymap = next
+  emit('save', { macos_keymap: next })
+}
+
+const clipTarget = ref<'auto' | 'host' | 'kde'>('auto')
+const clipText = ref('')
+const clipStatus = ref('')
+const clipBusy = ref(false)
+
+const pullClipboard = async () => {
+  clipBusy.value = true
+  clipStatus.value = ''
+  try {
+    const res = await api.getClipboard(clipTarget.value)
+    clipText.value = res.text
+    clipStatus.value = `已从 ${res.target} (${res.wayland_display}) 读取 ${res.text.length} 字符`
+  } catch (e) {
+    clipStatus.value = `读取失败: ${e instanceof Error ? e.message : String(e)}`
+  } finally {
+    clipBusy.value = false
+  }
+}
+
+const pushClipboard = async () => {
+  clipBusy.value = true
+  clipStatus.value = ''
+  try {
+    const res = await api.setClipboard(clipText.value, clipTarget.value)
+    clipStatus.value = `已写入 ${res.target} (${res.wayland_display}) · ${res.bytes} 字节`
+  } catch (e) {
+    clipStatus.value = `写入失败: ${e instanceof Error ? e.message : String(e)}`
+  } finally {
+    clipBusy.value = false
+  }
+}
+
+const copyLocalClipboard = async () => {
+  try {
+    await navigator.clipboard.writeText(clipText.value)
+    clipStatus.value = '已复制到本机剪贴板'
+  } catch (e) {
+    clipStatus.value = `复制到本机失败: ${e instanceof Error ? e.message : String(e)}`
+  }
+}
 </script>
 
 <template>
@@ -474,6 +522,61 @@ const activeStrategyMeta = computed(
         </label>
         <span class="field-hint">Moonlight 客户端默认采用固定帧周期；Native 客户端关闭后启用虚拟 VSync PLL。</span>
       </div>
+    </div>
+  </section>
+
+  <!-- 远程桌面：macOS 键盘映射 & 共享剪贴板 -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2 class="panel-title">远程桌面：键盘映射与共享剪贴板</h2>
+      <span class="tag-live">实时生效</span>
+    </div>
+    <div class="form-grid" style="margin-bottom: 14px">
+      <div class="field" style="grid-column: 1 / -1">
+        <label class="switch-row" style="cursor: pointer">
+          <input
+            :checked="draft.macos_keymap"
+            type="checkbox"
+            @change="toggleMacosKeymap"
+          />
+          <span>启用 macOS 键盘映射（互换 Command ⌘ ↔ Control ⌃）</span>
+        </label>
+        <span class="field-hint">
+          从 MacBook 使用 Moonlight 连接 Linux 桌面或隔离 KDE 时开启，使 Cmd+C / Cmd+V / Cmd+W / Cmd+T 等快捷键映射为 Ctrl 组合键；也可通过环境变量 <code>WAYDECK_MACOS_KEYMAP=1</code> 默认开启。
+        </span>
+      </div>
+    </div>
+    <div class="field">
+      <div class="field-row" style="gap: 8px; flex-wrap: wrap">
+        <label>共享剪贴板（通过 WebUI 与宿主机 / 隔离 KDE 同步）</label>
+        <select v-model="clipTarget" class="input-text" style="width: auto">
+          <option value="auto">自动（跟随当前会话）</option>
+          <option value="host">宿主机 Desktop</option>
+          <option value="kde">隔离 KDE 桌面</option>
+        </select>
+      </div>
+      <textarea
+        v-model="clipText"
+        class="input-text mono"
+        rows="4"
+        placeholder="在此粘贴要发送到远程桌面的文本，或点击“读取远程剪贴板”..."
+        style="width: 100%; resize: vertical; margin-top: 8px"
+      />
+      <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px">
+        <button class="btn btn-primary" :disabled="clipBusy" @click="pushClipboard">
+          发送到远程剪贴板
+        </button>
+        <button class="btn" :disabled="clipBusy" @click="pullClipboard">
+          读取远程剪贴板
+        </button>
+        <button class="btn" :disabled="!clipText" @click="copyLocalClipboard">
+          复制到本机
+        </button>
+        <span v-if="clipStatus" class="field-hint" style="margin: 0">{{ clipStatus }}</span>
+      </div>
+      <span class="field-hint" style="margin-top: 6px; display: block">
+        注：标准 Moonlight 协议本身不包含双向剪贴板同步通道，这里通过宿主机 <code>wl-copy</code> / <code>wl-paste</code> 与 WebUI 桥接。
+      </span>
     </div>
   </section>
 

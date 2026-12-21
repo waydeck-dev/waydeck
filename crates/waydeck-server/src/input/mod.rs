@@ -592,6 +592,51 @@ impl VirtualUinputAbsPointer {
     }
 }
 
+/// Remaps macOS-style modifier keys (`Command` / `Control`) for Linux remote desktops.
+/// Swaps `KEY_LEFTMETA` (125) <-> `KEY_LEFTCTRL` (29), `KEY_RIGHTMETA` (126) <-> `KEY_RIGHTCTRL` (97),
+/// and the corresponding `KeyModifiers` bits so `Cmd+C`/`Cmd+V`/`Cmd+W`/`Cmd+T` work as `Ctrl+*`.
+pub fn remap_macos_key_event(ev: InputEvent) -> InputEvent {
+    let InputEvent::Key {
+        evdev_code,
+        pressed,
+        modifiers,
+    } = ev
+    else {
+        return ev;
+    };
+    let evdev_code = match evdev_code {
+        125 => 29,  // KEY_LEFTMETA -> KEY_LEFTCTRL
+        29 => 125,  // KEY_LEFTCTRL -> KEY_LEFTMETA
+        126 => 97,  // KEY_RIGHTMETA -> KEY_RIGHTCTRL
+        97 => 126,  // KEY_RIGHTCTRL -> KEY_RIGHTMETA
+        other => other,
+    };
+    let mut mapped = modifiers;
+    mapped.remove(
+        waydeck_proto::KeyModifiers::LEFT_META
+            | waydeck_proto::KeyModifiers::RIGHT_META
+            | waydeck_proto::KeyModifiers::LEFT_CTRL
+            | waydeck_proto::KeyModifiers::RIGHT_CTRL,
+    );
+    if modifiers.contains(waydeck_proto::KeyModifiers::LEFT_META) {
+        mapped |= waydeck_proto::KeyModifiers::LEFT_CTRL;
+    }
+    if modifiers.contains(waydeck_proto::KeyModifiers::RIGHT_META) {
+        mapped |= waydeck_proto::KeyModifiers::RIGHT_CTRL;
+    }
+    if modifiers.contains(waydeck_proto::KeyModifiers::LEFT_CTRL) {
+        mapped |= waydeck_proto::KeyModifiers::LEFT_META;
+    }
+    if modifiers.contains(waydeck_proto::KeyModifiers::RIGHT_CTRL) {
+        mapped |= waydeck_proto::KeyModifiers::RIGHT_META;
+    }
+    InputEvent::Key {
+        evdev_code,
+        pressed,
+        modifiers: mapped,
+    }
+}
+
 /// Manages session virtual devices (Xbox 360 gamepad + optional uinput KBM)
 /// while letting compositor mode route keyboard/mouse directly into the isolated Smithay `wl_seat`.
 pub struct InputManager {
@@ -706,5 +751,56 @@ impl InputManager {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use waydeck_proto::KeyModifiers;
+
+    #[test]
+    fn macos_keymap_swaps_meta_and_ctrl() {
+        let ev = InputEvent::Key {
+            evdev_code: 125, // KEY_LEFTMETA
+            pressed: true,
+            modifiers: KeyModifiers::LEFT_META | KeyModifiers::LEFT_SHIFT,
+        };
+        assert_eq!(
+            remap_macos_key_event(ev),
+            InputEvent::Key {
+                evdev_code: 29, // KEY_LEFTCTRL
+                pressed: true,
+                modifiers: KeyModifiers::LEFT_CTRL | KeyModifiers::LEFT_SHIFT,
+            }
+        );
+
+        let ev_ctrl = InputEvent::Key {
+            evdev_code: 97, // KEY_RIGHTCTRL
+            pressed: false,
+            modifiers: KeyModifiers::RIGHT_CTRL,
+        };
+        assert_eq!(
+            remap_macos_key_event(ev_ctrl),
+            InputEvent::Key {
+                evdev_code: 126, // KEY_RIGHTMETA
+                pressed: false,
+                modifiers: KeyModifiers::RIGHT_META,
+            }
+        );
+
+        let ev_c = InputEvent::Key {
+            evdev_code: 46, // KEY_C
+            pressed: true,
+            modifiers: KeyModifiers::LEFT_META,
+        };
+        assert_eq!(
+            remap_macos_key_event(ev_c),
+            InputEvent::Key {
+                evdev_code: 46,
+                pressed: true,
+                modifiers: KeyModifiers::LEFT_CTRL,
+            }
+        );
     }
 }

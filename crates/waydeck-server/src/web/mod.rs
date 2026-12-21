@@ -122,6 +122,8 @@ pub struct TuningConfig {
     pub default_height: u32,
     pub default_fps: u32,
     pub force_fixed_pacing: bool,
+    #[serde(default)]
+    pub macos_keymap: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -138,6 +140,7 @@ pub struct TuningConfigPatch {
     pub default_height: Option<u32>,
     pub default_fps: Option<u32>,
     pub force_fixed_pacing: Option<bool>,
+    pub macos_keymap: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -613,6 +616,103 @@ fn handle_http_conn(mut stream: TcpStream, ctx: Arc<WebSharedContext>) {
     );
 }
 
+fn resolve_clipboard_display(
+    requested: Option<&str>,
+    active_app_id: Option<&str>,
+) -> Option<(&'static str, String)> {
+    let kde_sock_exists = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|d| std::path::PathBuf::from(d).join("wayland-waydeck-kde").exists())
+        .unwrap_or(false);
+    let host_display = std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.is_empty());
+
+    match requested.unwrap_or("auto") {
+        "kde" => Some(("kde", "wayland-waydeck-kde".into())),
+        "host" => host_display.map(|d| ("host", d)),
+        _ => {
+            if active_app_id == Some("kde-desktop") && kde_sock_exists {
+                Some(("kde", "wayland-waydeck-kde".into()))
+            } else {
+                host_display.map(|d| ("host", d))
+            }
+        }
+    }
+}
+
+fn read_wayland_clipboard(wayland_display: &str) -> Result<String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("wl-paste")
+        .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
+        .env("WAYLAND_DISPLAY", wayland_display)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to execute wl-paste (install wl-clipboard)")?;
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let out = child.wait_with_output()?;
+            if status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("Nothing is copied") || stderr.contains("no selection") {
+                return Ok(String::new());
+            }
+            // Retry once with generic `text` MIME (some apps offer `text/plain` without charset),
+            // never bare `wl-paste` so binary/image selections do not dump raw PNG bytes into JSON.
+            let fallback = Command::new("wl-paste")
+                .args(["--no-newline", "--type", "text"])
+                .env("WAYLAND_DISPLAY", wayland_display)
+                .output();
+            if let Ok(fb) = fallback {
+                if fb.status.success() {
+                    return Ok(String::from_utf8_lossy(&fb.stdout).into_owned());
+                }
+                let fb_err = String::from_utf8_lossy(&fb.stderr);
+                if fb_err.contains("Nothing is copied")
+                    || fb_err.contains("no selection")
+                    || fb_err.contains("not available")
+                {
+                    return Ok(String::new());
+                }
+            }
+            if stderr.contains("not available") {
+                return Ok(String::new());
+            }
+            anyhow::bail!("{}", stderr.trim());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("wl-paste timed out");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn write_wayland_clipboard(wayland_display: &str, text: &str) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("wl-copy")
+        .args(["--type", "text/plain;charset=utf-8"])
+        .env("WAYLAND_DISPLAY", wayland_display)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to execute wl-copy (install wl-clipboard)")?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    // `wl-copy` forks a background daemon to keep serving the selection and exits quickly.
+    let status = child.wait()?;
+    if !status.success() {
+        anyhow::bail!("wl-copy exited with status {status}");
+    }
+    Ok(())
+}
+
 fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/status") => {
@@ -724,6 +824,62 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
             ("200 OK", serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".into()))
         }
 
+        ("GET", "/api/clipboard") => {
+            let active_app_id = ctx.snapshot.lock().unwrap().active_app_id.clone();
+            let requested = req.query.get("target").map(String::as_str);
+            let Some((target, display)) =
+                resolve_clipboard_display(requested, active_app_id.as_deref())
+            else {
+                return ("400 Bad Request", json_err("无法确定目标 Wayland 会话显示"));
+            };
+            match read_wayland_clipboard(&display) {
+                Ok(text) => (
+                    "200 OK",
+                    serde_json::json!({
+                        "ok": true,
+                        "target": target,
+                        "wayland_display": display,
+                        "text": text,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => ("500 Internal Server Error", json_err(&format!("读取剪贴板失败: {e}"))),
+            }
+        }
+
+        ("POST", "/api/clipboard") => {
+            #[derive(Deserialize)]
+            struct ClipboardWriteReq {
+                text: String,
+                #[serde(default)]
+                target: Option<String>,
+            }
+            let Ok(payload) = serde_json::from_slice::<ClipboardWriteReq>(&req.body) else {
+                return ("400 Bad Request", json_err("invalid clipboard JSON"));
+            };
+            let active_app_id = ctx.snapshot.lock().unwrap().active_app_id.clone();
+            let Some((target, display)) =
+                resolve_clipboard_display(payload.target.as_deref(), active_app_id.as_deref())
+            else {
+                return ("400 Bad Request", json_err("无法确定目标 Wayland 会话显示"));
+            };
+            let bytes = payload.text.len();
+            match write_wayland_clipboard(&display, &payload.text) {
+                Ok(()) => (
+                    "200 OK",
+                    serde_json::json!({
+                        "ok": true,
+                        "target": target,
+                        "wayland_display": display,
+                        "bytes": bytes,
+                        "message": "已写入远程桌面剪贴板"
+                    })
+                    .to_string(),
+                ),
+                Err(e) => ("500 Internal Server Error", json_err(&format!("写入剪贴板失败: {e}"))),
+            }
+        }
+
         ("POST", "/api/config") => {
             let Ok(patch) = serde_json::from_slice::<TuningConfigPatch>(&req.body) else {
                 return ("400 Bad Request", json_err("invalid config patch JSON"));
@@ -797,6 +953,9 @@ fn dispatch_api(req: &HttpReq, ctx: &WebSharedContext) -> (&'static str, String)
                 }
                 if let Some(ff) = patch.force_fixed_pacing {
                     snap.config.force_fixed_pacing = ff;
+                }
+                if let Some(mk) = patch.macos_keymap {
+                    snap.config.macos_keymap = mk;
                 }
                 snap.config.clone()
             };

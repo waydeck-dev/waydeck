@@ -3,7 +3,7 @@ pub mod color_management;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -66,7 +66,9 @@ use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::channel as calloop_channel;
 use smithay::reexports::calloop::generic::Generic;
-use smithay::reexports::calloop::{EventLoop, Interest, Mode as CalloopMode, PostAction};
+use smithay::reexports::calloop::{
+    EventLoop, Interest, LoopHandle, Mode as CalloopMode, PostAction, RegistrationToken,
+};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
@@ -233,7 +235,13 @@ pub enum CapturedFrame {
         color_space: SurfaceColorSpace,
         hdr_metadata: Option<HdrMetadata>,
         committed_us: u64,
+        /// Monotonic timestamp (us) when the producer's GPU work finished (`sync_fd` signaled)
+        /// and the frame entered the compositor's ready slot.
+        ready_us: u64,
         release_token: u64,
+        /// Number of additional unready DMA-BUF frames still rendering on the GPU when
+        /// this ready frame was captured.
+        pending_unready_depth: usize,
     },
     Shm {
         pixels: Vec<u8>,
@@ -251,6 +259,13 @@ impl CapturedFrame {
     pub fn committed_us(&self) -> u64 {
         match self {
             Self::Dmabuf { committed_us, .. } | Self::Shm { committed_us, .. } => *committed_us,
+        }
+    }
+
+    pub fn ready_us(&self) -> u64 {
+        match self {
+            Self::Dmabuf { ready_us, .. } => *ready_us,
+            Self::Shm { committed_us, .. } => *committed_us,
         }
     }
 
@@ -635,16 +650,21 @@ impl ClientData for ClientState {
 }
 
 struct StoredDmabuf {
+    seq: u64,
     dmabuf: Dmabuf,
     buffer: WlBuffer,
     acquire_point: Option<DrmSyncPoint>,
-    /// Cached sync_file exported from `acquire_point` so we can poll GPU readiness without
-    /// repeating ioctls, then hand the fd directly to the Vulkan encoder.
+    /// Cached sync_file exported from `acquire_point` so we can watch GPU readiness on
+    /// `calloop` without repeating ioctls, then hand the fd directly to the Vulkan encoder.
     acquire_sync_fd: Option<OwnedFd>,
+    /// Active `calloop` one-shot watcher registered on a dup of `acquire_sync_fd`.
+    watch_token: Option<RegistrationToken>,
     release_point: Option<DrmSyncPoint>,
     color_space: SurfaceColorSpace,
     hdr_metadata: Option<HdrMetadata>,
     committed_us: u64,
+    /// Monotonic timestamp (us) when this DMA-BUF became GPU-ready.
+    ready_us: u64,
 }
 
 fn sync_fd_is_signaled(fd: RawFd) -> bool {
@@ -686,73 +706,76 @@ impl StoredDmabuf {
     }
 }
 
-/// Maximum number of unconsumed DMA-BUF commits held by the compositor.
-/// Keeping up to 2 pending frames preserves an in-flight frame that is already halfway
-/// through GPU rendering when a 2-frame-in-flight game commits the next frame, avoiding
-/// a 1:2 half-rate stall loop while staying friendly to 3-buffer swapchains.
-const MAX_PENDING_DMABUFS: usize = 2;
+/// Maximum number of unready (still rendering on GPU) DMA-BUF commits tracked by the
+/// compositor's async `sync_fd` watcher pool. Sizing to 3 matches standard triple-buffered
+/// Vulkan/DXVK/VKD3D swapchains so an actively rendering frame is never evicted prematurely,
+/// while ready frames are collapsed into a single latest-ready slot (zero queue bloat).
+const MAX_PENDING_UNREADY_DMABUFS: usize = 3;
 
-/// Pushes a newly committed DMA-BUF into the bounded FIFO queue, compacting superseded
-/// already-ready frames and invoking `on_drop` for any evicted buffers so their Wayland
-/// leases are released immediately.
-fn push_pending_dmabuf<T>(
-    queue: &mut VecDeque<T>,
+/// Promotes a newly GPU-ready frame into the single `latest_ready` slot, releasing any
+/// superseded unconsumed ready frame via `on_drop`.
+fn store_latest_ready<T>(
+    latest_ready: &mut Option<T>,
     frame: T,
-    max_len: usize,
-    mut is_ready: impl FnMut(&mut T) -> bool,
     mut on_drop: impl FnMut(T),
 ) {
-    // Compact multiple already-signaled frames down to the newest ready one before pushing,
-    // so fast producers (e.g. 300+ fps menus) never hoard stale ready buffers.
-    let mut last_ready_idx = None;
-    for (idx, item) in queue.iter_mut().enumerate() {
-        if is_ready(item) {
-            last_ready_idx = Some(idx);
-        }
+    if let Some(prev) = latest_ready.replace(frame) {
+        on_drop(prev);
     }
-    if let Some(keep_idx) = last_ready_idx {
-        for _ in 0..keep_idx {
-            if let Some(stale) = queue.pop_front() {
-                on_drop(stale);
-            }
-        }
-    }
+}
 
-    queue.push_back(frame);
-    while queue.len() > max_len.max(1) {
-        if let Some(evicted) = queue.pop_front() {
+/// Inserts an unready frame into the bounded `unready` pool, evicting the oldest unready
+/// frame only if the pool exceeds `max_unready`.
+fn push_unready_dmabuf<T>(
+    unready: &mut VecDeque<T>,
+    frame: T,
+    max_unready: usize,
+    mut on_drop: impl FnMut(T),
+) {
+    unready.push_back(frame);
+    while unready.len() > max_unready.max(1) {
+        if let Some(evicted) = unready.pop_front() {
             on_drop(evicted);
         }
     }
 }
 
-/// Pops the best DMA-BUF to encode next:
-/// - If one or more queued frames have already finished GPU rendering (`is_ready`), drop
-///   all older frames and return the newest ready frame (0 ms fence wait, zero stale lag).
-/// - Otherwise, return the oldest pending frame (FIFO) so the encoder waits only for the
-///   frame closest to completion instead of stalling for 2x GPU frame time on the tail.
-fn pop_next_dmabuf<T>(
-    queue: &mut VecDeque<T>,
+/// Drains any items in `unready` that have already finished GPU rendering (`is_ready`),
+/// promoting only the newest ready frame into `latest_ready` and dropping older ready ones.
+/// Returns `true` if at least one frame was promoted.
+fn drain_ready_from_unready<T>(
+    unready: &mut VecDeque<T>,
+    latest_ready: &mut Option<T>,
     mut is_ready: impl FnMut(&mut T) -> bool,
+    mut on_promote: impl FnMut(&mut T),
     mut on_drop: impl FnMut(T),
-) -> Option<T> {
-    if queue.is_empty() {
-        return None;
-    }
+) -> bool {
     let mut last_ready_idx = None;
-    for (idx, item) in queue.iter_mut().enumerate() {
+    for (idx, item) in unready.iter_mut().enumerate() {
         if is_ready(item) {
             last_ready_idx = Some(idx);
         }
     }
-    if let Some(ready_idx) = last_ready_idx {
-        for _ in 0..ready_idx {
-            if let Some(stale) = queue.pop_front() {
-                on_drop(stale);
+    let Some(ready_idx) = last_ready_idx else {
+        return false;
+    };
+    let mut promoted = None;
+    for idx in 0..=ready_idx {
+        if let Some(item) = unready.pop_front() {
+            if idx == ready_idx {
+                promoted = Some(item);
+            } else {
+                on_drop(item);
             }
         }
     }
-    queue.pop_front()
+    if let Some(mut frame) = promoted {
+        on_promote(&mut frame);
+        store_latest_ready(latest_ready, frame, on_drop);
+        true
+    } else {
+        false
+    }
 }
 
 struct StoredShm {
@@ -1279,13 +1302,18 @@ struct CompositorStateInner {
     /// aspect-fit letterboxing when mapping pointer coordinates into standalone game windows.
     active_frame_size: Option<(u32, u32)>,
 
-    /// Bounded FIFO queue of unconsumed DMA-BUF commits from the active surface.
-    /// Ordering oldest→newest lets `capture_latest_frame` prefer the newest already-ready
-    /// frame (0 ms wait) and otherwise pick the oldest in-flight frame (closest to GPU
-    /// completion), eliminating the 1:2 half-rate stall under 2-frame-in-flight GPU loads.
-    pending_dmabufs: VecDeque<StoredDmabuf>,
+    /// Calloop handle used to register one-shot `sync_fd` readiness watchers so GPU render
+    /// completion promotes DMA-BUFs asynchronously without ever blocking the session encoder.
+    loop_handle: LoopHandle<'static, CompositorStateInner>,
+    next_dmabuf_seq: u64,
+    /// Unready DMA-BUF commits whose GPU `acquire_point` (`sync_fd`) has not signaled yet.
+    /// Never handed to the session thread until GPU rendering completes.
+    pending_unready_dmabufs: VecDeque<StoredDmabuf>,
+    /// Single latest-ready DMA-BUF slot (100% GPU-completed). Overwriting drops any older
+    /// unconsumed ready frame immediately so capture latency stays strictly bounded.
+    latest_ready_dmabuf: Option<StoredDmabuf>,
     /// Most recently committed unconsumed SHM frame from the active surface (mutually
-    /// exclusive with `pending_dmabufs`).
+    /// exclusive with `latest_ready_dmabuf` / `pending_unready_dmabufs`).
     latest_shm: Option<StoredShm>,
     /// Cached last SHM frame (bound to its owning `WlSurface`) so cursor motion over a static
     /// Wayland SHM window (e.g. Lutris) re-emits immediately with the updated GPU cursor,
@@ -1350,13 +1378,179 @@ impl CompositorStateInner {
         }
     }
 
-    fn drop_pending_frames(&mut self) {
-        while let Some(old) = self.pending_dmabufs.pop_front() {
-            InflightDmabufLease {
-                buffer: old.buffer,
-                release_point: old.release_point,
+    fn cancel_sync_watch(&mut self, frame: &mut StoredDmabuf) {
+        if let Some(token) = frame.watch_token.take() {
+            // If the sync_fd is already signaled, its OneShot event may already be queued
+            // in the current calloop epoll batch; removing it mid-batch causes calloop to
+            // log a spurious "event for non-existent source" warning. Letting the OneShot
+            // callback fire and return `PostAction::Remove` (no-op since `seq` is removed)
+            // cleans it up silently with zero warnings.
+            let already_signaled = frame
+                .acquire_sync_fd
+                .as_ref()
+                .is_some_and(|fd| sync_fd_is_signaled(fd.as_raw_fd()));
+            if !already_signaled {
+                self.loop_handle.remove(token);
             }
-            .release();
+        }
+    }
+
+    fn release_stored_dmabuf(&mut self, mut frame: StoredDmabuf) {
+        self.cancel_sync_watch(&mut frame);
+        InflightDmabufLease {
+            buffer: frame.buffer,
+            release_point: frame.release_point,
+        }
+        .release();
+    }
+
+    fn promote_ready_dmabuf(&mut self, mut frame: StoredDmabuf) {
+        self.cancel_sync_watch(&mut frame);
+        frame.ready_us = now_us();
+        let prev = self.latest_ready_dmabuf.replace(frame);
+        if let Some(old) = prev {
+            self.release_stored_dmabuf(old);
+        }
+        let _ = self.frame_notify_tx.try_send(());
+    }
+
+    fn register_sync_fd_watch(&mut self, seq: u64, sync_fd: RawFd) -> Option<RegistrationToken> {
+        let dup_fd = unsafe { libc::dup(sync_fd) };
+        if dup_fd < 0 {
+            return None;
+        }
+        let watch_fd = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+        match self.loop_handle.insert_source(
+            Generic::new(watch_fd, Interest::READ, CalloopMode::OneShot),
+            move |_, _, state| {
+                state.on_dmabuf_sync_ready(seq);
+                Ok(PostAction::Remove)
+            },
+        ) {
+            Ok(token) => Some(token),
+            Err(e) => {
+                warn!(error = %e, seq, "failed registering sync_fd calloop watcher");
+                None
+            }
+        }
+    }
+
+    fn on_dmabuf_sync_ready(&mut self, seq: u64) {
+        let Some(pos) = self
+            .pending_unready_dmabufs
+            .iter()
+            .position(|f| f.seq == seq)
+        else {
+            return;
+        };
+        // Drop any older unready frames superseded by this already-ready frame so stale
+        // frames never overwrite a newer completed frame.
+        let mut to_release = Vec::new();
+        let mut ready_frame = None;
+        for idx in 0..=pos {
+            if let Some(mut item) = self.pending_unready_dmabufs.pop_front() {
+                if idx == pos {
+                    // OneShot source is already being removed by `PostAction::Remove`.
+                    item.watch_token = None;
+                    ready_frame = Some(item);
+                } else {
+                    to_release.push(item);
+                }
+            }
+        }
+        for stale in to_release {
+            self.release_stored_dmabuf(stale);
+        }
+        if let Some(frame) = ready_frame {
+            self.promote_ready_dmabuf(frame);
+        }
+    }
+
+    fn poll_unready_dmabufs(&mut self) {
+        let mut to_release = Vec::new();
+        let promoted = drain_ready_from_unready(
+            &mut self.pending_unready_dmabufs,
+            &mut self.latest_ready_dmabuf,
+            |d| d.is_ready(),
+            |f| {
+                f.ready_us = now_us();
+            },
+            |stale| to_release.push(stale),
+        );
+        // Cancel any active calloop watchers for promoted or dropped frames.
+        if let Some(mut ready) = self.latest_ready_dmabuf.take() {
+            self.cancel_sync_watch(&mut ready);
+            self.latest_ready_dmabuf = Some(ready);
+        }
+        for stale in to_release {
+            self.release_stored_dmabuf(stale);
+        }
+        if promoted {
+            let _ = self.frame_notify_tx.try_send(());
+        }
+        // Retry exporting/watching sync_fd for any unmaterialized future timeline points.
+        let mut to_watch = Vec::new();
+        for item in self.pending_unready_dmabufs.iter_mut() {
+            if item.watch_token.is_none()
+                && let Some(fd) = item.ensure_sync_fd()
+            {
+                to_watch.push((item.seq, fd));
+            }
+        }
+        for (seq, fd) in to_watch {
+            if let Some(token) = self.register_sync_fd_watch(seq, fd)
+                && let Some(item) = self
+                    .pending_unready_dmabufs
+                    .iter_mut()
+                    .find(|f| f.seq == seq)
+            {
+                item.watch_token = Some(token);
+            }
+        }
+    }
+
+    fn enqueue_committed_dmabuf(&mut self, mut dmabuf: StoredDmabuf) {
+        let seq = self.next_dmabuf_seq;
+        self.next_dmabuf_seq = self.next_dmabuf_seq.wrapping_add(1).max(1);
+        dmabuf.seq = seq;
+
+        if dmabuf.is_ready() {
+            // Drop any older unready frames superseded by an already-completed newer frame.
+            while let Some(stale) = self.pending_unready_dmabufs.pop_front() {
+                self.release_stored_dmabuf(stale);
+            }
+            self.promote_ready_dmabuf(dmabuf);
+            return;
+        }
+
+        if let Some(fd) = dmabuf.ensure_sync_fd() {
+            dmabuf.watch_token = self.register_sync_fd_watch(seq, fd);
+        }
+        let mut evicted = Vec::new();
+        push_unready_dmabuf(
+            &mut self.pending_unready_dmabufs,
+            dmabuf,
+            MAX_PENDING_UNREADY_DMABUFS,
+            |old| evicted.push(old),
+        );
+        for old in evicted {
+            self.release_stored_dmabuf(old);
+        }
+        // Allow 1-frame CPU/GPU pipeline overlap: when only 1 unready frame is currently
+        // rendering on the GPU, immediately grant `frame.done` so the game's CPU can prepare
+        // frame N+1 in parallel with GPU rendering frame N (eliminating GPU idle bubbles).
+        // Once >= 2 unready frames are in flight, hold `frame.done` to prevent 3-frame bloat.
+        if self.pending_unready_dmabufs.len() == 1 && self.inflight_leases.is_empty() {
+            self.send_frame_callbacks((now_us() / 1000) as u32);
+        }
+    }
+
+    fn drop_pending_frames(&mut self) {
+        if let Some(ready) = self.latest_ready_dmabuf.take() {
+            self.release_stored_dmabuf(ready);
+        }
+        while let Some(old) = self.pending_unready_dmabufs.pop_front() {
+            self.release_stored_dmabuf(old);
         }
         self.latest_shm = None;
         self.last_shm = None;
@@ -1892,17 +2086,9 @@ impl CompositorStateInner {
     fn capture_latest_frame(&mut self) -> Option<CapturedFrame> {
         // Re-evaluate pointer constraint state every frame so unlocking a pointer restores cursor visibility immediately.
         self.sync_cursor_shared();
-        let frame = if let Some(dmabuf) = pop_next_dmabuf(
-            &mut self.pending_dmabufs,
-            |d| d.is_ready(),
-            |stale| {
-                InflightDmabufLease {
-                    buffer: stale.buffer,
-                    release_point: stale.release_point,
-                }
-                .release();
-            },
-        ) {
+        // Promote any unready DMA-BUFs whose GPU fence finished right before this tick.
+        self.poll_unready_dmabufs();
+        let frame = if let Some(dmabuf) = self.latest_ready_dmabuf.take() {
             Some(LatestSurfaceFrame::Dmabuf(dmabuf))
         } else {
             self.latest_shm.take().map(LatestSurfaceFrame::Shm)
@@ -1981,6 +2167,12 @@ impl CompositorStateInner {
                     },
                 );
 
+                let pending_unready_depth = self.pending_unready_dmabufs.len();
+                let ready_us = if stored.ready_us > 0 {
+                    stored.ready_us
+                } else {
+                    stored.committed_us
+                };
                 Some(CapturedFrame::Dmabuf {
                     width,
                     height,
@@ -1993,7 +2185,9 @@ impl CompositorStateInner {
                     color_space: stored.color_space,
                     hdr_metadata: stored.hdr_metadata,
                     committed_us: stored.committed_us,
+                    ready_us,
                     release_token: token,
+                    pending_unready_depth,
                 })
             }
             LatestSurfaceFrame::Shm(shm) => {
@@ -2608,14 +2802,17 @@ impl CompositorHandler for CompositorStateInner {
                     extracted = Some((
                         area,
                         LatestSurfaceFrame::Dmabuf(StoredDmabuf {
+                            seq: 0,
                             dmabuf: dmabuf_cloned,
                             buffer: buf,
                             acquire_point,
                             acquire_sync_fd: None,
+                            watch_token: None,
                             release_point,
                             color_space: color_state.color_space,
                             hdr_metadata: color_state.hdr_metadata,
                             committed_us,
+                            ready_us: 0,
                         }),
                     ));
                 } else {
@@ -2742,32 +2939,19 @@ impl CompositorHandler for CompositorStateInner {
             match new_frame {
                 LatestSurfaceFrame::Dmabuf(dmabuf) => {
                     self.latest_shm = None;
-                    push_pending_dmabuf(
-                        &mut self.pending_dmabufs,
-                        dmabuf,
-                        MAX_PENDING_DMABUFS,
-                        |d| d.is_ready(),
-                        |evicted| {
-                            InflightDmabufLease {
-                                buffer: evicted.buffer,
-                                release_point: evicted.release_point,
-                            }
-                            .release();
-                        },
-                    );
+                    self.enqueue_committed_dmabuf(dmabuf);
                 }
                 LatestSurfaceFrame::Shm(shm) => {
-                    while let Some(old) = self.pending_dmabufs.pop_front() {
-                        InflightDmabufLease {
-                            buffer: old.buffer,
-                            release_point: old.release_point,
-                        }
-                        .release();
+                    if let Some(ready) = self.latest_ready_dmabuf.take() {
+                        self.release_stored_dmabuf(ready);
+                    }
+                    while let Some(old) = self.pending_unready_dmabufs.pop_front() {
+                        self.release_stored_dmabuf(old);
                     }
                     self.latest_shm = Some(shm);
+                    let _ = self.frame_notify_tx.try_send(());
                 }
             }
-            let _ = self.frame_notify_tx.try_send(());
         }
     }
 }
@@ -3453,7 +3637,10 @@ fn run_compositor_loop(
         surface_activity: HashMap::new(),
         active_surface_committed: false,
         active_frame_size: None,
-        pending_dmabufs: VecDeque::new(),
+        loop_handle: loop_handle.clone(),
+        next_dmabuf_seq: 1,
+        pending_unready_dmabufs: VecDeque::new(),
+        latest_ready_dmabuf: None,
         latest_shm: None,
         last_shm: None,
         next_lease_token: 1,
@@ -3526,7 +3713,12 @@ fn run_compositor_loop(
                     let captured = state.capture_latest_frame();
                     // For DMA-BUF frames, defer `send_frame_callbacks` until `ReleaseDmabuf` (~1ms later)
                     // so double-buffered clients (e.g. KWin 6) see `wl_buffer.release` before `frame.done`.
-                    if !matches!(captured, Some(CapturedFrame::Dmabuf { .. })) {
+                    // Allow up to 1 unready GPU frame in flight so CPU(N+1) overlaps GPU(N); hold
+                    // `frame.done` once >= 2 unready frames are queued.
+                    if !matches!(captured, Some(CapturedFrame::Dmabuf { .. }))
+                        && state.pending_unready_dmabufs.len() <= 1
+                        && state.inflight_leases.is_empty()
+                    {
                         state.send_frame_callbacks(presentation_time_ms);
                     }
                     {
@@ -3554,7 +3746,9 @@ fn run_compositor_loop(
                     if let Some(lease) = state.inflight_leases.remove(&token) {
                         lease.release();
                     }
-                    if let Some(pres_ms) = presentation_time_ms {
+                    if let Some(pres_ms) = presentation_time_ms
+                        && state.pending_unready_dmabufs.len() <= 1
+                    {
                         state.send_frame_callbacks(pres_ms);
                     }
                     let mut disp = display_for_cmd.lock().unwrap();
@@ -3885,53 +4079,72 @@ mod tests {
     }
 
     #[test]
-    fn pending_dmabuf_queue_pops_oldest_in_flight_frame_fifo() {
-        // 2-frame-in-flight heavy scene: neither F1 nor F2 has signaled yet.
-        // FIFO must pop F1 (closest to completion) and keep F2, avoiding 1:2 half-rate drops.
-        let mut q: VecDeque<(u32, bool)> = VecDeque::new();
+    fn async_ready_slot_drops_stale_ready_frames_and_keeps_newest() {
+        let mut unready: VecDeque<(u32, bool)> = VecDeque::new();
+        let mut latest_ready: Option<(u32, bool)> = None;
         let mut dropped = Vec::new();
-        push_pending_dmabuf(&mut q, (1, false), 2, |f| f.1, |f| dropped.push(f.0));
-        push_pending_dmabuf(&mut q, (2, false), 2, |f| f.1, |f| dropped.push(f.0));
+        // F1 and F2 finish GPU rendering while F3 is still in flight.
+        push_unready_dmabuf(&mut unready, (1, true), 3, |f| dropped.push(f.0));
+        push_unready_dmabuf(&mut unready, (2, true), 3, |f| dropped.push(f.0));
+        push_unready_dmabuf(&mut unready, (3, false), 3, |f| dropped.push(f.0));
         assert!(dropped.is_empty());
-        assert_eq!(
-            pop_next_dmabuf(&mut q, |f| f.1, |f| dropped.push(f.0)),
-            Some((1, false))
+
+        let promoted = drain_ready_from_unready(
+            &mut unready,
+            &mut latest_ready,
+            |f| f.1,
+            |_| {},
+            |f| dropped.push(f.0),
         );
-        assert_eq!(
-            pop_next_dmabuf(&mut q, |f| f.1, |f| dropped.push(f.0)),
-            Some((2, false))
+        assert!(promoted);
+        assert_eq!(dropped, vec![1]);
+        assert_eq!(latest_ready, Some((2, true)));
+        assert_eq!(unready.len(), 1);
+        assert_eq!(unready[0], (3, false));
+    }
+
+    #[test]
+    fn async_ready_slot_never_returns_unready_frames() {
+        let mut unready: VecDeque<(u32, bool)> = VecDeque::new();
+        let mut latest_ready: Option<(u32, bool)> = None;
+        let mut dropped = Vec::new();
+        push_unready_dmabuf(&mut unready, (1, false), 3, |f| dropped.push(f.0));
+        push_unready_dmabuf(&mut unready, (2, false), 3, |f| dropped.push(f.0));
+        let promoted = drain_ready_from_unready(
+            &mut unready,
+            &mut latest_ready,
+            |f| f.1,
+            |_| {},
+            |f| dropped.push(f.0),
         );
+        assert!(!promoted);
+        assert_eq!(latest_ready, None);
+        assert_eq!(unready.len(), 2);
         assert!(dropped.is_empty());
     }
 
     #[test]
-    fn pending_dmabuf_queue_prefers_newest_ready_frame_and_drops_stale() {
-        // Fast menu scene: F1 and F2 are already signaled, F3 is still rendering.
-        // Push compacts F1; pop returns F2 (0 ms wait) and leaves F3 queued.
-        let mut q: VecDeque<(u32, bool)> = VecDeque::new();
+    fn async_unready_pool_bounds_depth_and_evicts_oldest_on_overflow() {
+        let mut unready: VecDeque<(u32, bool)> = VecDeque::new();
         let mut dropped = Vec::new();
-        push_pending_dmabuf(&mut q, (1, true), 2, |f| f.1, |f| dropped.push(f.0));
-        push_pending_dmabuf(&mut q, (2, true), 2, |f| f.1, |f| dropped.push(f.0));
-        push_pending_dmabuf(&mut q, (3, false), 2, |f| f.1, |f| dropped.push(f.0));
+        push_unready_dmabuf(&mut unready, (1, false), 3, |f| dropped.push(f.0));
+        push_unready_dmabuf(&mut unready, (2, false), 3, |f| dropped.push(f.0));
+        push_unready_dmabuf(&mut unready, (3, false), 3, |f| dropped.push(f.0));
+        assert!(dropped.is_empty());
+        push_unready_dmabuf(&mut unready, (4, false), 3, |f| dropped.push(f.0));
         assert_eq!(dropped, vec![1]);
-        assert_eq!(
-            pop_next_dmabuf(&mut q, |f| f.1, |f| dropped.push(f.0)),
-            Some((2, true))
-        );
-        assert_eq!(q.len(), 1);
-        assert_eq!(q[0], (3, false));
+        assert_eq!(unready.len(), 3);
+        assert_eq!(unready[0].0, 2);
+        assert_eq!(unready[2].0, 4);
     }
 
     #[test]
-    fn pending_dmabuf_queue_bounds_unready_depth() {
-        let mut q: VecDeque<(u32, bool)> = VecDeque::new();
+    fn latest_ready_slot_overwrites_unconsumed_ready_frame() {
+        let mut latest_ready: Option<u32> = None;
         let mut dropped = Vec::new();
-        push_pending_dmabuf(&mut q, (1, false), 2, |f| f.1, |f| dropped.push(f.0));
-        push_pending_dmabuf(&mut q, (2, false), 2, |f| f.1, |f| dropped.push(f.0));
-        push_pending_dmabuf(&mut q, (3, false), 2, |f| f.1, |f| dropped.push(f.0));
-        assert_eq!(dropped, vec![1]);
-        assert_eq!(q.len(), 2);
-        assert_eq!(q[0].0, 2);
-        assert_eq!(q[1].0, 3);
+        store_latest_ready(&mut latest_ready, 10, |f| dropped.push(f));
+        store_latest_ready(&mut latest_ready, 11, |f| dropped.push(f));
+        assert_eq!(dropped, vec![10]);
+        assert_eq!(latest_ready, Some(11));
     }
 }

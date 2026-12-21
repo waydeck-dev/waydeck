@@ -917,6 +917,14 @@ fn main() -> Result<()> {
                 exec_command: exec,
                 lock_server_resolution: lock_resolution,
                 force_fixed_pacing: fixed_pacing,
+                macos_keymap: matches!(
+                    std::env::var("WAYDECK_MACOS_KEYMAP")
+                        .ok()
+                        .as_deref()
+                        .map(|v| v.to_ascii_lowercase())
+                        .as_deref(),
+                    Some("1" | "true" | "yes" | "on")
+                ),
                 session_timeout_secs,
                 max_frames,
                 osd_enabled: !no_osd,

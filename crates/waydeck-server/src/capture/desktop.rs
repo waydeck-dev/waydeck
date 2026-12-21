@@ -243,7 +243,9 @@ impl DesktopCaptureHandle {
                 color_space: SurfaceColorSpace::Sdr,
                 hdr_metadata: None,
                 committed_us,
+                ready_us: committed_us,
                 release_token: frame.seq,
+                pending_unready_depth: 0,
             }))
         } else {
             let pixels = if frame.data.is_null() || frame.data_size == 0 {
@@ -521,7 +523,86 @@ fn connect_portal(config: &DesktopCaptureConfig) -> Result<PortalSession> {
     })
 }
 
+fn discover_niri_socket() -> Option<PathBuf> {
+    if let Some(sock) = std::env::var_os("NIRI_SOCKET")
+        && !sock.is_empty()
+    {
+        let path = PathBuf::from(sock);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let entries = std::fs::read_dir(runtime_dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("niri.") && name.ends_with(".sock") {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+/// Best-effort wakeup of DPMS-off host monitors before starting ScreenCast capture.
+/// Some Wayland compositors (e.g. niri with hypridle DPMS off) stop producing frames
+/// until monitors are powered back on.
+fn wake_host_display() {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let desktop_lower = desktop.to_ascii_lowercase();
+
+    if desktop_lower.contains("niri") || discover_niri_socket().is_some() {
+        let mut cmd = std::process::Command::new("niri");
+        cmd.args(["msg", "action", "power-on-monitors"]);
+        if let Some(sock) = discover_niri_socket() {
+            cmd.env("NIRI_SOCKET", sock);
+        }
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                info!("requested host monitor wake via `niri msg action power-on-monitors`");
+            }
+            Ok(out) => {
+                warn!(
+                    status = ?out.status.code(),
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "failed to wake host monitors via niri"
+                );
+            }
+            Err(e) => warn!(error = %e, "failed to execute `niri msg action power-on-monitors`"),
+        }
+    } else if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        match std::process::Command::new("hyprctl")
+            .args(["dispatch", "dpms", "on"])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                info!("requested host monitor wake via `hyprctl dispatch dpms on`");
+            }
+            Ok(out) => {
+                warn!(
+                    status = ?out.status.code(),
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "failed to wake host monitors via hyprctl"
+                );
+            }
+            Err(e) => warn!(error = %e, "failed to execute `hyprctl dispatch dpms on`"),
+        }
+    }
+
+    // Best-effort D-Bus screensaver activity ping (covers compositors/daemons listening on it).
+    if let Ok(conn) = Connection::session() {
+        let _ = conn.call_method(
+            Some("org.freedesktop.ScreenSaver"),
+            "/org/freedesktop/ScreenSaver",
+            Some("org.freedesktop.ScreenSaver"),
+            "SimulateUserActivity",
+            &(),
+        );
+    }
+}
+
 fn start_capture(config: &DesktopCaptureConfig) -> Result<ActiveCapture> {
+    wake_host_display();
     let portal = connect_portal(config)?;
     let remote_fd = portal._pw_remote_fd.as_raw_fd();
     let dup_fd = unsafe { libc::dup(remote_fd) };
@@ -534,6 +615,11 @@ fn start_capture(config: &DesktopCaptureConfig) -> Result<ActiveCapture> {
     // Offer the exact DMA-BUF modifiers our Vulkan encoder can import zero-copy.
     // DRM_FORMAT_XRGB8888 = 'XR24' (little-endian B,G,R,X), which PipeWire calls BGRx.
     const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+    info!(
+        vulkan_device_index = config.pipeline.vulkan_device_index,
+        node_id = portal.node_id,
+        "querying Vulkan DMA-BUF modifiers for portal screencast stream"
+    );
     let mut modifiers = crate::encode::query_vulkan_drm_modifiers(
         config.pipeline.vulkan_device_index,
         DRM_FORMAT_XRGB8888,
